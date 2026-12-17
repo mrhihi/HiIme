@@ -39,6 +39,8 @@
 	</array>
 	<key>tsInputMethodIconFileKey</key>
 	<string>Bopomofo.tiff</string>
+	<key>TISIconIsTemplate</key>
+	<true/>
 	<key>ComponentInputModeDict</key>
 	<dict>
 		<key>tsInputModeListKey</key>
@@ -63,6 +65,8 @@
 				<string>Bopomofo.tiff</string>
 				<key>tsInputModePaletteIconFileKey</key>
 				<string>Bopomofo.tiff</string>
+				<key>TISIconIsTemplate</key>
+				<true/>
 			</dict>
 			<key>org.hiime.inputmethod.HiIme.Cin</key>
 			<dict>
@@ -84,6 +88,8 @@
 				<string>Cin.tiff</string>
 				<key>tsInputModePaletteIconFileKey</key>
 				<string>Cin.tiff</string>
+				<key>TISIconIsTemplate</key>
+				<true/>
 			</dict>
 		</dict>
 		<key>tsVisibleInputModeOrderedArrayKey</key>

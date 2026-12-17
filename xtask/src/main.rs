@@ -16,6 +16,8 @@ const REPO_URL: &str = "https://github.com/mrhihi/HiIme.git";
 const REPO_SLUG: &str = "mrhihi/HiIme";
 const BRANCH: &str = "main";
 const APP_NAME: &str = "HiIme";
+/// 設定 App 的執行檔與 bundle 名稱（在 HiIme.app/Contents/Applications/ 裡）。
+const SETTINGS_NAME: &str = "HiImeSettings";
 const BUNDLE_ID: &str = "org.hiime.inputmethod.HiIme";
 /// 與 Info.plist 的 LSMinimumSystemVersion 一致；Rust 與 Swift 的目標版本要相同才能連結。
 const DEPLOYMENT_TARGET: &str = "13.0";
@@ -172,55 +174,45 @@ fn build(debug: bool) -> Result<PathBuf> {
     let contents = app.join("Contents");
     create_dir(&contents.join("MacOS"))?;
     create_dir(&contents.join("Resources"))?;
-    let mut swiftc = Command::new("swiftc");
-    // -swift-version 5：UniFFI 產生的程式碼與 IMK 子類別不符合 Swift 6 的嚴格並行檢查。
-    swiftc.args(["-swift-version", "5", "-module-name", APP_NAME]);
-    swiftc.args(if debug {
-        &["-Onone", "-g"][..]
-    } else {
-        &["-O"][..]
-    });
-    swiftc
-        .arg("-target")
-        .arg(format!("{}-apple-macos{DEPLOYMENT_TARGET}", swift_arch()))
-        .arg("-Xcc")
-        .arg(format!(
-            "-fmodule-map-file={}",
-            gen_dir.join("module.modulemap").display()
-        ))
-        .arg("-I")
-        .arg(&gen_dir)
-        .arg(gen_dir.join("hiime_ffi.swift"))
-        .args(files_with_ext(&src, "swift")?)
-        // 直接給 .a 的完整路徑，確保靜態連結。系統函式庫清單取自
-        // `cargo rustc -p hiime-ffi --crate-type staticlib -- --print native-static-libs`。
-        .arg(&lib)
-        .args([
-            "-framework",
-            "Cocoa",
-            "-framework",
-            "InputMethodKit",
-            "-framework",
-            "Carbon",
-        ])
-        .args([
-            "-framework",
-            "Security",
-            "-framework",
-            "CoreFoundation",
-            "-liconv",
-        ])
-        // Apple 內建模型（macOS 26 起）：weak 連結，macOS 13–25 沒有這個 framework 也能啟動。
-        .args([
-            "-Xlinker",
-            "-weak_framework",
-            "-Xlinker",
-            "FoundationModels",
-        ])
-        .arg("-o")
-        .arg(contents.join("MacOS").join(APP_NAME))
-        .env("MACOSX_DEPLOYMENT_TARGET", DEPLOYMENT_TARGET);
-    run(&mut swiftc)?;
+    let shared = files_with_ext(&root.join("macos/Shared"), "swift")?;
+    let mut sources = files_with_ext(&src, "swift")?;
+    sources.extend(shared.iter().cloned());
+    run(&mut swiftc(
+        debug,
+        APP_NAME,
+        &gen_dir,
+        &lib,
+        &sources,
+        &["Cocoa", "InputMethodKit", "Carbon"],
+        &contents.join("MacOS").join(APP_NAME),
+    ))?;
+
+    // 設定 App：輸入法沒辦法在自己的視窗裡打字，設定畫面獨立成另一個 App，包在輸入法 bundle 裡。
+    println!("==> 編譯設定 App");
+    let settings_src = root.join("macos/HiImeSettings");
+    let settings_app = contents
+        .join("Applications")
+        .join(format!("{SETTINGS_NAME}.app"));
+    let settings_contents = settings_app.join("Contents");
+    create_dir(&settings_contents.join("MacOS"))?;
+    let mut sources = files_with_ext(&settings_src, "swift")?;
+    sources.extend(shared);
+    run(&mut swiftc(
+        debug,
+        SETTINGS_NAME,
+        &gen_dir,
+        &lib,
+        &sources,
+        &["Cocoa", "SwiftUI"],
+        &settings_contents.join("MacOS").join(SETTINGS_NAME),
+    ))?;
+    // 版本號跟著輸入法的 Info.plist，release 只要改一個地方。
+    let main_plist = read(&src.join("Info.plist"))?;
+    let mut settings_plist = read(&settings_src.join("Info.plist"))?;
+    for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+        settings_plist = set_plist_string(&settings_plist, key, plist_string(&main_plist, key)?)?;
+    }
+    write(&settings_contents.join("Info.plist"), &settings_plist)?;
 
     println!("==> 組成 app bundle");
     let resources = contents.join("Resources");
@@ -263,12 +255,71 @@ fn build(debug: bool) -> Result<PathBuf> {
             "-".to_string()
         }
     };
+    // 先簽裡面的設定 App，再簽外層，外層的封印才會包含簽好的設定 App。
+    run(Command::new("codesign")
+        .args(["--force", "--sign", &identity])
+        .arg(&settings_app))?;
     run(Command::new("codesign")
         .args(["--force", "--sign", &identity])
         .arg(&app))?;
 
     println!("✓ {}", app.display());
     Ok(app)
+}
+
+/// 編譯一個 Swift 執行檔，連結 Rust 核心的 staticlib 與 UniFFI 綁定。
+fn swiftc(
+    debug: bool,
+    module: &str,
+    gen_dir: &Path,
+    lib: &Path,
+    sources: &[PathBuf],
+    frameworks: &[&str],
+    output: &Path,
+) -> Command {
+    let mut cmd = Command::new("swiftc");
+    // -swift-version 5：UniFFI 產生的程式碼與 IMK 子類別不符合 Swift 6 的嚴格並行檢查。
+    cmd.args(["-swift-version", "5", "-module-name", module]);
+    cmd.args(if debug {
+        &["-Onone", "-g"][..]
+    } else {
+        &["-O"][..]
+    });
+    cmd.arg("-target")
+        .arg(format!("{}-apple-macos{DEPLOYMENT_TARGET}", swift_arch()))
+        .arg("-Xcc")
+        .arg(format!(
+            "-fmodule-map-file={}",
+            gen_dir.join("module.modulemap").display()
+        ))
+        .arg("-I")
+        .arg(gen_dir)
+        .arg(gen_dir.join("hiime_ffi.swift"))
+        .args(sources)
+        // 直接給 .a 的完整路徑，確保靜態連結。系統函式庫清單取自
+        // `cargo rustc -p hiime-ffi --crate-type staticlib -- --print native-static-libs`。
+        .arg(lib);
+    for framework in frameworks {
+        cmd.args(["-framework", framework]);
+    }
+    cmd.args([
+        "-framework",
+        "Security",
+        "-framework",
+        "CoreFoundation",
+        "-liconv",
+    ])
+    // Apple 內建模型（macOS 26 起）：weak 連結，macOS 13–25 沒有這個 framework 也能啟動。
+    .args([
+        "-Xlinker",
+        "-weak_framework",
+        "-Xlinker",
+        "FoundationModels",
+    ])
+    .arg("-o")
+    .arg(output)
+    .env("MACOSX_DEPLOYMENT_TARGET", DEPLOYMENT_TARGET);
+    cmd
 }
 
 /// 簽章身分：`HIIME_SIGN_IDENTITY` 優先（設成 `-` 強制 ad-hoc），否則取鑰匙圈第一個有效的
@@ -345,18 +396,20 @@ fn register_input_source(app: &Path) {
     }
 }
 
-/// 結束執行中的 HiIme，系統下次使用輸入法時載入新版。
+/// 結束執行中的 HiIme 與設定 App，系統下次使用輸入法時載入新版（設定 App 執行檔已被換掉）。
 /// macOS 的 killall 預設就完全比對行程名稱（不支援 GNU 的 `-x`）；沒有在跑時不算錯誤。
 fn stop_running_app() {
-    match Command::new("killall").arg(APP_NAME).output() {
-        Ok(o) if o.status.success() => println!("✓ 已結束執行中的 {APP_NAME}"),
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
-            if !err.contains("No matching processes") {
-                eprintln!("⚠ 無法結束執行中的 {APP_NAME}：{}", err.trim());
+    for name in [APP_NAME, SETTINGS_NAME] {
+        match Command::new("killall").arg(name).output() {
+            Ok(o) if o.status.success() => println!("✓ 已結束執行中的 {name}"),
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                if !err.contains("No matching processes") {
+                    eprintln!("⚠ 無法結束執行中的 {name}：{}", err.trim());
+                }
             }
+            Err(e) => eprintln!("⚠ 無法執行 killall：{e}"),
         }
-        Err(e) => eprintln!("⚠ 無法執行 killall：{e}"),
     }
 }
 

@@ -2,25 +2,32 @@
 //!
 //! - 外殼每個輸入模式建立一個 [`ImeSession`]，所有 IMK controller 共用（詞庫只載入一次），
 //!   每個按鍵呼叫 [`ImeSession::handle_key`]。
-//! - AI 結果在 tokio 工作執行緒產生：先存進 session 內的暫存格，再呼叫外殼的
+//! - AI 結果（續寫與錯字修正）在 tokio 工作執行緒產生：先存進 session 內各自的暫存格，再呼叫外殼的
 //!   [`SuggestionListener::suggestions_ready`]。外殼轉回主執行緒後呼叫 [`ImeSession::on_suggestions`]
-//!   取出結果。工作執行緒不碰核心的 `Session`，也不需要把 AI 結果型別暴露給 Swift。
+//!   取出結果（建議與修正標示）。工作執行緒不碰核心的 `Session`，也不需要把 AI 結果型別暴露給 Swift。
+//! - 錯字修正用的詞語與同音字索引取自注音詞庫，所有 session 共用一份（見 [`lexicon_for`]）。
 //! - Apple 內建模型由外殼實作 [`HostLanguageModel`]，啟動時以 [`register_host_provider`] 註冊。
 //! - 學習紀錄所有 session 共用一份（見 [`learn_store`]），外殼以 [`clear_learning`]、
 //!   [`learning_stats`] 管理。
+//! - 設定 App 是另一個行程，透過 `control` 模組的私有本機通道請輸入法套用設定、清除學習紀錄等。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use hiime_core::ai::scheduler::OnResult;
+use hiime_core::ai::scheduler::{AiResult, OnResult};
 use hiime_core::ai::{AiError, CompletionRequest, Suggestion, build_provider};
-use hiime_core::config::{AiProfile, CinTableEntry, Config, LengthPref, Privacy, ProviderKind};
-use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary};
+use hiime_core::config::{
+    AiProfile, CinTableEntry, Config, Correction, Display, LengthPref, Privacy, ProviderKind,
+};
+use hiime_core::correct::PhraseSet;
+use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary, Homophones};
 use hiime_core::engine::cin::{CinEngine, CinTable};
-use hiime_core::engine::{Engine, Key};
+use hiime_core::engine::{Engine, Fix, Key};
 use hiime_core::learn::LearnStore;
 use hiime_core::session::{Modifiers, Session, SessionResponse};
 use tokio::runtime::Runtime;
+
+mod control;
 
 uniffi::setup_scaffolding!();
 
@@ -78,12 +85,48 @@ pub struct ImeResponse {
     pub cursor_utf16: u32,
     /// 候選清單；空表示隱藏候選窗。
     pub candidates: Vec<String>,
-    /// 目前的建議，每個建議是尚未帶入的分段，第一段就是 Tab 會帶入的下一段；空表示隱藏建議浮窗。
+    /// 目前的建議（最多 3 個，外殼顯示在候選窗第二行，Option+N 帶入整個建議），每個建議是尚未帶入的分段。
+    /// 空表示沒有建議。
     pub suggestions: Vec<Vec<String>>,
-    /// 目前選中的建議索引。
-    pub selected: u32,
     /// 和 `suggestions` 同順序：是否為學習紀錄的本機候選（外殼在行尾標示「記憶」）。
     pub suggestion_local: Vec<bool>,
+    /// 組字區中要標示的錯字修正（外殼在 preedit 中加上不同的底線），依位置排序。
+    pub marks: Vec<ImeMark>,
+    /// 組字區中自動改過的字（外殼加虛底線，候選窗列「已改：原→新」，Esc 復原），依位置排序。
+    pub auto: Vec<ImeAutoMark>,
+    /// Tab 選到的修正：依序攤開 `marks` 的每個修正與它的另一個選擇（有的話）後的索引；-1 表示還沒選。
+    pub fix_selected: i32,
+    /// preedit 中要特別標示的字（UTF-16 範圍，長度 0 表示沒有）：游標不在最後時 ↓ 會改選的字，
+    /// 給不在組字文字中畫游標的 App（例如終端機）看。
+    pub focus_start_utf16: u32,
+    pub focus_len_utf16: u32,
+    /// 候選窗的選字鍵，依序對應候選清單開頭（字根表是 `%selkey`，注音是 1–9）。
+    pub select_keys: String,
+    /// 目前的 App 在 `[display] inline_apps` 中：游標不在最後時，在組字文字的游標處放「│」。
+    pub inline: bool,
+}
+
+/// 一個自動改過的字：preedit 中的 UTF-16 範圍與原本的字。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ImeAutoMark {
+    pub start_utf16: u32,
+    pub len_utf16: u32,
+    pub from: String,
+}
+
+/// 一個錯字修正標示：preedit 中的 UTF-16 範圍（可直接給 NSRange）與修正後的文字；
+/// `alt_*` 是修同一個錯的另一種改法（`alt_to` 空字串表示沒有），可能在另一個位置。
+/// `habit`／`alt_habit`：是使用者常修正的錯字（外殼在後面標「常錯」）。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ImeMark {
+    pub start_utf16: u32,
+    pub len_utf16: u32,
+    pub to: String,
+    pub habit: bool,
+    pub alt_start_utf16: u32,
+    pub alt_len_utf16: u32,
+    pub alt_to: String,
+    pub alt_habit: bool,
 }
 
 /// 外殼實作：有新的 AI 結果時被呼叫（在 tokio 工作執行緒上）。外殼要轉回主執行緒再呼叫
@@ -157,16 +200,21 @@ impl hiime_core::ai::apple::HostModel for HostAdapter {
     }
 }
 
-/// 最新一次 AI 結果：`(generation, 結果)`。
+/// 最新一次 AI 續寫結果：`(generation, 結果)`。
 type Latest = Arc<Mutex<Option<(u64, Result<Vec<Suggestion>, AiError>)>>>;
+/// 最新一次 AI 錯字修正結果：`(generation, 結果)`。
+type LatestFix = Arc<Mutex<Option<(u64, Result<Vec<Fix>, AiError>)>>>;
 
 #[derive(uniffi::Object)]
 pub struct ImeSession {
     /// 外殼只在主執行緒呼叫，Mutex 只是為了滿足 UniFFI 物件的 Send + Sync，實際上不會互相等待。
     session: Mutex<Session>,
     latest: Latest,
+    latest_fix: LatestFix,
     /// 設定檔路徑；字根表的相對路徑由它推導（見 [`table_path`]）。
     config_path: String,
+    /// 注音詞庫路徑，開啟錯字修正時用來取詞語與同音字（見 [`lexicon_for`]）。
+    dict_path: String,
 }
 
 #[uniffi::export]
@@ -182,30 +230,39 @@ impl ImeSession {
         let dict = Dictionary::load(Path::new(&dict_path))
             .map_err(|e| HiImeError::Load(format!("無法載入詞庫 {dict_path}：{e}")))?;
         let config = load_config(&config_path);
+        let phrases = lexicon_for(&config, &dict_path, Some(&dict)).map(|l| l.phrases);
         Ok(Self::new(
             Box::new(BopomofoEngine::new(dict)),
             "bopomofo",
             config,
             config_path,
+            dict_path,
+            phrases,
             listener,
         ))
     }
 
     /// 字根表輸入法：載入設定檔 `cin_tables` 中 id 為 `table_id` 的表；沒給 id 或 id 不存在時用
     /// 第一張。一張表都沒有或無法載入時回傳錯誤，外殼此時讓該模式不處理按鍵。
+    /// `dict_path` 是注音詞庫（和注音 session 相同），只在開啟錯字修正時用來取詞語；讀不到時不用詞庫的
+    /// 詞語，打字照常。
     #[uniffi::constructor]
     pub fn new_cin(
         config_path: String,
+        dict_path: String,
         table_id: Option<String>,
         listener: Arc<dyn SuggestionListener>,
     ) -> Result<Arc<Self>, HiImeError> {
         let config = load_config(&config_path);
-        let (id, table) = load_cin_table(&config_path, &config, table_id.as_deref())?;
+        let (id, table, buffered) = load_cin_table(&config_path, &config, table_id.as_deref())?;
+        let lexicon = lexicon_for(&config, &dict_path, None);
         Ok(Self::new(
-            Box::new(CinEngine::new(table)),
+            cin_engine(table, buffered, lexicon.as_ref()),
             &format!("cin:{id}"),
             config,
             config_path,
+            dict_path,
+            lexicon.map(|l| l.phrases),
             listener,
         ))
     }
@@ -224,7 +281,9 @@ impl ImeSession {
             .find(|t| t.id == id)
             .ok_or_else(|| HiImeError::Load(format!("找不到字根表「{id}」")))?;
         let table = read_cin_table(&table_path(&self.config_path, &entry.file))?;
-        session.set_engine(Box::new(CinEngine::new(table)));
+        let buffered = entry.buffered;
+        let lexicon = lexicon_for(session.config(), &self.dict_path, None);
+        session.set_engine(cin_engine(table, buffered, lexicon.as_ref()));
         session.set_ime(&format!("cin:{id}"));
         Ok(())
     }
@@ -285,10 +344,17 @@ impl ImeSession {
         self.lock().reset();
     }
 
+    /// 焦點離開時收尾：回傳要送進 App 的組好句子（不含未完成的符號或字根，可能是空字串），
+    /// 並清除組字狀態；送出的文字記入上下文快取。外殼之後照常呼叫 [`ImeSession::reset`]。
+    pub fn flush_composition(&self) -> String {
+        self.lock().flush()
+    }
+
     /// 設定視窗存檔後呼叫：重新讀設定檔並立即套用（AI profile、隱私規則、學習紀錄上限），同時清掉
     /// Keychain key 快取，讓新的 API key 生效，並立即儲存學習紀錄。設定檔不存在時視同預設（AI 停用）。
     ///
     /// - 注音：只換設定，不重載詞庫。
+    /// - 開啟錯字修正而詞語還沒建立（或之前讀不到）時，從注音詞庫建立。
     /// - 字根表：重新載入目前使用的表（檔案可能換了）；那張表已從設定移除時改用第一張。
     ///
     /// 錯誤處理：
@@ -303,25 +369,37 @@ impl ImeSession {
             .active_table(&session)
             .map(|id| load_cin_table(&config_path, &config, Some(id)));
         hiime_core::ai::claude::clear_keychain_cache();
+        let lexicon = lexicon_for(&config, &self.dict_path, None);
+        if let Some(lexicon) = &lexicon {
+            session.set_phrases(lexicon.phrases.clone());
+        }
         session.set_config(config);
         // 新的上限可能淘汰了紀錄：立即存檔，不等延遲存檔。
         if let Err(e) = learn_store(&self.config_path).lock().unwrap().save() {
             eprintln!("HiIme：無法儲存學習紀錄：{e}");
         }
         if let Some(table) = table {
-            let (id, table) = table?;
-            session.set_engine(Box::new(CinEngine::new(table)));
+            let (id, table, buffered) = table?;
+            session.set_engine(cin_engine(table, buffered, lexicon.as_ref()));
             session.set_ime(&format!("cin:{id}"));
         }
         Ok(())
     }
 
-    /// 取出最新的 AI 結果交給核心。結果過期或沒有可顯示的建議時回傳 `None`；否則回傳新狀態，
-    /// 外殼只需更新建議浮窗（`consumed` 為 `false`，不要拿來處理按鍵）。
+    /// 取出最新的 AI 結果（續寫與錯字修正）交給核心。都過期或沒有可顯示的內容時回傳 `None`；
+    /// 否則回傳新狀態，外殼更新候選窗的建議行與 preedit 的修正標示（`consumed` 為 `false`，不要拿來處理按鍵）。
     pub fn on_suggestions(&self) -> Option<ImeResponse> {
-        let (generation, result) = self.latest.lock().unwrap().take()?;
-        let r = self.lock().on_suggestions(generation, result)?;
-        Some(r.into())
+        let completion = self.latest.lock().unwrap().take();
+        let correction = self.latest_fix.lock().unwrap().take();
+        let mut session = self.lock();
+        let mut out = None;
+        if let Some((generation, result)) = correction {
+            out = session.on_corrections(generation, result).or(out);
+        }
+        if let Some((generation, result)) = completion {
+            out = session.on_suggestions(generation, result).or(out);
+        }
+        out.map(Into::into)
     }
 }
 
@@ -331,21 +409,32 @@ impl ImeSession {
         ime: &str,
         config: Config,
         config_path: String,
+        dict_path: String,
+        phrases: Option<Arc<PhraseSet>>,
         listener: Arc<dyn SuggestionListener>,
     ) -> Arc<Self> {
         let latest: Latest = Arc::default();
-        let slot = latest.clone();
+        let latest_fix: LatestFix = Arc::default();
+        let (slot, fix_slot) = (latest.clone(), latest_fix.clone());
         let on_result: OnResult = Arc::new(move |generation, result| {
-            *slot.lock().unwrap() = Some((generation, result));
+            match result {
+                AiResult::Completion(r) => *slot.lock().unwrap() = Some((generation, r)),
+                AiResult::Correction(r) => *fix_slot.lock().unwrap() = Some((generation, r)),
+            }
             listener.suggestions_ready();
         });
         let handle = runtime().handle().clone();
         let mut session = Session::new(engine, ime, config, Some((handle, on_result)));
         session.set_learn_store(learn_store(&config_path));
+        if let Some(phrases) = phrases {
+            session.set_phrases(phrases);
+        }
         Arc::new(Self {
             session: Mutex::new(session),
             latest,
+            latest_fix,
             config_path,
+            dict_path,
         })
     }
 
@@ -394,6 +483,51 @@ fn learn_store(config_path: &str) -> Arc<Mutex<LearnStore>> {
         .clone()
 }
 
+/// 錯字修正用的資料：已知詞語（本機規則）與同音、近音字索引（字根表的修正候選）。
+#[derive(Clone)]
+struct Lexicon {
+    phrases: Arc<PhraseSet>,
+    homophones: Arc<Homophones>,
+}
+
+/// 錯字修正用的詞語與同音字索引，所有 session 共用：開啟錯字修正後第一次需要時才從注音詞庫建立（有已載入的
+/// 詞庫就用它，否則讀 `dict_path`）；外殼只用一個詞庫，建好後之後的參數不再理會。
+/// 沒開錯字修正時回傳 `None`；讀不到時也回傳 `None` 且不記住，下次需要時再試（原因印到 stderr）。
+fn lexicon_for(config: &Config, dict_path: &str, loaded: Option<&Dictionary>) -> Option<Lexicon> {
+    static LEXICON: Mutex<Option<Lexicon>> = Mutex::new(None);
+    lexicon_cached(&LEXICON, config, dict_path, loaded)
+}
+
+fn lexicon_cached(
+    cache: &Mutex<Option<Lexicon>>,
+    config: &Config,
+    dict_path: &str,
+    loaded: Option<&Dictionary>,
+) -> Option<Lexicon> {
+    if !config.correction.enabled {
+        return None;
+    }
+    let mut cached = cache.lock().unwrap();
+    if cached.is_none() {
+        let build = |dict: &Dictionary| Lexicon {
+            phrases: Arc::new(PhraseSet::from_dictionary(dict)),
+            homophones: Arc::new(Homophones::from_dictionary(dict)),
+        };
+        let lexicon = match loaded {
+            Some(dict) => build(dict),
+            None => match Dictionary::load(Path::new(dict_path)) {
+                Ok(dict) => build(&dict),
+                Err(e) => {
+                    eprintln!("HiIme：無法載入詞庫 {dict_path}，錯字修正不使用詞庫：{e}");
+                    return None;
+                }
+            },
+        };
+        *cached = Some(lexicon);
+    }
+    cached.clone()
+}
+
 /// 清除所有學習紀錄（所有輸入模式共用）並立即存檔。
 #[uniffi::export]
 pub fn clear_learning(config_path: String) -> Result<(), HiImeError> {
@@ -405,7 +539,7 @@ pub fn clear_learning(config_path: String) -> Result<(), HiImeError> {
 }
 
 /// 學習紀錄筆數與統計（從上次清除起累計），給設定視窗顯示。欄位意義見 [`hiime_core::learn::LearnStats`]。
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct LearningStats {
     pub entries: u64,
     pub recorded_accepted: u64,
@@ -463,6 +597,7 @@ fn read_config(path: &Path) -> Result<Config, HiImeError> {
             id: ascii_id(&stem),
             name: name_or(cname, stem),
             file,
+            buffered: false,
         });
     }
     Ok(config)
@@ -486,12 +621,13 @@ fn table_path(config_path: &str, file: &str) -> PathBuf {
     }
 }
 
-/// 載入設定中 id 為 `id` 的字根表；沒給 id 或 id 不存在時用第一張。回傳實際使用的 id 與表。
+/// 載入設定中 id 為 `id` 的字根表；沒給 id 或 id 不存在時用第一張。回傳實際使用的 id、表與
+/// 是否整段組字。
 fn load_cin_table(
     config_path: &str,
     config: &Config,
     id: Option<&str>,
-) -> Result<(String, CinTable), HiImeError> {
+) -> Result<(String, CinTable, bool), HiImeError> {
     let entry = config
         .cin_tables
         .iter()
@@ -499,7 +635,16 @@ fn load_cin_table(
         .or(config.cin_tables.first())
         .ok_or_else(|| HiImeError::Load("設定檔沒有任何字根表（cin_tables）".into()))?;
     let table = read_cin_table(&table_path(config_path, &entry.file))?;
-    Ok((entry.id.clone(), table))
+    Ok((entry.id.clone(), table, entry.buffered))
+}
+
+fn cin_engine(table: CinTable, buffered: bool, lexicon: Option<&Lexicon>) -> Box<dyn Engine> {
+    let homophones = lexicon.map(|l| l.homophones.clone());
+    Box::new(
+        CinEngine::new(table)
+            .buffered(buffered)
+            .homophones(homophones),
+    )
 }
 
 fn read_cin_table(path: &Path) -> Result<CinTable, HiImeError> {
@@ -522,6 +667,8 @@ pub struct CinTableInfo {
     pub name: String,
     /// 相對路徑相對於設定檔旁的 `tables/`；也可以是絕對路徑或 `~/` 開頭。
     pub file: String,
+    /// 整段組字：選好的字先留在組字區，按 Enter 才送出。
+    pub buffered: bool,
 }
 
 impl From<CinTableEntry> for CinTableInfo {
@@ -530,6 +677,7 @@ impl From<CinTableEntry> for CinTableInfo {
             id: t.id,
             name: t.name,
             file: t.file,
+            buffered: t.buffered,
         }
     }
 }
@@ -564,6 +712,7 @@ pub fn import_cin_table(config_path: String, src_path: String) -> Result<CinTabl
         id,
         name: name_or(table.cname, stem),
         file,
+        buffered: false,
     })
 }
 
@@ -631,6 +780,31 @@ pub struct Settings {
     pub ime: Vec<AppBinding>,
     /// App bundle id → profile 名稱，優先於輸入法綁定。
     pub apps: Vec<AppBinding>,
+    pub correction: CorrectionSettings,
+    /// 這些 App（bundle id）在組字文字的游標處放「│」（終端機不畫組字中的游標）。
+    pub inline_apps: Vec<String>,
+}
+
+/// 組字區錯字修正，對應核心的 [`Correction`]。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct CorrectionSettings {
+    pub enabled: bool,
+    /// 也用 AI 判斷（需要輸入法有綁定 AI profile）。
+    pub use_ai: bool,
+    /// 學到的常修正錯字在情境吻合、套用夠多次又沒被拒絕過時直接改。
+    pub auto_learned: bool,
+    /// 自己定義的自動改字，一行一組「錯的→對的」。
+    pub auto_rules: Vec<String>,
+}
+
+/// 檢查自動改字規則，回傳每條格式不對的規則的錯誤訊息（空行略過）；設定視窗顯示用。
+#[uniffi::export]
+pub fn check_auto_rules(lines: Vec<String>) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| hiime_core::correct::AutoRule::parse(l).err())
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -646,7 +820,7 @@ pub struct PrivacySettings {
     pub learning_retention_days: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct ProfileSettings {
     pub name: String,
     pub provider: Provider,
@@ -674,7 +848,7 @@ pub struct AppBinding {
     pub profile: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum, serde::Serialize, serde::Deserialize)]
 pub enum Provider {
     Ollama,
     Claude,
@@ -682,7 +856,7 @@ pub enum Provider {
     Apple,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum, serde::Serialize, serde::Deserialize)]
 pub enum Length {
     Short,
     Balanced,
@@ -801,6 +975,13 @@ impl From<Config> for Settings {
                 .collect(),
             ime: bindings(c.ime),
             apps: bindings(c.apps),
+            correction: CorrectionSettings {
+                enabled: c.correction.enabled,
+                use_ai: c.correction.use_ai,
+                auto_learned: c.correction.auto_learned,
+                auto_rules: c.correction.auto_rules,
+            },
+            inline_apps: c.display.inline_apps,
         }
     }
 }
@@ -850,7 +1031,12 @@ impl TryFrom<Settings> for Config {
             if cin_tables.iter().any(|e| e.id == id) {
                 return Err(format!("字根表 id「{id}」重複"));
             }
-            cin_tables.push(CinTableEntry { id, name, file });
+            cin_tables.push(CinTableEntry {
+                id,
+                name,
+                file,
+                buffered: t.buffered,
+            });
         }
         let ime = bindings(s.ime, "輸入法")?;
         for key in ime.keys() {
@@ -882,6 +1068,26 @@ impl TryFrom<Settings> for Config {
             profiles,
             ime,
             apps,
+            correction: Correction {
+                enabled: s.correction.enabled,
+                use_ai: s.correction.use_ai,
+                auto_learned: s.correction.auto_learned,
+                auto_rules: s
+                    .correction
+                    .auto_rules
+                    .iter()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect(),
+            },
+            display: Display {
+                inline_apps: s
+                    .inline_apps
+                    .iter()
+                    .map(|a| a.trim().to_string())
+                    .filter(|a| !a.is_empty())
+                    .collect(),
+            },
         })
     }
 }
@@ -932,7 +1138,7 @@ fn to_ai_profile(p: ProfileSettings) -> Result<(String, AiProfile), String> {
 const TEST_CONTEXT: &str = "今天天氣很好，我們";
 
 /// 測試結果：模型給的續寫（未排序、未去重）與實際耗時。
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct ProfileTest {
     pub suggestions: Vec<String>,
     pub millis: u64,
@@ -997,14 +1203,64 @@ fn utf16_cursor(text: &str, chars: usize) -> u32 {
 
 impl From<SessionResponse> for ImeResponse {
     fn from(r: SessionResponse) -> Self {
+        let range = |m: &hiime_core::session::Mark| {
+            let start = utf16_cursor(&r.engine.preedit, m.start);
+            (
+                start,
+                utf16_cursor(&r.engine.preedit, m.start + m.len) - start,
+            )
+        };
+        let marks = r
+            .marks
+            .iter()
+            .map(|m| {
+                let (start_utf16, len_utf16) = range(m);
+                let (alt_start_utf16, alt_len_utf16) = m.alt.as_deref().map_or((0, 0), range);
+                ImeMark {
+                    start_utf16,
+                    len_utf16,
+                    to: m.to.clone(),
+                    habit: m.habit,
+                    alt_start_utf16,
+                    alt_len_utf16,
+                    alt_to: m.alt.as_ref().map_or(String::new(), |a| a.to.clone()),
+                    alt_habit: m.alt.as_ref().is_some_and(|a| a.habit),
+                }
+            })
+            .collect();
+        let auto = r
+            .auto
+            .iter()
+            .map(|a| {
+                let start = utf16_cursor(&r.engine.preedit, a.start);
+                ImeAutoMark {
+                    start_utf16: start,
+                    len_utf16: utf16_cursor(&r.engine.preedit, a.start + a.len) - start,
+                    from: a.from.clone(),
+                }
+            })
+            .collect();
+        let (focus_start_utf16, focus_len_utf16) = match r.focus {
+            Some((start, len)) => {
+                let s = utf16_cursor(&r.engine.preedit, start);
+                (s, utf16_cursor(&r.engine.preedit, start + len) - s)
+            }
+            None => (0, 0),
+        };
         Self {
+            marks,
+            auto,
+            fix_selected: r.fix_selected.map_or(-1, |i| i as i32),
+            focus_start_utf16,
+            focus_len_utf16,
+            select_keys: r.select_keys,
+            inline: r.inline,
             consumed: r.engine.consumed,
             cursor_utf16: utf16_cursor(&r.engine.preedit, r.engine.cursor),
             commit: r.engine.commit,
             preedit: r.engine.preedit,
             candidates: r.engine.candidates,
             suggestions: r.suggestions,
-            selected: r.selected as u32,
             suggestion_local: r.local,
         }
     }
@@ -1118,6 +1374,7 @@ mod tests {
     fn cin_without_table_is_error() {
         let r = ImeSession::new_cin(
             "/nonexistent/config.toml".into(),
+            DICT.into(),
             None,
             Arc::new(NoopListener),
         );
@@ -1131,7 +1388,13 @@ mod tests {
         let config = dir.join("config.toml");
         let config_path = config.display().to_string();
         std::fs::write(&config, format!("cin_table = \"{TOY}\"\n")).unwrap();
-        let s = ImeSession::new_cin(config_path.clone(), None, Arc::new(NoopListener)).unwrap();
+        let s = ImeSession::new_cin(
+            config_path.clone(),
+            DICT.into(),
+            None,
+            Arc::new(NoopListener),
+        )
+        .unwrap();
         let tables = list_cin_tables(config_path.clone());
         let settings = load_settings(config_path.clone()).unwrap();
         // 表讀不到時名稱用檔名，設定照樣讀得進來。
@@ -1146,6 +1409,7 @@ mod tests {
             id: "toy".into(),
             name: "玩具".into(),
             file: TOY.into(),
+            buffered: false,
         };
         assert_eq!(tables, std::slice::from_ref(&want));
         assert_eq!(settings.cin_tables, [want]);
@@ -1155,6 +1419,7 @@ mod tests {
                 id: "my-table".into(),
                 name: "My Table".into(),
                 file: "/nonexistent/My Table.cin".into(),
+                buffered: false,
             }]
         );
     }
@@ -1193,7 +1458,13 @@ mod tests {
     fn new_cin_picks_table_by_id() {
         let (dir, config) = two_tables("pick");
         let open = |id: Option<&str>| {
-            ImeSession::new_cin(config.clone(), id.map(Into::into), Arc::new(NoopListener)).unwrap()
+            ImeSession::new_cin(
+                config.clone(),
+                DICT.into(),
+                id.map(Into::into),
+                Arc::new(NoopListener),
+            )
+            .unwrap()
         };
         let b = open(Some("b"));
         let unknown = open(Some("nope"));
@@ -1216,7 +1487,7 @@ mod tests {
     #[test]
     fn switch_cin_table_changes_table_and_ai_binding() {
         let (dir, config) = two_tables("switch");
-        let s = ImeSession::new_cin(config, None, Arc::new(NoopListener)).unwrap();
+        let s = ImeSession::new_cin(config, DICT.into(), None, Arc::new(NoopListener)).unwrap();
         s.switch_cin_table("b".into()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(s.active_cin_table().as_deref(), Some("b"));
@@ -1273,6 +1544,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             file: format!("{id}.cin"),
+            buffered: false,
         };
         assert_eq!(first, info("toy-2", "玩具"));
         assert_eq!(second, info("toy-3", "玩具"));
@@ -1294,6 +1566,7 @@ mod tests {
             id: "upper".into(),
             name: "U".into(),
             file: "UPPER.cin".into(),
+            buffered: false,
         });
         // 分大小寫的檔案系統上 UPPER.cin 找不到，upper.cin 就沒有被引用。
         let case_insensitive = dir.join("tables/UPPER.cin").exists();
@@ -1432,6 +1705,25 @@ mod tests {
     }
 
     #[test]
+    fn focus_is_converted_to_utf16() {
+        let r = ImeResponse::from(SessionResponse {
+            engine: hiime_core::engine::EngineResponse {
+                preedit: "😀日木".into(),
+                ..Default::default()
+            },
+            focus: Some((1, 1)),
+            select_keys: "0123".into(),
+            ..Default::default()
+        });
+        assert_eq!((r.focus_start_utf16, r.focus_len_utf16), (2, 1));
+        assert_eq!(r.select_keys, "0123");
+        assert_eq!(
+            ImeResponse::from(SessionResponse::default()).focus_len_utf16,
+            0
+        );
+    }
+
+    #[test]
     fn response_carries_suggestion_local() {
         let r = ImeResponse::from(SessionResponse {
             suggestions: vec![vec!["好".into()], vec!["嗎".into()]],
@@ -1464,6 +1756,7 @@ mod tests {
             id: "a".into(),
             name: "A".into(),
             file: "a.cin".into(),
+            buffered: false,
         });
         type Mutate = fn(&mut Settings);
         let cases: Vec<(&str, Mutate)> = vec![
@@ -1535,6 +1828,7 @@ mod tests {
         let config = Path::new(&config_path);
         let s = ImeSession::new_cin(
             config_path.clone(),
+            DICT.into(),
             Some("b".into()),
             Arc::new(NoopListener),
         )
@@ -1592,6 +1886,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let s = ImeSession::new_cin(
             config_path.clone(),
+            DICT.into(),
             None,
             Arc::new(ChannelListener(Mutex::new(tx))),
         )
@@ -1647,8 +1942,13 @@ mod tests {
             ),
         )
         .unwrap();
-        let s = ImeSession::new_cin(config.display().to_string(), None, Arc::new(NoopListener))
-            .unwrap();
+        let s = ImeSession::new_cin(
+            config.display().to_string(),
+            DICT.into(),
+            None,
+            Arc::new(NoopListener),
+        )
+        .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             s.ai_status(),
@@ -1768,5 +2068,172 @@ mod tests {
         let home = std::env::var("HOME").unwrap();
         assert_eq!(expand_home("~/a.cin"), format!("{home}/a.cin"));
         assert_eq!(expand_home("/x/a.cin"), "/x/a.cin");
+    }
+
+    #[test]
+    fn buffered_and_correction_settings_round_trip() {
+        let (dir, config) = two_tables("buffered-settings");
+        let defaults = std::fs::read_to_string(&config).unwrap();
+        let mut s = load_settings(config.clone()).unwrap();
+        assert!(!s.cin_tables[0].buffered);
+        assert_eq!(
+            s.correction,
+            CorrectionSettings {
+                enabled: false,
+                use_ai: true,
+                auto_learned: false,
+                auto_rules: Vec::new(),
+            }
+        );
+        // 預設值存檔後不寫出。
+        save_settings(config.clone(), s.clone()).unwrap();
+        let written = std::fs::read_to_string(&config).unwrap();
+        s.cin_tables[1].buffered = true;
+        s.correction = CorrectionSettings {
+            enabled: true,
+            use_ai: false,
+            auto_learned: true,
+            auto_rules: vec!["我再家→我在家".into()],
+        };
+        s.inline_apps = vec![" x.term ".into(), "".into()];
+        save_settings(config.clone(), s.clone()).unwrap();
+        let back = load_settings(config.clone()).unwrap();
+        s.inline_apps = vec!["x.term".into()];
+        let core = Config::load(Path::new(&config)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!defaults.contains("buffered") && !written.contains("buffered"));
+        assert!(!written.contains("correction"), "{written}");
+        assert!(!written.contains("inline_apps"), "{written}");
+        assert_eq!(back, s);
+        assert!(core.cin_tables[1].buffered && !core.cin_tables[0].buffered);
+        assert!(core.correction.enabled && !core.correction.use_ai);
+        assert!(core.correction.auto_learned);
+        assert_eq!(core.correction.auto_rules, ["我再家→我在家"]);
+    }
+
+    #[test]
+    fn check_auto_rules_reports_bad_lines() {
+        let errors = check_auto_rules(vec!["我再家→我在家".into(), " ".into(), "再→在家".into()]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("再→在家"), "{errors:?}");
+    }
+
+    #[test]
+    fn reload_config_applies_buffered_table() {
+        let (dir, config_path) = two_tables("reload-buffered");
+        let s = ImeSession::new_cin(
+            config_path.clone(),
+            DICT.into(),
+            None,
+            Arc::new(NoopListener),
+        )
+        .unwrap();
+        assert_eq!(first_char(&s), "日", "沒開整段組字：選字就送出");
+        let mut settings = load_settings(config_path.clone()).unwrap();
+        settings.cin_tables[0].buffered = true;
+        save_settings(config_path.clone(), settings).unwrap();
+        s.reload_config(config_path.clone()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        type_keys(&s, "a");
+        let r = s.handle_key(ImeKey::Space, false, false);
+        assert!(r.commit.is_empty());
+        assert_eq!(r.preedit, "日");
+        // 失焦收尾：送出組好的字，不送字根。
+        type_keys(&s, "a");
+        assert_eq!(s.flush_composition(), "日");
+        assert!(!s.handle_key(ImeKey::Enter, false, false).consumed);
+    }
+
+    #[test]
+    fn switch_cin_table_applies_buffered() {
+        let (dir, config_path) = two_tables("switch-buffered");
+        let mut settings = load_settings(config_path.clone()).unwrap();
+        settings.cin_tables[1].buffered = true;
+        save_settings(config_path.clone(), settings).unwrap();
+        let s =
+            ImeSession::new_cin(config_path, DICT.into(), None, Arc::new(NoopListener)).unwrap();
+        s.switch_cin_table("b".into()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        type_keys(&s, "a");
+        assert_eq!(s.handle_key(ImeKey::Space, false, false).preedit, "月");
+        assert_eq!(s.handle_key(ImeKey::Enter, false, false).commit, "月");
+    }
+
+    #[test]
+    fn phrases_load_only_when_correction_is_on_and_failures_are_retried() {
+        let cache = Mutex::new(None);
+        let mut config = Config::default();
+        assert!(
+            lexicon_cached(&cache, &config, DICT, None).is_none(),
+            "沒開錯字修正不載入"
+        );
+        assert!(cache.lock().unwrap().is_none());
+        config.correction.enabled = true;
+        for bad in ["", "/nonexistent/dict.txt"] {
+            assert!(lexicon_cached(&cache, &config, bad, None).is_none());
+            assert!(cache.lock().unwrap().is_none(), "讀不到不記住：{bad:?}");
+        }
+        assert!(
+            lexicon_cached(&cache, &config, DICT, None).is_some_and(|l| l.phrases.contains("你好"))
+        );
+        assert!(cache.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn marks_are_converted_to_utf16() {
+        let r = ImeResponse::from(SessionResponse {
+            engine: hiime_core::engine::EngineResponse {
+                preedit: "😀日木".into(),
+                ..Default::default()
+            },
+            marks: vec![
+                hiime_core::session::Mark {
+                    start: 0,
+                    len: 1,
+                    to: "好".into(),
+                    alt: None,
+                    habit: false,
+                },
+                hiime_core::session::Mark {
+                    start: 2,
+                    len: 1,
+                    to: "火".into(),
+                    alt: Some(Box::new(hiime_core::session::Mark {
+                        start: 0,
+                        len: 1,
+                        to: "你".into(),
+                        alt: None,
+                        habit: true,
+                    })),
+                    habit: false,
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            r.marks,
+            [
+                ImeMark {
+                    start_utf16: 0,
+                    len_utf16: 2,
+                    to: "好".into(),
+                    habit: false,
+                    alt_start_utf16: 0,
+                    alt_len_utf16: 0,
+                    alt_to: String::new(),
+                    alt_habit: false,
+                },
+                ImeMark {
+                    start_utf16: 3,
+                    len_utf16: 1,
+                    to: "火".into(),
+                    habit: false,
+                    alt_start_utf16: 0,
+                    alt_len_utf16: 2,
+                    alt_to: "你".into(),
+                    alt_habit: true,
+                },
+            ]
+        );
     }
 }

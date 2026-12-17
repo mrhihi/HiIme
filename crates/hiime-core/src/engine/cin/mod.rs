@@ -13,15 +13,38 @@
 //! - Space：送出第一個候選；沒有候選時忽略。
 //! - Enter：把已打的鍵原樣送出（例如要打英文）。Backspace 刪最後一鍵，Esc 清除。
 //! - Tab 一律不吃。
+//!
+//! 整段組字（[`CinEngine::buffered`]，每張表各自設定）：選到的字先插入組字區的游標處，不送出；
+//! 組字區有字時，沒在組字的按鍵也由引擎處理：
+//! - Space／↓（沒有碼）：叫出游標前那個字（游標在最前面時是第一個字）的同碼候選來改選；
+//!   原樣插入的字元沒有碼，不動作。改選中選字鍵／`Key::Select`／Space／Enter（第一個）換掉那個字，
+//!   Esc／Backspace 只關掉候選，其他鍵忽略；改選中選字鍵一律選字（沒有碼可加）。
+//! - ← →（沒有碼）：在字之間移動游標。
+//! - 表中沒有的可列印字元（沒有碼）：原樣插入游標處。有碼時照舊忽略。
+//! - Backspace：有碼時刪最後一鍵，沒有碼時刪游標前的字。Esc：有碼時清掉碼，沒有碼時清空組字區。
+//! - Enter：送出組字區；有還沒選字的碼時，碼的原始按鍵放在游標處一起送出。
+//! - preedit 是「游標前的字＋字根顯示名稱＋游標後的字」，游標在字根之後。
+//!   沒有碼而游標不在最後（或正在改選）時，[`Engine::focus`] 標出 ↓ 會改選的字，給不畫組字游標的 App 看。
+//! - [`Engine::composed_text`] 是組字區的文字（不含字根）；失焦時 [`Engine::flush`] 只送出它。
+//!
+//! 錯字修正（只在整段組字時提供）：組字區中用 Space 或第一個選字鍵選到的字（`Auto`）是可修正的位置，
+//! 候選是同碼字（最多 [`MAX_SAME_CODE`] 個），以及注音詞庫查到的同音字、近音字（聲調不同、
+//! ㄓㄔㄕ↔ㄗㄘㄙ，見 [`Homophones`]；要先以 [`CinEngine::homophones`] 給索引，表中查不到碼的字略過）。
+//! 用萬用字元、第 2 個以後的候選選到的字、改選過或修正過的字、原樣插入的字元都不列入。
+//! 同音、近音字的修正連同碼一起換掉（用該字最短的碼）。
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::{fs, io};
 
-use super::{Engine, EngineResponse, Key};
+use super::bopomofo::Homophones;
+use super::{Alt, AltKind, Engine, EngineResponse, Fix, FixSlot, Key};
 
 /// 萬用字元。
 const WILDCARD: char = '*';
+/// 每個可修正位置最多幾個同碼候選。
+pub const MAX_SAME_CODE: usize = 8;
 
 #[derive(Debug, Default)]
 pub struct CinTable {
@@ -34,6 +57,8 @@ pub struct CinTable {
     chardef: Vec<(String, String)>,
     /// 碼 → 字（依檔案順序），供一般查詢。
     by_code: HashMap<String, Vec<String>>,
+    /// 字 → 最短的碼（一樣長時取先出現的），換成同音字時用。
+    by_char: HashMap<String, String>,
     max_code_len: usize,
 }
 
@@ -82,6 +107,13 @@ impl CinTable {
                             .entry(head.to_string())
                             .or_default()
                             .push(rest.to_string());
+                        let shorter = table
+                            .by_char
+                            .get(rest)
+                            .is_none_or(|c| head.chars().count() < c.chars().count());
+                        if shorter {
+                            table.by_char.insert(rest.to_string(), head.to_string());
+                        }
                         table.chardef.push((head.to_string(), rest.to_string()));
                     }
                     Section::CharDef => {}
@@ -131,10 +163,44 @@ fn glob(pattern: &[char], text: &[char]) -> bool {
     }
 }
 
+/// 整段組字時，組字區中的字是怎麼來的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// 用 Space 或第一個選字鍵選了第一個候選：可修正。
+    Auto,
+    /// 選了第 2 個以後的候選、用萬用字元、改選過或修正過。
+    Chosen,
+    /// 原樣插入的字元。
+    Literal,
+}
+
+#[derive(Debug, Clone)]
+struct Slot {
+    text: String,
+    /// 這個字的碼；原樣插入的字元是空字串。
+    code: String,
+    how: How,
+    /// `Auto` 字的修正候選與換成它時的碼，插入時算好（不在每個按鍵重算）；其他字是空的。
+    alts: Vec<(Alt, String)>,
+    /// 用 [`Engine::apply_fixes`] 修正過的字：修正前的字與碼（[`Engine::revert_fixes`] 用）。
+    before_fix: Option<(String, String)>,
+}
+
 pub struct CinEngine {
     table: CinTable,
     code: String,
     candidates: Vec<String>,
+    /// 整段組字：選到的字先留在組字區，Enter 才送出。
+    buffered: bool,
+    buffer: Vec<Slot>,
+    /// 組字區的游標，以字為單位，0..=buffer.len()。
+    cursor: usize,
+    /// 目前的候選是在改選游標前的字。
+    reselect: bool,
+    /// 同音、近音字索引；`None` 時修正候選只有同碼字。
+    homophones: Option<Arc<Homophones>>,
+    /// 上一次改選前後的字（見 [`Engine::take_reselection`]）。
+    reselected: Option<(String, String)>,
 }
 
 impl CinEngine {
@@ -143,7 +209,25 @@ impl CinEngine {
             table,
             code: String::new(),
             candidates: Vec::new(),
+            buffered: false,
+            buffer: Vec::new(),
+            cursor: 0,
+            reselect: false,
+            homophones: None,
+            reselected: None,
         }
+    }
+
+    /// 設定錯字修正用的同音、近音字索引（見模組說明）。
+    pub fn homophones(mut self, homophones: Option<Arc<Homophones>>) -> Self {
+        self.homophones = homophones;
+        self
+    }
+
+    /// 開啟或關閉整段組字（見模組說明）。
+    pub fn buffered(mut self, on: bool) -> Self {
+        self.buffered = on;
+        self
     }
 
     fn set_code(&mut self, code: String) {
@@ -155,6 +239,14 @@ impl CinEngine {
         self.code = code;
     }
 
+    fn clear(&mut self) {
+        self.set_code(String::new());
+        self.buffer.clear();
+        self.cursor = 0;
+        self.reselect = false;
+        self.reselected = None;
+    }
+
     fn commit(&mut self, text: String) -> EngineResponse {
         self.set_code(String::new());
         EngineResponse {
@@ -164,9 +256,9 @@ impl CinEngine {
         }
     }
 
-    fn response(&self) -> EngineResponse {
-        let preedit: String = self
-            .code
+    /// 字根的顯示名稱。
+    fn code_display(&self) -> String {
+        self.code
             .chars()
             .map(|c| {
                 self.table
@@ -175,7 +267,11 @@ impl CinEngine {
                     .cloned()
                     .unwrap_or(c.to_string())
             })
-            .collect();
+            .collect()
+    }
+
+    fn response(&self) -> EngineResponse {
+        let preedit = self.code_display();
         EngineResponse {
             consumed: true,
             cursor: preedit.chars().count(),
@@ -184,10 +280,197 @@ impl CinEngine {
             candidates: self.candidates.clone(),
         }
     }
+
+    fn selkey_index(&self, c: char) -> Option<usize> {
+        self.table.selkey.iter().position(|&k| k == c)
+    }
+
+    fn text(slots: &[Slot]) -> String {
+        slots.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn buffered_response(&self, commit: String) -> EngineResponse {
+        let before = Self::text(&self.buffer[..self.cursor]);
+        let keys = self.code_display();
+        EngineResponse {
+            consumed: true,
+            commit,
+            cursor: before.chars().count() + keys.chars().count(),
+            preedit: before + &keys + &Self::text(&self.buffer[self.cursor..]),
+            candidates: self.candidates.clone(),
+        }
+    }
+
+    fn insert(&mut self, slot: Slot) {
+        self.buffer.insert(self.cursor, slot);
+        self.cursor += 1;
+    }
+
+    /// 選第 `i` 個候選插入組字區；第一個候選算 `Auto`（萬用字元查到的除外）。
+    fn choose(&mut self, i: usize) {
+        let Some(text) = self.candidates.get(i).cloned() else {
+            return;
+        };
+        let how = if i == 0 && !self.table.uses_wildcard(&self.code) {
+            How::Auto
+        } else {
+            How::Chosen
+        };
+        let code = std::mem::take(&mut self.code);
+        self.set_code(String::new());
+        let alts = if how == How::Auto {
+            self.alts(&text, &code)
+        } else {
+            Vec::new()
+        };
+        self.insert(Slot {
+            text,
+            code,
+            how,
+            alts,
+            before_fix: None,
+        });
+    }
+
+    /// 改選的對象：游標前的字，游標在最前面時是第一個字。
+    fn reselect_target(&self) -> usize {
+        self.cursor.max(1) - 1
+    }
+
+    fn start_reselect(&mut self) {
+        let slot = &self.buffer[self.reselect_target()];
+        if slot.how == How::Literal {
+            return;
+        }
+        self.candidates = self.table.lookup(&slot.code);
+        self.reselect = !self.candidates.is_empty();
+    }
+
+    fn handle_reselect_key(&mut self, key: Key) {
+        let pick = match key {
+            Key::Select(i) => Some(i),
+            Key::Space | Key::Enter => Some(0),
+            Key::Char(c) => self.selkey_index(c),
+            Key::Esc | Key::Backspace => {
+                self.reselect = false;
+                self.candidates.clear();
+                None
+            }
+            _ => None,
+        };
+        if let Some(text) = pick.and_then(|i| self.candidates.get(i).cloned()) {
+            let target = self.reselect_target();
+            let before = Self::text(&self.buffer);
+            let changed = self.buffer[target].text != text;
+            let slot = &mut self.buffer[target];
+            slot.text = text;
+            slot.how = How::Chosen;
+            slot.alts.clear();
+            self.reselect = false;
+            self.candidates.clear();
+            if changed {
+                self.reselected = Some((before, Self::text(&self.buffer)));
+            }
+        }
+    }
+
+    fn handle_buffered(&mut self, key: Key) -> EngineResponse {
+        let idle = self.code.is_empty() && self.buffer.is_empty();
+        if key == Key::Tab || (idle && !matches!(key, Key::Char(_))) {
+            return EngineResponse::pass();
+        }
+        if self.reselect {
+            self.handle_reselect_key(key);
+            return self.buffered_response(String::new());
+        }
+        let mut commit = String::new();
+        match key {
+            Key::Select(i) => self.choose(i),
+            Key::Char(c) => {
+                let is_input = self.table.is_key(c) || (c == WILDCARD && !self.code.is_empty());
+                match self.selkey_index(c) {
+                    Some(i) if !self.table.is_key(c) && i < self.candidates.len() => self.choose(i),
+                    _ if is_input => {
+                        if self.code.chars().count() < self.table.max_code_len {
+                            let mut code = self.code.clone();
+                            code.push(c);
+                            self.set_code(code);
+                        }
+                    }
+                    _ if idle => return EngineResponse::pass(),
+                    _ if self.code.is_empty() => self.insert(Slot {
+                        text: c.to_string(),
+                        code: String::new(),
+                        how: How::Literal,
+                        alts: Vec::new(),
+                        before_fix: None,
+                    }),
+                    _ => {}
+                }
+            }
+            Key::Space | Key::Down if self.code.is_empty() => self.start_reselect(),
+            Key::Space => self.choose(0),
+            Key::Enter => {
+                commit = Self::text(&self.buffer[..self.cursor])
+                    + &self.code
+                    + &Self::text(&self.buffer[self.cursor..]);
+                self.clear();
+            }
+            Key::Backspace => {
+                if !self.code.is_empty() {
+                    let mut code = self.code.clone();
+                    code.pop();
+                    self.set_code(code);
+                } else if self.cursor > 0 {
+                    self.cursor -= 1;
+                    self.buffer.remove(self.cursor);
+                }
+            }
+            Key::Esc => {
+                if self.code.is_empty() {
+                    self.clear();
+                } else {
+                    self.set_code(String::new());
+                }
+            }
+            Key::Left if self.code.is_empty() => self.cursor = self.cursor.saturating_sub(1),
+            Key::Right if self.code.is_empty() => {
+                self.cursor = (self.cursor + 1).min(self.buffer.len());
+            }
+            Key::Tab | Key::Left | Key::Right | Key::Up | Key::Down => {}
+        }
+        self.buffered_response(commit)
+    }
+
+    /// 用 `code` 打出的 `current` 的修正候選與換成它時的碼：同碼字在前，再來是同音字、近音字。
+    fn alts(&self, current: &str, code: &str) -> Vec<(Alt, String)> {
+        let mut out: Vec<(Alt, String)> = Vec::new();
+        let same = self.table.by_code.get(code).into_iter().flatten();
+        for text in same.filter(|t| *t != current).take(MAX_SAME_CODE) {
+            let alt = Alt {
+                text: text.clone(),
+                kind: AltKind::SameCode,
+            };
+            out.push((alt, code.to_string()));
+        }
+        let sounds = self.homophones.as_ref().map(|h| h.alts(current));
+        for alt in sounds.into_iter().flatten() {
+            if out.iter().any(|(a, _)| a.text == alt.text) {
+                continue;
+            }
+            if let Some(code) = self.table.by_char.get(&alt.text) {
+                out.push((alt, code.clone()));
+            }
+        }
+        out
+    }
 }
 
 impl Engine for CinEngine {
     fn handle_key(&mut self, key: Key) -> EngineResponse {
+        if self.buffered {
+            return self.handle_buffered(key);
+        }
         if key == Key::Tab || (self.code.is_empty() && !matches!(key, Key::Char(_))) {
             return EngineResponse::pass();
         }
@@ -236,7 +519,126 @@ impl Engine for CinEngine {
     }
 
     fn reset(&mut self) {
-        self.set_code(String::new());
+        self.clear();
+    }
+
+    /// 整段組字時是組字區的文字（不含字根）；否則是空字串。
+    fn composed_text(&self) -> String {
+        Self::text(&self.buffer)
+    }
+
+    /// 表的 `%selkey`；沒有寫時用 1–9。
+    fn select_keys(&self) -> String {
+        if self.table.selkey.is_empty() {
+            "123456789".to_string()
+        } else {
+            self.table.selkey.iter().collect()
+        }
+    }
+
+    /// 整段組字、沒有碼時，游標不在最後或正在改選：標示 ↓ 會改選（或正在改選）的字。
+    fn focus(&self) -> Option<(usize, usize)> {
+        if !self.code.is_empty() || self.buffer.is_empty() {
+            return None;
+        }
+        if self.cursor == self.buffer.len() && !self.reselect {
+            return None;
+        }
+        let target = self.reselect_target();
+        let start = Self::text(&self.buffer[..target]).chars().count();
+        Some((start, self.buffer[target].text.chars().count()))
+    }
+
+    fn fix_slots(&self) -> Vec<FixSlot> {
+        self.fix_slots_with(&|_| Vec::new())
+    }
+
+    /// `targets` 給的字有碼（表中查得到）而且不在原本的候選中時，加在最後（[`AltKind::Learned`]）。
+    fn fix_slots_with(&self, targets: &dyn Fn(char) -> Vec<char>) -> Vec<FixSlot> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for slot in &self.buffer {
+            if slot.how == How::Auto {
+                let mut alts: Vec<Alt> = slot.alts.iter().map(|(a, _)| a.clone()).collect();
+                let mut chars = slot.text.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    for to in targets(ch).into_iter().map(String::from) {
+                        if self.table.by_char.contains_key(&to)
+                            && !alts.iter().any(|a| a.text == to)
+                        {
+                            alts.push(Alt {
+                                text: to,
+                                kind: AltKind::Learned,
+                            });
+                        }
+                    }
+                }
+                if !alts.is_empty() {
+                    out.push(FixSlot {
+                        start,
+                        text: slot.text.clone(),
+                        alts,
+                    });
+                }
+            }
+            start += slot.text.chars().count();
+        }
+        out
+    }
+
+    fn take_reselection(&mut self) -> Option<(String, String)> {
+        self.reselected.take()
+    }
+
+    fn apply_fixes(&mut self, fixes: &[Fix]) -> EngineResponse {
+        let mut changes = Vec::new();
+        let mut start = 0;
+        for (i, slot) in self.buffer.iter().enumerate() {
+            let fix = fixes
+                .iter()
+                .find(|f| f.start == start && f.from == slot.text && slot.how == How::Auto);
+            // 常改成的字不在原本的候選中，用該字最短的碼。
+            if let Some(fix) = fix
+                && let Some(code) = slot
+                    .alts
+                    .iter()
+                    .find(|(a, _)| a.text == fix.to)
+                    .map(|(_, code)| code)
+                    .or_else(|| self.table.by_char.get(&fix.to))
+            {
+                changes.push((i, fix.to.clone(), code.clone()));
+            }
+            start += slot.text.chars().count();
+        }
+        for (i, text, code) in changes {
+            let old = &self.buffer[i];
+            self.buffer[i] = Slot {
+                text,
+                code,
+                how: How::Chosen,
+                alts: Vec::new(),
+                before_fix: Some((old.text.clone(), old.code.clone())),
+            };
+        }
+        self.buffered_response(String::new())
+    }
+
+    fn revert_fixes(&mut self, fixes: &[Fix]) -> EngineResponse {
+        let mut start = 0;
+        for slot in &mut self.buffer {
+            let len = slot.text.chars().count();
+            if let Some((text, code)) = &slot.before_fix
+                && fixes
+                    .iter()
+                    .any(|f| f.start == start && f.from == slot.text && f.to == *text)
+            {
+                slot.text = text.clone();
+                slot.code = code.clone();
+                slot.before_fix = None;
+            }
+            start += len;
+        }
+        self.buffered_response(String::new())
     }
 }
 
@@ -353,5 +755,334 @@ mod tests {
         assert!(!e.handle_key(Key::Tab).consumed, "Tab 一律不吃");
         assert!(e.handle_key(Key::Char('Z')).consumed);
         assert!(e.handle_key(Key::Left).consumed);
+    }
+
+    // ---- 整段組字 ----
+
+    fn buffered() -> CinEngine {
+        CinEngine::new(toy()).buffered(true)
+    }
+
+    fn keys(e: &mut CinEngine, keys: &[Key]) -> EngineResponse {
+        let mut last = EngineResponse::pass();
+        for &k in keys {
+            last = e.handle_key(k);
+        }
+        last
+    }
+
+    #[test]
+    fn buffered_selection_stays_until_enter() {
+        let mut e = buffered();
+        let r = type_keys(&mut e, "a ab2");
+        assert!(r.commit.is_empty());
+        assert_eq!(r.preedit, "日菓");
+        assert_eq!(r.cursor, 2);
+        assert!(r.candidates.is_empty());
+        assert_eq!(e.composed_text(), "日菓");
+        let r = type_keys(&mut e, "c");
+        assert_eq!(r.preedit, "日菓丙", "字根顯示在游標處");
+        assert_eq!(e.composed_text(), "日菓", "組好的句子不含字根");
+        let r = e.handle_key(Key::Space);
+        assert_eq!(r.preedit, "日菓木");
+        let r = e.handle_key(Key::Enter);
+        assert_eq!(r.commit, "日菓木");
+        assert_eq!(r.preedit, "");
+        assert!(r.consumed);
+        assert!(
+            !e.handle_key(Key::Enter).consumed,
+            "空了之後 Enter 交給 App"
+        );
+    }
+
+    #[test]
+    fn buffered_arrows_move_cursor_and_insert_there() {
+        let mut e = buffered();
+        type_keys(&mut e, "a c ");
+        e.handle_key(Key::Left);
+        let r = type_keys(&mut e, "d");
+        assert_eq!(r.preedit, "日丁木");
+        assert_eq!(r.cursor, 2);
+        let r = e.handle_key(Key::Space);
+        assert_eq!(r.preedit, "日火木");
+        assert_eq!(r.cursor, 2);
+        // 有碼時 ← → 不動游標。
+        type_keys(&mut e, "a");
+        let r = e.handle_key(Key::Left);
+        assert_eq!(r.preedit, "日火甲木");
+        e.handle_key(Key::Esc);
+        let r = keys(&mut e, &[Key::Left, Key::Left, Key::Left, Key::Right]);
+        assert_eq!(r.cursor, 1, "游標停在邊界");
+    }
+
+    #[test]
+    fn buffered_space_reselects_char_before_cursor() {
+        let mut e = buffered();
+        type_keys(&mut e, "ab a ");
+        e.handle_key(Key::Left);
+        let r = e.handle_key(Key::Space);
+        assert_eq!(r.candidates, ["果", "菓"]);
+        let r = type_keys(&mut e, "2");
+        assert_eq!(r.preedit, "菓日");
+        assert!(r.candidates.is_empty());
+        // 改選中 Esc 只關掉候選；↓ 也能叫出候選。
+        assert!(!e.handle_key(Key::Down).candidates.is_empty());
+        let r = e.handle_key(Key::Esc);
+        assert!(r.candidates.is_empty());
+        assert_eq!(r.preedit, "菓日");
+        // 游標在最前面時改選第一個字。
+        e.handle_key(Key::Left);
+        e.handle_key(Key::Space);
+        let r = e.handle_key(Key::Select(0));
+        assert_eq!(r.preedit, "果日");
+    }
+
+    #[test]
+    fn buffered_focus_marks_reselect_target_and_enter_picks_first() {
+        let mut e = buffered();
+        type_keys(&mut e, "ab a ");
+        assert_eq!(e.focus(), None, "游標在最後時不標示");
+        e.handle_key(Key::Left);
+        assert_eq!(e.focus(), Some((0, 1)), "標示 ↓ 會改選的字（游標前）");
+        type_keys(&mut e, "c");
+        assert_eq!(e.focus(), None, "有碼時不標示");
+        e.handle_key(Key::Esc);
+        e.handle_key(Key::Right);
+        e.handle_key(Key::Space);
+        assert_eq!(e.focus(), Some((1, 1)), "改選中游標在最後也標示");
+        let r = e.handle_key(Key::Enter);
+        assert_eq!(r.preedit, "果日", "改選中 Enter 選第一個");
+        assert!(r.commit.is_empty());
+        assert_eq!(e.focus(), None);
+    }
+
+    #[test]
+    fn select_keys_follow_selkey() {
+        assert_eq!(buffered().select_keys(), "123");
+        let mut table = toy();
+        table.selkey.clear();
+        assert_eq!(CinEngine::new(table).select_keys(), "123456789");
+    }
+
+    #[test]
+    fn buffered_literal_chars_are_inserted() {
+        let mut e = buffered();
+        assert!(!e.handle_key(Key::Char('Z')).consumed, "空的時候交給 App");
+        type_keys(&mut e, "a ");
+        let r = type_keys(&mut e, "，1");
+        assert_eq!(
+            r.preedit, "日，1",
+            "表中沒有的字元與沒有候選時的選字鍵原樣插入"
+        );
+        // 原樣插入的字元沒有碼，Space 不改選。
+        let r = e.handle_key(Key::Space);
+        assert!(r.candidates.is_empty());
+        // 有碼時忽略。
+        type_keys(&mut e, "a");
+        let r = type_keys(&mut e, "Z");
+        assert_eq!(r.preedit, "日，1甲");
+    }
+
+    #[test]
+    fn buffered_backspace_and_esc_in_order() {
+        let mut e = buffered();
+        type_keys(&mut e, "a c ab");
+        let r = e.handle_key(Key::Backspace);
+        assert_eq!(r.preedit, "日木甲", "先刪碼");
+        e.handle_key(Key::Backspace);
+        let r = e.handle_key(Key::Backspace);
+        assert_eq!(r.preedit, "日", "沒碼時刪游標前的字");
+        type_keys(&mut e, "c");
+        let r = e.handle_key(Key::Esc);
+        assert_eq!(r.preedit, "日", "有碼時 Esc 只清碼");
+        let r = e.handle_key(Key::Esc);
+        assert_eq!(r.preedit, "");
+        assert!(r.consumed);
+        assert!(!e.handle_key(Key::Backspace).consumed, "全空時交給 App");
+        assert!(!e.handle_key(Key::Esc).consumed);
+    }
+
+    #[test]
+    fn buffered_enter_commits_pending_code_at_cursor() {
+        let mut e = buffered();
+        type_keys(&mut e, "a c ");
+        e.handle_key(Key::Left);
+        type_keys(&mut e, "ab");
+        assert_eq!(e.handle_key(Key::Enter).commit, "日ab木");
+    }
+
+    #[test]
+    fn buffered_flush_drops_pending_code() {
+        let mut e = buffered();
+        type_keys(&mut e, "a ab");
+        assert_eq!(e.flush(), "日");
+        assert!(!e.handle_key(Key::Backspace).consumed, "已清空");
+        let mut plain = CinEngine::new(toy());
+        type_keys(&mut plain, "ab");
+        assert_eq!(plain.flush(), "", "沒開整段組字時不送出字根");
+    }
+
+    #[test]
+    fn buffered_tab_is_never_consumed() {
+        let mut e = buffered();
+        type_keys(&mut e, "a ");
+        assert!(!e.handle_key(Key::Tab).consumed);
+    }
+
+    // ---- 錯字修正 ----
+
+    /// 「在」有兩個碼（最短的是 ad），「債」不在表中。
+    const SOUND: &str = "%selkey 123\n%keyname begin\na 甲\ns 乙\nd 丙\np 丁\n%keyname end\n\
+        %chardef begin\nas 再\nas 載\nasd 在\nad 在\nap 仔\nd 二\n%chardef end\n";
+    const SOUND_DICT: &str = "\
+ㄗㄞˋ 再 -3.0
+ㄗㄞˋ 在 -2.5
+ㄗㄞˋ 載 -3.5
+ㄗㄞˇ 仔 -4.0
+ㄓㄞˋ 債 -3.8
+ㄦˋ 二 -3.0
+";
+
+    fn sound_engine() -> CinEngine {
+        let dict = super::super::bopomofo::Dictionary::parse(SOUND_DICT);
+        CinEngine::new(CinTable::parse(SOUND).unwrap())
+            .buffered(true)
+            .homophones(Some(Arc::new(Homophones::from_dictionary(&dict))))
+    }
+
+    #[test]
+    fn fix_slots_list_only_auto_chars() {
+        let mut e = sound_engine();
+        type_keys(&mut e, "as as2，d ");
+        let slots = e.fix_slots();
+        // 第 2 個字選了第 2 個候選（Chosen）、「，」原樣插入，都不列入；「二」沒有同音字也不列入。
+        assert_eq!(slots.len(), 1);
+        assert_eq!((slots[0].start, slots[0].text.as_str()), (0, "再"));
+        let alts: Vec<(&str, AltKind)> = slots[0]
+            .alts
+            .iter()
+            .map(|a| (a.text.as_str(), a.kind))
+            .collect();
+        // 同碼字在前（「載」不重複列為同音），再來是同音、近音；不在表中的「債」略過。
+        assert_eq!(
+            alts,
+            [
+                ("載", AltKind::SameCode),
+                ("在", AltKind::Homophone),
+                ("仔", AltKind::NearHomophone),
+            ]
+        );
+        // 改選過的字也不列入。
+        e.handle_key(Key::Left);
+        e.handle_key(Key::Left);
+        e.handle_key(Key::Left);
+        e.handle_key(Key::Space);
+        e.handle_key(Key::Select(0));
+        assert!(e.fix_slots().is_empty());
+    }
+
+    #[test]
+    fn without_homophones_only_same_code() {
+        let mut e = CinEngine::new(CinTable::parse(SOUND).unwrap()).buffered(true);
+        type_keys(&mut e, "as ");
+        let alts: Vec<String> = e.fix_slots()[0]
+            .alts
+            .iter()
+            .map(|a| a.text.clone())
+            .collect();
+        assert_eq!(alts, ["載"]);
+    }
+
+    #[test]
+    fn learned_targets_join_fix_slots_and_apply_with_their_code() {
+        let mut e = sound_engine();
+        type_keys(&mut e, "as d ");
+        // 「二」不是同音、同碼字但表中有碼；「在」已是同音候選，不重複列；「債」表中沒有，略過。
+        let targets = |c: char| {
+            if c == '再' {
+                vec!['二', '在', '債']
+            } else {
+                Vec::new()
+            }
+        };
+        let slots = e.fix_slots_with(&targets);
+        let alts: Vec<(&str, AltKind)> = slots[0]
+            .alts
+            .iter()
+            .map(|a| (a.text.as_str(), a.kind))
+            .collect();
+        assert_eq!(
+            alts,
+            [
+                ("載", AltKind::SameCode),
+                ("在", AltKind::Homophone),
+                ("仔", AltKind::NearHomophone),
+                ("二", AltKind::Learned),
+            ]
+        );
+        let r = e.apply_fixes(&[Fix {
+            start: 0,
+            from: "再".into(),
+            to: "二".into(),
+            source: super::super::FixSource::Local,
+        }]);
+        assert_eq!(r.preedit, "二二");
+    }
+
+    #[test]
+    fn revert_restores_char_and_code_and_fixes_it() {
+        let mut e = sound_engine();
+        type_keys(&mut e, "as d ");
+        let fix = |from: &str, to: &str| Fix {
+            start: 0,
+            from: from.into(),
+            to: to.into(),
+            source: super::super::FixSource::Local,
+        };
+        e.apply_fixes(&[fix("再", "在")]);
+        assert_eq!(
+            e.revert_fixes(&[fix("在", "載")]).preedit,
+            "在二",
+            "對不上套用前的字就不動"
+        );
+        assert_eq!(e.revert_fixes(&[fix("在", "再")]).preedit, "再二");
+        assert!(e.fix_slots().iter().all(|s| s.start != 0), "復原後固定");
+        // 碼也換回原本的 as：改選時列出 as 的候選。
+        e.handle_key(Key::Left);
+        assert_eq!(e.handle_key(Key::Space).candidates, ["再", "載"]);
+    }
+
+    #[test]
+    fn reselection_reports_old_and_new_char() {
+        let mut e = sound_engine();
+        type_keys(&mut e, "as ");
+        e.handle_key(Key::Space);
+        e.handle_key(Key::Select(0));
+        assert_eq!(e.take_reselection(), None, "選回同一個字不算");
+        e.handle_key(Key::Space);
+        e.handle_key(Key::Select(1));
+        assert_eq!(e.take_reselection(), Some(("再".into(), "載".into())));
+    }
+
+    #[test]
+    fn apply_fixes_replaces_char_and_code() {
+        let mut e = sound_engine();
+        type_keys(&mut e, "as d ");
+        let fix = |start, from: &str, to: &str| Fix {
+            start,
+            from: from.into(),
+            to: to.into(),
+            source: super::super::FixSource::Local,
+        };
+        let r = e.apply_fixes(&[fix(0, "再", "在"), fix(1, "不對", "一")]);
+        assert_eq!(r.preedit, "在二", "from 對不上的修正略過");
+        assert!(r.commit.is_empty());
+        assert!(
+            e.fix_slots().iter().all(|s| s.start != 0),
+            "修正過的字不再列入"
+        );
+        // 碼也換成「在」最短的碼 ad：改選時列出 ad 的候選。
+        e.handle_key(Key::Left);
+        assert_eq!(e.handle_key(Key::Space).candidates, ["在"]);
     }
 }

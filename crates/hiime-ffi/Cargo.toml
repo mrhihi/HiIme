@@ -12,5 +12,7 @@ crate-type = ["lib", "staticlib"]
 # UniFFI 為有 async 方法的 foreign trait 產生的程式碼會用到 `::async_trait`（MIT OR Apache-2.0）。
 async-trait = "0.1"
 hiime-core = { path = "../hiime-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }

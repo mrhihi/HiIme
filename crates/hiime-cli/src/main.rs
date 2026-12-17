@@ -3,12 +3,18 @@
 //! ```text
 //! hiime-cli bopomofo --dict data/bpmf/mcbopomofo-data.txt --keys "su3cl3 "
 //! hiime-cli cin --table tests/fixtures/toy.cin --keys "ab "
+//! hiime-cli cin --table tests/fixtures/toy.cin --buffered true --dict tests/fixtures/toy-phrases.txt --keys "a c <tab><enter><enter>"
 //! hiime-cli suggest --config config.example.toml --ime bopomofo --app test --context "今天天氣很好，我們"
 //! ```
 //!
 //! `--keys` 中的一般字元照字送出，空白是 Space；特殊鍵寫成 `<enter>`、`<bs>`、`<esc>`、
 //! `<tab>`、`<left>`、`<right>`、`<up>`、`<down>`，依索引（從 0 起）選候選寫成 `<sel:N>`。
-//! 每個按鍵印一行引擎回應，最後印出已送出與仍在組字中的文字。
+//! 每個按鍵印一行回應，最後印出已送出與仍在組字中的文字。
+//!
+//! 打字經過工作階段（不接 AI），開啟本機錯字修正：詞語取自 `--dict` 的詞庫（`cin` 可省略，省略時沒有詞語），
+//! 有修正標示時印出 `標示=原字→修正@位置`（另一種改法接在 `／` 後，Tab 選到的加 `*`，
+//! 常修正的錯字加 `(常錯)`），自動改過的字印出 `已改=原字→改成@位置`；
+//! Tab 選修正、Enter 套用。`cin` 的 `--buffered true` 開啟整段組字。
 //!
 //! `suggest` 依設定檔解析（輸入法, App）對應的 AI profile，送出一次續寫請求，印出排序後的分段建議。
 
@@ -17,15 +23,19 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use std::sync::Arc;
+
 use hiime_core::ai::{CompletionRequest, build_provider, rank::rank};
 use hiime_core::config::Config;
-use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary};
+use hiime_core::correct::PhraseSet;
+use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary, Homophones};
 use hiime_core::engine::cin::{CinEngine, CinTable};
 use hiime_core::engine::{Engine, Key};
+use hiime_core::session::{Modifiers, Session};
 
 const USAGE: &str = "用法：
   hiime-cli bopomofo --dict <詞庫路徑> --keys <按鍵序列>
-  hiime-cli cin --table <.cin 路徑> --keys <按鍵序列>
+  hiime-cli cin --table <.cin 路徑> [--buffered true] [--dict <詞庫路徑>] --keys <按鍵序列>
   hiime-cli suggest --config <設定檔> --ime <輸入法> --app <App 識別> --context <上下文> [--preedit <組字中文字>]
 特殊鍵：空白=Space、<enter> <bs> <esc> <tab> <left> <right> <up> <down> <sel:N>";
 
@@ -57,27 +67,54 @@ fn run(args: Vec<String>) -> Result<(), String> {
         check_no_extra(&flags)?;
         return suggest(&config_path, &ime, &app, context, preedit);
     }
-    let data = match mode.as_str() {
-        "bopomofo" => take("--dict")?,
-        "cin" => take("--table")?,
-        _ => return Err(format!("不認得的子命令：{mode}")),
+    if !matches!(mode.as_str(), "bopomofo" | "cin") {
+        return Err(format!("不認得的子命令：{mode}"));
+    }
+    let dict_path = if mode == "bopomofo" {
+        Some(take("--dict")?)
+    } else {
+        take("--dict").ok()
+    };
+    let dict = dict_path
+        .map(|p| Dictionary::load(Path::new(&p)).map_err(|e| format!("無法載入詞庫 {p}：{e}")))
+        .transpose()?;
+    let phrases = dict.as_ref().map(PhraseSet::from_dictionary);
+    let homophones = dict
+        .as_ref()
+        .map(|d| std::sync::Arc::new(Homophones::from_dictionary(d)));
+    let engine: Box<dyn Engine> = match dict {
+        Some(dict) if mode == "bopomofo" => Box::new(BopomofoEngine::new(dict)),
+        _ => {
+            let table = take("--table")?;
+            let buffered = match take("--buffered").as_deref() {
+                Ok("true") => true,
+                Ok("false") | Err(_) => false,
+                Ok(other) => return Err(format!("--buffered 只能是 true 或 false：{other}")),
+            };
+            Box::new(
+                CinEngine::new(
+                    CinTable::load(Path::new(&table))
+                        .map_err(|e| format!("無法載入字根表 {table}：{e}"))?,
+                )
+                .buffered(buffered)
+                .homophones(homophones),
+            )
+        }
     };
     let keys = parse_keys(&take("--keys")?)?;
     check_no_extra(&flags)?;
-    let path = Path::new(&data);
-    let mut engine: Box<dyn Engine> = if mode == "bopomofo" {
-        Box::new(BopomofoEngine::new(
-            Dictionary::load(path).map_err(|e| format!("無法載入詞庫 {data}：{e}"))?,
-        ))
-    } else {
-        Box::new(CinEngine::new(
-            CinTable::load(path).map_err(|e| format!("無法載入字根表 {data}：{e}"))?,
-        ))
-    };
+    let mut config = Config::default();
+    config.correction.enabled = true;
+    config.correction.use_ai = false;
+    let mut session = Session::new(engine, mode, config, None);
+    if let Some(phrases) = phrases {
+        session.set_phrases(Arc::new(phrases));
+    }
     let mut committed = String::new();
     let mut preedit = String::new();
     for key in keys {
-        let r = engine.handle_key(key);
+        let s = session.handle_key(key, Modifiers::default());
+        let r = &s.engine;
         committed.push_str(&r.commit);
         if r.consumed {
             preedit = r.preedit.clone();
@@ -92,6 +129,29 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
             if !r.candidates.is_empty() {
                 line.push_str(&format!(" 候選={}", r.candidates.join(" ")));
+            }
+            let show = |m: &hiime_core::session::Mark, index: usize| {
+                let from: String = r.preedit.chars().skip(m.start).take(m.len).collect();
+                let star = if s.fix_selected == Some(index) {
+                    "*"
+                } else {
+                    ""
+                };
+                let habit = if m.habit { "(常錯)" } else { "" };
+                format!("{star}{from}→{}@{}{habit}", m.to, m.start)
+            };
+            for a in &s.auto {
+                let now: String = r.preedit.chars().skip(a.start).take(a.len).collect();
+                line.push_str(&format!(" 已改={}→{now}@{}", a.from, a.start));
+            }
+            let mut index = 0;
+            for m in &s.marks {
+                line.push_str(&format!(" 標示={}", show(m, index)));
+                index += 1;
+                if let Some(alt) = &m.alt {
+                    line.push_str(&format!("／{}", show(alt, index)));
+                    index += 1;
+                }
             }
         }
         println!("{line}");

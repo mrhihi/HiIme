@@ -1,4 +1,4 @@
-// IMK controller：把按鍵轉給 Rust 核心（hiime_ffi），依回應更新組字、候選窗與 AI 建議浮窗。
+// IMK controller：把按鍵轉給 Rust 核心（hiime_ffi），依回應更新組字與候選窗（含 AI 建議行）。
 // IMK 一律在主執行緒呼叫這裡；ImeSession 也只在主執行緒使用。
 
 import Carbon
@@ -42,8 +42,7 @@ enum Sessions {
     /// 最後一次 setApp 的 App 與安全輸入狀態；controller 動用 session 前若擁有者不是自己，要先重設。
     static var appOwner: [Mode: ObjectIdentifier] = [:]
     /// 設定檔不存在時核心停用 AI，打字照常。
-    static let configPath = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/HiIme/config.toml").path
+    static let configPath = hiimeConfigPath
     private static var cache: [Mode: ImeSession] = [:]
     /// 建立失敗的原因（例如沒設定字根表）。失敗也要記住，否則每個按鍵都會重讀設定檔與字根表；
     /// 設定存檔後（reloadAll）清掉，下次再試。
@@ -73,16 +72,21 @@ enum Sessions {
         }
     }
 
+    /// 注音詞庫；字根表也用它取錯字修正的詞語。
+    private static let dictPath = Bundle.main.path(forResource: "mcbopomofo-data", ofType: "txt")
+
     private static func create(_ mode: Mode) throws -> ImeSession {
         let listener = Listener(mode: mode)
         switch mode {
         case .bopomofo:
-            guard let dict = Bundle.main.path(forResource: "mcbopomofo-data", ofType: "txt") else {
+            guard let dict = dictPath else {
                 throw HiImeError.Load(message: "bundle 裡沒有詞庫")
             }
             return try ImeSession.newBopomofo(dictPath: dict, configPath: configPath, listener: listener)
         case .cin:
+            // 沒有詞庫時核心只是不用詞庫的詞語修正，打字照常。
             return try ImeSession.newCin(configPath: configPath,
+                                         dictPath: dictPath ?? "",
                                          tableId: UserDefaults.standard.string(forKey: activeTableKey),
                                          listener: listener)
         }
@@ -143,12 +147,14 @@ final class InputController: IMKInputController {
     static weak var active: InputController?
 
     // 同一時間只有一個 client 在打字，面板全行程共用。
+    /// 候選窗：錯字修正、候選字、AI 建議各一行，有內容的行才顯示。
     private static let candidatePanel = FloatingPanel()
-    private static let suggestionPanel = FloatingPanel()
     /// 短暫提示：模式無法使用的原因（例如字根表沒設定）、循環切換後的字根表名稱。
     private static let hintPanel = FloatingPanel()
     private static var hintHide: DispatchWorkItem?
-    private static let pageSize = 9
+    /// 候選窗的選字鍵（字根表是 `%selkey`，注音是 1–9），每頁的數量跟著它。
+    private var selectKeys = "123456789"
+    private var pageSize: Int { max(selectKeys.count, 1) }
 
     private var mode = Mode.bopomofo
     private var preedit = ""
@@ -157,7 +163,20 @@ final class InputController: IMKInputController {
     private var suggestions: [[String]] = []
     /// 和 `suggestions` 同順序：是否為學習紀錄的本機候選。
     private var suggestionLocal: [Bool] = []
-    private var selected = 0
+    /// 組字區中標示的錯字修正（preedit 的 UTF-16 範圍）。
+    private var marks: [ImeMark] = []
+    /// Tab 選到的修正（攤開每個修正與它的另一個選擇後的索引），-1 表示還沒選。
+    private var fixSelected = -1
+    /// 自動改過的字（Esc 復原）。
+    private var autoMarks: [ImeAutoMark] = []
+    /// preedit 中要特別標示的字（↓ 會改選的字），長度 0 表示沒有。
+    private var focus = NSRange(location: 0, length: 0)
+    /// preedit 中的游標（UTF-16）。
+    private var cursor = 0
+    /// 目前的 App 在組字文字的游標處放「│」（終端機，見設定的 inline_apps）。
+    private var inline = false
+    /// 目前交給 App 的組字文字（含游標標示「│」）；空表示沒有。
+    private var shownMarked = ""
     /// 上次告訴核心的安全輸入狀態。
     private var secure = false
     /// 切到這個模式後還沒按過鍵：模式無法使用時，第一個按鍵要顯示提示。
@@ -215,17 +234,18 @@ final class InputController: IMKInputController {
         // 所以也看實際按著的修飾鍵；一般 App 兩者相同。
         let option = flags.contains(.option) || NSEvent.modifierFlags.contains(.option)
         if !option, turnPage(event.keyCode) {
-            showCandidates(client)
+            showPanel(client)
             return true
         }
         guard var key = imeKey(event, option: option) else {
             log.debug("key 放行：無法對應的鍵 keyCode=\(event.keyCode, privacy: .public)")
             return false
         }
-        // 引擎把 1–9 對應到候選清單開頭；翻頁後要換成絕對索引。
+        // 引擎把選字鍵對應到候選清單開頭；翻頁後要換成絕對索引。只換數字，避免搶走同時是字根鍵的選字鍵。
         if page > 0, !option, !candidates.isEmpty, case .char(let text) = key,
-           let n = Int(text), (1...Self.pageSize).contains(n) {
-            key = .select(index: UInt32(page * Self.pageSize + n - 1))
+           text.count == 1, let c = text.first, c.isNumber,
+           let n = selectKeys.firstIndex(of: c) {
+            key = .select(index: UInt32(page * pageSize + selectKeys.distance(from: selectKeys.startIndex, to: n)))
         }
         let before = suggestions.count
         let r = session.handleKey(key: key, shift: shift, option: option)
@@ -256,14 +276,14 @@ final class InputController: IMKInputController {
 
     /// 候選超過一頁時，← → 與 PageUp／PageDown 翻頁。回傳是否處理了這個鍵。
     private func turnPage(_ keyCode: UInt16) -> Bool {
-        guard candidates.count > Self.pageSize else { return false }
+        guard candidates.count > pageSize else { return false }
         let delta: Int
         switch Int(keyCode) {
         case kVK_LeftArrow, kVK_PageUp: delta = -1
         case kVK_RightArrow, kVK_PageDown: delta = 1
         default: return false
         }
-        let pages = (candidates.count + Self.pageSize - 1) / Self.pageSize
+        let pages = (candidates.count + pageSize - 1) / pageSize
         page = (page + delta + pages) % pages
         return true
     }
@@ -300,33 +320,162 @@ final class InputController: IMKInputController {
 
     private func apply(_ r: ImeResponse, client: IMKTextInput) {
         if !r.commit.isEmpty {
+            // 送出的文字取代組字文字。
             client.insertText(r.commit, replacementRange: Self.notFound)
+            shownMarked = ""
         }
+        inline = r.inline
+        suggestions = r.suggestions
+        suggestionLocal = r.suggestionLocal
+        marks = r.marks
+        fixSelected = Int(r.fixSelected)
+        autoMarks = r.auto
+        selectKeys = r.selectKeys
         // 沒被吃的鍵不改組字狀態（例如組字中按 Tab）。
         if r.consumed {
-            if r.preedit != preedit || !r.preedit.isEmpty {
-                setMarkedText(r.preedit, cursor: Int(r.cursorUtf16), client: client)
-            }
+            focus = NSRange(location: Int(r.focusStartUtf16), length: Int(r.focusLenUtf16))
             preedit = r.preedit
+            cursor = Int(r.cursorUtf16)
             if r.candidates != candidates {
                 candidates = r.candidates
                 page = 0
             }
+            render(client)
         }
-        suggestions = r.suggestions
-        suggestionLocal = r.suggestionLocal
-        selected = Int(r.selected)
-        showCandidates(client)
+        showPanel(client)
     }
 
     private static let notFound = NSRange(location: NSNotFound, length: 0)
 
-    private func setMarkedText(_ text: String, cursor: Int, client: IMKTextInput) {
-        let marked = NSAttributedString(string: text, attributes: [
+    /// 依目前狀態把組字文字交給 App。標示游標（`inline`）時，用 `inlineText` 的文字；
+    /// 否則用 `preedit` 加上樣式。兩者都是空的而 App 也沒有組字文字時不呼叫。
+    private func render(_ client: IMKTextInput) {
+        if inline {
+            let (text, at) = inlineText()
+            if text.isEmpty, shownMarked.isEmpty { return }
+            client.setMarkedText(NSAttributedString(string: text, attributes: [
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+            ]), selectionRange: NSRange(location: at, length: 0), replacementRange: Self.notFound)
+            shownMarked = text
+            return
+        }
+        if preedit.isEmpty, shownMarked.isEmpty { return }
+        setMarkedText(preedit, cursor: cursor, marks: marks, client: client)
+        shownMarked = preedit
+    }
+
+    /// 終端機不畫組字中的游標：游標不在最後（移動、改字中）時，在游標處放「│」。
+    /// 回傳文字與游標位置（UTF-16）；送出的文字不受影響。
+    private func inlineText() -> (String, Int) {
+        let base = preedit as NSString
+        if cursor < base.length {
+            return (base.substring(to: cursor) + "│" + base.substring(from: cursor), cursor)
+        }
+        return (preedit, cursor)
+    }
+
+    /// 組字用細底線；↓ 會改選的字（`focus`）加上選取色背景；錯字修正標示的範圍改用紅色粗底線。
+    private func setMarkedText(_ text: String, cursor: Int, marks: [ImeMark] = [], client: IMKTextInput) {
+        let marked = NSMutableAttributedString(string: text, attributes: [
             .underlineStyle: NSUnderlineStyle.single.rawValue,
         ])
+        let length = (text as NSString).length
+        if focus.length > 0, focus.location + focus.length <= length {
+            marked.addAttributes([
+                .backgroundColor: NSColor.selectedTextBackgroundColor,
+                .underlineStyle: NSUnderlineStyle.thick.rawValue,
+            ], range: focus)
+        }
+        let ranges = marks.flatMap { m -> [(UInt32, UInt32)] in
+            m.altTo.isEmpty ? [(m.startUtf16, m.lenUtf16)]
+                : [(m.startUtf16, m.lenUtf16), (m.altStartUtf16, m.altLenUtf16)]
+        }
+        for (start, len) in ranges where Int(start) + Int(len) <= length {
+            marked.addAttributes([
+                .underlineStyle: NSUnderlineStyle.thick.rawValue,
+                .underlineColor: NSColor.systemRed,
+            ], range: NSRange(location: Int(start), length: Int(len)))
+        }
+        // 自動改過的字：虛線底線。
+        for a in autoMarks where Int(a.startUtf16) + Int(a.lenUtf16) <= length {
+            marked.addAttributes([
+                .underlineStyle: NSUnderlineStyle.thick.rawValue | NSUnderlineStyle.patternDot.rawValue,
+                .underlineColor: NSColor.controlAccentColor,
+            ], range: NSRange(location: Int(a.startUtf16), length: Int(a.lenUtf16)))
+        }
         client.setMarkedText(marked, selectionRange: NSRange(location: cursor, length: 0),
                              replacementRange: Self.notFound)
+    }
+
+    /// 自動改過的字：「已改：再→在、的→得　Esc 復原」。
+    private func autoLine() -> NSAttributedString {
+        let text = preedit as NSString
+        let changes = autoMarks.map { a -> String in
+            let range = NSRange(location: Int(a.startUtf16), length: Int(a.lenUtf16))
+            let now = range.location + range.length <= text.length ? text.substring(with: range) : ""
+            return "\(a.from)→\(now)"
+        }
+        let out = NSMutableAttributedString(string: "已改：" + changes.joined(separator: "、"), attributes: [
+            .font: NSFont.systemFont(ofSize: 15), .foregroundColor: NSColor.controlAccentColor,
+        ])
+        out.append(NSAttributedString(string: "　Esc 復原", attributes: [
+            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
+        ]))
+        return out
+    }
+
+    /// 候選窗最上面的一行：所有修正排成一列（每組是修正與它的另一個選擇，以「／」分開，組之間以「｜」分開），
+    /// Tab 選到的那個用強調色，使用者常修正的錯字後面以灰色小字標「常錯」，
+    /// 例如「修正：到→道／知→直｜再→在 常錯　Tab 選擇　Esc 取消」。
+    private func fixLine() -> NSAttributedString {
+        let text = preedit as NSString
+        func pair(_ start: UInt32, _ len: UInt32, _ to: String) -> String {
+            let range = NSRange(location: Int(start), length: Int(len))
+            let from = range.location + range.length <= text.length ? text.substring(with: range) : ""
+            return "\(from)→\(to)"
+        }
+        let font = NSFont.systemFont(ofSize: 15)
+        let out = NSMutableAttributedString(string: "修正：", attributes: [
+            .font: font, .foregroundColor: NSColor.systemRed,
+        ])
+        var index = 0
+        for (g, m) in marks.enumerated() {
+            if g > 0 {
+                out.append(NSAttributedString(string: "｜", attributes: [
+                    .font: font, .foregroundColor: NSColor.tertiaryLabelColor,
+                ]))
+            }
+            var options = [(pair(m.startUtf16, m.lenUtf16, m.to), m.habit)]
+            if !m.altTo.isEmpty {
+                options.append((pair(m.altStartUtf16, m.altLenUtf16, m.altTo), m.altHabit))
+            }
+            for (k, (option, habit)) in options.enumerated() {
+                if k > 0 {
+                    out.append(NSAttributedString(string: "／", attributes: [
+                        .font: font, .foregroundColor: NSColor.tertiaryLabelColor,
+                    ]))
+                }
+                let selected = index == fixSelected
+                out.append(NSAttributedString(string: option, attributes: selected ? [
+                    .font: NSFont.boldSystemFont(ofSize: 15),
+                    .foregroundColor: NSColor.selectedMenuItemTextColor,
+                    .backgroundColor: NSColor.controlAccentColor,
+                ] : [
+                    .font: font, .foregroundColor: NSColor.systemRed,
+                ]))
+                if habit {
+                    out.append(NSAttributedString(string: " 常錯", attributes: [
+                        .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
+                    ]))
+                }
+                index += 1
+            }
+        }
+        let hint = fixSelected >= 0 ? "　Tab 下一個　Enter 套用　Esc 取消" : "　Tab 選擇　Esc 取消"
+        out.append(NSAttributedString(string: hint, attributes: [
+            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
+        ]))
+        return out
     }
 
     // MARK: 面板
@@ -337,76 +486,95 @@ final class InputController: IMKInputController {
         return rect
     }
 
-    /// 有候選就顯示候選窗（並隱藏建議浮窗）；沒有候選時依建議顯示或隱藏建議浮窗。
-    private func showCandidates(_ client: IMKTextInput) {
-        if candidates.isEmpty {
+    /// 候選窗由上而下：自動改過的字（有時）、錯字修正（有標示時）、候選字（一頁，←→ 翻頁）、AI 建議（最多 3 個，⌥1–⌥3 帶入
+    /// 整個建議；本機候選後面以灰色小字標「記憶」）。
+    /// 沒有內容的行不顯示，都沒有就收起。
+    private func showPanel(_ client: IMKTextInput) {
+        var lines: [NSAttributedString] = []
+        if !autoMarks.isEmpty {
+            lines.append(autoLine())
+        }
+        if !marks.isEmpty {
+            lines.append(fixLine())
+        }
+        if !candidates.isEmpty {
+            lines.append(candidateLine())
+        }
+        if !suggestions.isEmpty {
+            lines.append(suggestionLine())
+        }
+        guard !lines.isEmpty else {
             Self.candidatePanel.hide()
-            showSuggestions(client)
             return
         }
-        Self.suggestionPanel.hide()
-        let start = page * Self.pageSize
+        let text = NSMutableAttributedString()
+        for (i, line) in lines.enumerated() {
+            if i > 0 {
+                text.append(NSAttributedString(string: "\n"))
+            }
+            text.append(line)
+        }
+        Self.candidatePanel.show(text, caret: caretRect(client))
+    }
+
+    private func candidateLine() -> NSAttributedString {
+        let start = page * pageSize
         let text = NSMutableAttributedString()
         let font = NSFont.systemFont(ofSize: 16)
-        for (i, c) in candidates[start..<min(start + Self.pageSize, candidates.count)].enumerated() {
-            text.append(NSAttributedString(string: "\(i + 1)", attributes: [
+        for (i, c) in candidates[start..<min(start + pageSize, candidates.count)].enumerated() {
+            let label = i < selectKeys.count
+                ? String(selectKeys[selectKeys.index(selectKeys.startIndex, offsetBy: i)]) : " "
+            text.append(NSAttributedString(string: label, attributes: [
                 .font: font, .foregroundColor: NSColor.secondaryLabelColor,
             ]))
             text.append(NSAttributedString(string: " \(c)   ", attributes: [
                 .font: font, .foregroundColor: NSColor.labelColor,
             ]))
         }
-        let pages = (candidates.count + Self.pageSize - 1) / Self.pageSize
+        let pages = (candidates.count + pageSize - 1) / pageSize
         if pages > 1 {
             text.append(NSAttributedString(string: "\(page + 1)/\(pages) ◀▶", attributes: [
                 .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor,
             ]))
         }
-        Self.candidatePanel.show(text, caret: caretRect(client))
+        return text
     }
 
-    /// 每個建議一行：選中的標 ▶，第一段（Tab 帶入的下一段）用強調色，本機候選在行尾以灰色小字標「記憶」，
-    /// 最後一行是按鍵提示。
-    private func showSuggestions(_ client: IMKTextInput) {
-        guard !suggestions.isEmpty else {
-            Self.suggestionPanel.hide()
-            return
-        }
+    private func suggestionLine() -> NSAttributedString {
         let font = NSFont.systemFont(ofSize: 15)
+        let small = NSFont.systemFont(ofSize: 11)
         let text = NSMutableAttributedString()
         for (i, chunks) in suggestions.enumerated() {
-            let mark = i == selected ? "▶ " : "   "
-            text.append(NSAttributedString(string: "\(mark)⌥\(i + 1) ", attributes: [
+            text.append(NSAttributedString(string: "⌥\(i + 1) ", attributes: [
                 .font: font, .foregroundColor: NSColor.secondaryLabelColor,
             ]))
-            for (j, chunk) in chunks.enumerated() {
-                let next = i == selected && j == 0
-                text.append(NSAttributedString(string: chunk, attributes: [
-                    .font: next ? NSFont.boldSystemFont(ofSize: 15) : font,
-                    .foregroundColor: next ? NSColor.controlAccentColor : NSColor.labelColor,
-                ]))
-                if j < chunks.count - 1 {
-                    text.append(NSAttributedString(string: "｜", attributes: [
-                        .font: font, .foregroundColor: NSColor.tertiaryLabelColor,
-                    ]))
-                }
-            }
+            text.append(NSAttributedString(string: chunks.joined(), attributes: [
+                .font: font, .foregroundColor: NSColor.labelColor,
+            ]))
             if i < suggestionLocal.count, suggestionLocal[i] {
-                text.append(NSAttributedString(string: "　記憶", attributes: [
-                    .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
+                text.append(NSAttributedString(string: " 記憶", attributes: [
+                    .font: small, .foregroundColor: NSColor.secondaryLabelColor,
                 ]))
             }
-            text.append(NSAttributedString(string: "\n"))
+            text.append(NSAttributedString(string: "   "))
         }
-        text.append(NSAttributedString(string: "Tab 帶入下一段　⇧Tab 全部　⌥數字／⌥↑↓ 切換　Esc 取消", attributes: [
-            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
+        text.append(NSAttributedString(string: "⌥數字 帶入", attributes: [
+            .font: small, .foregroundColor: NSColor.secondaryLabelColor,
         ]))
-        Self.suggestionPanel.show(text, caret: caretRect(client))
+        return text
+    }
+
+    /// 核心的建議狀態被外部改掉（清除快取、暫停 AI…）後重畫候選窗。
+    private func refreshPanel() {
+        if let client = client() {
+            showPanel(client)
+        } else {
+            Self.candidatePanel.hide()
+        }
     }
 
     private func hidePanels() {
         Self.candidatePanel.hide()
-        Self.suggestionPanel.hide()
         Self.hintPanel.hide()
     }
 
@@ -438,7 +606,7 @@ final class InputController: IMKInputController {
         showHint(String(first), client: client, size: 24, seconds: 1)
     }
 
-    /// AI 結果（主執行緒）：只更新建議浮窗，不動組字。
+    /// AI 結果（主執行緒）：更新候選窗的建議行與組字區的修正標示，不動組字內容。
     func showAiResult(from resultMode: Mode) {
         guard !NSApp.isActive, resultMode == mode, let session else {
             log.debug("AI 結果略過：HiIme 在前景、模式不同或沒有 session")
@@ -452,13 +620,20 @@ final class InputController: IMKInputController {
             log.debug("AI 結果略過：取不到 client")
             return
         }
-        log.debug("AI 結果顯示 \(r.suggestions.count, privacy: .public) 個建議，候選窗 \(self.candidates.count, privacy: .public)")
+        log.debug("AI 結果顯示 \(r.suggestions.count, privacy: .public) 個建議、\(r.marks.count, privacy: .public) 個修正，候選窗 \(self.candidates.count, privacy: .public)")
+        let marksChanged = r.marks != marks
         suggestions = r.suggestions
         suggestionLocal = r.suggestionLocal
-        selected = Int(r.selected)
-        if candidates.isEmpty {
-            showSuggestions(client)
+        marks = r.marks
+        fixSelected = Int(r.fixSelected)
+        autoMarks = r.auto
+        inline = r.inline
+        // 修正標示變了才重畫組字文字。
+        if r.preedit == preedit, marksChanged, !preedit.isEmpty {
+            cursor = Int(r.cursorUtf16)
+            render(client)
         }
+        showPanel(client)
     }
 
     // MARK: 啟用、切換與組字收尾
@@ -523,29 +698,35 @@ final class InputController: IMKInputController {
         }
     }
 
-    /// 焦點離開或 App 要求收尾時：注音且不在選字中，送出已組好的句子（未完成的注音符號丟棄）；
-    /// 其他情況（選字中、字根表）清除不送出，避免把字根或注音符號送進 App。
+    /// 焦點離開或 App 要求收尾時：送出已組好的句子（注音組好的句子、字根表整段組字的組字區；
+    /// 未完成的注音符號與字根丟棄，沒開整段組字的字根表沒有可送的）。注音選字中清除不送出；
+    /// 字根表打字根時候選窗就會開著，不看候選窗，否則組字區的字會被丟掉。
     private func finishComposition(_ sender: Any!) {
         guard let session else { return }
         let client = sender as? IMKTextInput
-        if mode == .bopomofo, candidates.isEmpty, !preedit.isEmpty {
+        if !preedit.isEmpty, mode == .cin || candidates.isEmpty {
             // 只有送出會記錄上下文、需要正確的 App；reset 不需要。只在這裡確認擁有者，
             // 設定視窗自己的欄位失去焦點時就不會對自己的行程做 client 呼叫。
             ensureAppOwner(sender)
-            let r = session.handleKey(key: .enter, shift: false, option: false)
-            if !r.commit.isEmpty {
-                client?.insertText(r.commit, replacementRange: Self.notFound)
+            let text = session.flushComposition()
+            if !text.isEmpty {
+                client?.insertText(text, replacementRange: Self.notFound)
             }
         }
         session.reset()
-        if !preedit.isEmpty, let client {
+        if !shownMarked.isEmpty, let client {
             setMarkedText("", cursor: 0, client: client)
         }
+        shownMarked = ""
         preedit = ""
         candidates = []
         page = 0
         suggestions = []
         suggestionLocal = []
+        marks = []
+        fixSelected = -1
+        autoMarks = []
+        focus = NSRange(location: 0, length: 0)
         hidePanels()
     }
 
@@ -603,15 +784,15 @@ final class InputController: IMKInputController {
     }
 
     @objc func openSettings(_ sender: Any?) {
-        SettingsWindow.show()
+        SettingsApp.open()
     }
 
     /// 選好表就匯入、加進設定檔並切到這張表，不必打開偏好設定。
-    /// 設定視窗開著時改成帶到設定視窗、在那裡匯入：這裡存檔會清掉視窗草稿裡還沒存的匯入複本，
-    /// 之後視窗存檔又會蓋掉這裡加的那筆。
+    /// 設定 App 開著時改成帶到設定 App、在那裡匯入：這裡存檔會清掉設定 App 草稿裡還沒存的匯入複本，
+    /// 之後設定 App 存檔又會蓋掉這裡加的那筆。
     @objc func importTable(_ sender: Any?) {
-        if SettingsWindow.isOpen {
-            SettingsWindow.show()
+        if SettingsApp.isRunning {
+            SettingsApp.open()
             return
         }
         chooseCinTable { path in
@@ -646,18 +827,18 @@ final class InputController: IMKInputController {
         Sessions.all.forEach { $0.clearContext() }
         suggestions = []
         suggestionLocal = []
-        Self.suggestionPanel.hide()
+        refreshPanel()
     }
 
     @objc func clearLearning(_ sender: Any?) {
         confirmClearLearning()
     }
 
-    /// 核心已清掉建議（例如清除學習紀錄後）：外殼跟著收掉建議浮窗。
+    /// 核心已清掉建議（例如清除學習紀錄後）：外殼跟著收掉建議行。
     func hideSuggestions() {
         suggestions = []
         suggestionLocal = []
-        Self.suggestionPanel.hide()
+        refreshPanel()
     }
 
     @objc func toggleAiPause(_ sender: Any?) {
@@ -665,6 +846,6 @@ final class InputController: IMKInputController {
         Sessions.all.forEach { $0.setAiPaused(paused: Sessions.aiPaused) }
         suggestions = []
         suggestionLocal = []
-        Self.suggestionPanel.hide()
+        refreshPanel()
     }
 }

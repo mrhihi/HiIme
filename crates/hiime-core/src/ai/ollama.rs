@@ -1,12 +1,13 @@
-//! Ollama 本機模型（`POST /api/generate`，非 streaming）。
+//! Ollama 本機模型（`POST /api/generate`，非 streaming）。續寫與錯字修正共用同一套請求，只換 prompt。
 
 use serde_json::{Value, json};
 
 use super::{
-    AiError, AiProvider, BoxFuture, CompletionRequest, Suggestion, parse_candidates, system_prompt,
-    user_prompt,
+    AiError, AiProvider, BoxFuture, CompletionRequest, CorrectionRequest, Suggestion,
+    correction_prompt, parse_candidates, parse_fixes, system_prompt, user_prompt,
 };
 use crate::config::AiProfile;
+use crate::engine::Fix;
 
 const DEFAULT_ENDPOINT: &str = "http://localhost:11434";
 
@@ -35,21 +36,22 @@ impl Ollama {
     /// `think: false`：會先「思考」的模型（例如 gemma4、qwen3）不關掉的話，思考就用掉整個
     /// `num_predict`、花上數十秒，`response` 還是空的。不支援思考的模型接受 `false`，不會報錯。
     fn request_body(&self, req: &CompletionRequest) -> Value {
+        self.body(system_prompt(req.n, req.length), user_prompt(req))
+    }
+
+    fn body(&self, system: String, prompt: String) -> Value {
         json!({
             "model": self.model,
-            "system": system_prompt(req.n, req.length),
-            "prompt": user_prompt(req),
+            "system": system,
+            "prompt": prompt,
             "stream": false,
             "think": false,
             "options": { "temperature": self.temperature, "num_predict": self.max_tokens },
         })
     }
-}
 
-impl AiProvider for Ollama {
-    fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<Suggestion>, AiError>> {
-        let body = self.request_body(&req);
-        // 在 future 內才送出，`complete` 本身不需要在 tokio runtime 中呼叫。
+    /// 送出請求，回傳 HTTP 狀態與回應內容。在 future 內才送出，呼叫端不需要在 tokio runtime 中。
+    fn send(&self, body: Value) -> BoxFuture<Result<(u16, String), AiError>> {
         let request = self.client.post(&self.url).json(&body);
         let url = self.url.clone();
         Box::pin(async move {
@@ -62,17 +64,45 @@ impl AiProvider for Ollama {
                 .text()
                 .await
                 .map_err(|e| AiError::Http(e.to_string()))?;
-            parse_response(status.as_u16(), &text, &req)
+            Ok((status.as_u16(), text))
         })
     }
 }
 
-/// 解析 `/api/generate` 回應：成功時讀 `response`，失敗時讀 `error`。
+impl AiProvider for Ollama {
+    fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<Suggestion>, AiError>> {
+        let sent = self.send(self.request_body(&req));
+        Box::pin(async move {
+            let (status, text) = sent.await?;
+            parse_response(status, &text, &req)
+        })
+    }
+
+    fn correct(&self, req: CorrectionRequest) -> BoxFuture<Result<Vec<Fix>, AiError>> {
+        let (system, prompt) = correction_prompt(&req);
+        let sent = self.send(self.body(system, prompt));
+        Box::pin(async move {
+            let (status, text) = sent.await?;
+            Ok(parse_fixes(&response_text(status, &text)?, &req.slots))
+        })
+    }
+}
+
+/// 解析 `/api/generate` 回應成續寫。
 fn parse_response(
     status: u16,
     body: &str,
     req: &CompletionRequest,
 ) -> Result<Vec<Suggestion>, AiError> {
+    Ok(parse_candidates(
+        &response_text(status, body)?,
+        &format!("{}{}", req.context, req.preedit),
+        &req.preedit,
+    ))
+}
+
+/// `/api/generate` 回應中模型輸出的文字：成功時讀 `response`，失敗時讀 `error`。
+fn response_text(status: u16, body: &str) -> Result<String, AiError> {
     let v: Value =
         serde_json::from_str(body).map_err(|_| AiError::Parse(format!("HTTP {status}：{body}")))?;
     if let Some(err) = v["error"].as_str() {
@@ -81,14 +111,10 @@ fn parse_response(
     if !(200..300).contains(&status) {
         return Err(AiError::Api(format!("HTTP {status}：{body}")));
     }
-    let text = v["response"]
+    v["response"]
         .as_str()
-        .ok_or_else(|| AiError::Parse("缺少 response 欄位".into()))?;
-    Ok(parse_candidates(
-        text,
-        &format!("{}{}", req.context, req.preedit),
-        &req.preedit,
-    ))
+        .map(str::to_string)
+        .ok_or_else(|| AiError::Parse("缺少 response 欄位".into()))
 }
 
 #[cfg(test)]

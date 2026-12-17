@@ -7,10 +7,11 @@
 use serde_json::{Value, json};
 
 use super::{
-    AiError, AiProvider, BoxFuture, CompletionRequest, Suggestion, parse_candidates, system_prompt,
-    user_prompt,
+    AiError, AiProvider, BoxFuture, CompletionRequest, CorrectionRequest, Suggestion,
+    correction_prompt, parse_candidates, parse_fixes, system_prompt, user_prompt,
 };
 use crate::config::AiProfile;
+use crate::engine::Fix;
 
 const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2026-10-21";
@@ -51,27 +52,30 @@ impl Claude {
     }
 
     fn body(&self, req: &CompletionRequest) -> Value {
+        self.body_for(system_prompt(req.n, req.length), user_prompt(req))
+    }
+
+    fn body_for(&self, system: String, user: String) -> Value {
         let mut body = json!({
             "model": self.model,
             "max_tokens": self.max_tokens,
-            "system": system_prompt(req.n, req.length),
-            "messages": [{ "role": "user", "content": user_prompt(req) }],
+            "system": system,
+            "messages": [{ "role": "user", "content": user }],
         });
         if let Some(effort) = &self.effort {
             body["output_config"] = json!({ "effort": effort });
         }
         body
     }
-}
 
-impl AiProvider for Claude {
-    fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<Suggestion>, AiError>> {
+    /// 送出請求，回傳 HTTP 狀態與回應內容。
+    fn send(&self, body: Value) -> BoxFuture<Result<(u16, String), AiError>> {
         let request = self
             .client
             .post(&self.url)
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", API_VERSION)
-            .json(&self.body(&req));
+            .json(&body);
         let url = self.url.clone();
         Box::pin(async move {
             let resp = request
@@ -83,18 +87,46 @@ impl AiProvider for Claude {
                 .text()
                 .await
                 .map_err(|e| AiError::Http(e.to_string()))?;
-            parse_response(status.as_u16(), &text, &req)
+            Ok((status.as_u16(), text))
         })
     }
 }
 
-/// 解析 Messages API 回應：錯誤讀 `error.message`；拒答（`stop_reason == "refusal"`）視為錯誤；
-/// 成功時串起所有 text block。
+impl AiProvider for Claude {
+    fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<Suggestion>, AiError>> {
+        let sent = self.send(self.body(&req));
+        Box::pin(async move {
+            let (status, text) = sent.await?;
+            parse_response(status, &text, &req)
+        })
+    }
+
+    fn correct(&self, req: CorrectionRequest) -> BoxFuture<Result<Vec<Fix>, AiError>> {
+        let (system, user) = correction_prompt(&req);
+        let sent = self.send(self.body_for(system, user));
+        Box::pin(async move {
+            let (status, text) = sent.await?;
+            Ok(parse_fixes(&response_text(status, &text)?, &req.slots))
+        })
+    }
+}
+
+/// 解析 Messages API 回應成續寫。
 fn parse_response(
     status: u16,
     body: &str,
     req: &CompletionRequest,
 ) -> Result<Vec<Suggestion>, AiError> {
+    Ok(parse_candidates(
+        &response_text(status, body)?,
+        &format!("{}{}", req.context, req.preedit),
+        &req.preedit,
+    ))
+}
+
+/// Messages API 回應中模型輸出的文字：錯誤讀 `error.message`；拒答（`stop_reason == "refusal"`）
+/// 視為錯誤；成功時串起所有 text block。
+fn response_text(status: u16, body: &str) -> Result<String, AiError> {
     let v: Value =
         serde_json::from_str(body).map_err(|_| AiError::Parse(format!("HTTP {status}：{body}")))?;
     if v["type"] == "error" || !(200..300).contains(&status) {
@@ -117,11 +149,7 @@ fn parse_response(
                 .into(),
         ));
     }
-    Ok(parse_candidates(
-        &text,
-        &format!("{}{}", req.context, req.preedit),
-        &req.preedit,
-    ))
+    Ok(text)
 }
 
 /// Keychain 一般密碼項目的帳號名稱（服務名稱由設定指定）。

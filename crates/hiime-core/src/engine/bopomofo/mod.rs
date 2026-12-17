@@ -11,15 +11,27 @@
 //! - 候選模式：數字 1–9 選第幾個候選（`Key::Select` 可選任一個），Enter 選第一個，Esc／Backspace 關閉候選，其他鍵忽略。
 //!   選定的詞會固定（pin），之後組句一律保留它，直到它涵蓋的讀音被刪除或被插入切開。
 //! - Tab 一律不吃。
+//!
+//! 錯字修正：組句結果中每個沒有被固定的詞都是可修正的位置，候選是
+//! - 同音詞：同一段讀音的其他詞，依分數取前 [`MAX_HOMOPHONES`] 個；
+//! - 近音詞：把其中一個音節換成近音（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ，見 [`fuzzy`]）後查到的詞，
+//!   依分數取前 [`fuzzy::MAX_NEAR_SOUND`] 個。
+//!
+//! 套用修正就是把修正後的詞固定在原位，近音詞連讀音一起換掉；已固定的詞不修正。
 
 mod composer;
 mod dict;
+pub mod fuzzy;
 
 pub use dict::Dictionary;
+pub use fuzzy::Homophones;
 
-use super::{Engine, EngineResponse, Key};
+use super::{Alt, AltKind, Engine, EngineResponse, Fix, FixSlot, Key};
 use composer::{Composer, Symbol, daqian};
 use dict::Node;
+
+/// 每個可修正位置最多幾個同音候選（限制 AI prompt 的長度）。
+pub const MAX_HOMOPHONES: usize = 8;
 
 pub struct BopomofoEngine {
     dict: Dictionary,
@@ -32,6 +44,10 @@ pub struct BopomofoEngine {
     pins: Vec<Node>,
     /// 候選模式中的候選；空表示不在候選模式。
     candidates: Vec<Node>,
+    /// 上一次改選前後的句子（見 [`Engine::take_reselection`]）。
+    reselected: Option<(String, String)>,
+    /// 用 [`Engine::apply_fixes`] 修正過的詞：修正後固定的詞，與修正前的詞和讀音（復原用）。
+    fixed: Vec<(Node, String, Vec<String>)>,
 }
 
 impl BopomofoEngine {
@@ -43,6 +59,8 @@ impl BopomofoEngine {
             cursor: 0,
             pins: Vec::new(),
             candidates: Vec::new(),
+            reselected: None,
+            fixed: Vec::new(),
         }
     }
 
@@ -52,6 +70,8 @@ impl BopomofoEngine {
         self.cursor = 0;
         self.pins.clear();
         self.candidates.clear();
+        self.reselected = None;
+        self.fixed.clear();
     }
 
     fn finish_syllable(&mut self, tone: Option<char>) {
@@ -69,6 +89,14 @@ impl BopomofoEngine {
                 p.start += 1;
             }
         }
+        // 修正紀錄跟著 pin 移動；被切開的不能再復原。
+        self.fixed
+            .retain(|(n, _, _)| !(n.start < at && at < n.start + n.len));
+        for (n, _, _) in &mut self.fixed {
+            if n.start >= at {
+                n.start += 1;
+            }
+        }
         self.readings.insert(at, reading);
         self.cursor += 1;
     }
@@ -82,6 +110,13 @@ impl BopomofoEngine {
                 p.start -= 1;
             }
         }
+        self.fixed
+            .retain(|(n, _, _)| !(n.start <= at && at < n.start + n.len));
+        for (n, _, _) in &mut self.fixed {
+            if n.start > at {
+                n.start -= 1;
+            }
+        }
         self.readings.remove(at);
         self.cursor -= 1;
     }
@@ -90,10 +125,15 @@ impl BopomofoEngine {
         let Some(pin) = self.candidates.get(index).cloned() else {
             return;
         };
+        let before = self.composed_text();
         self.pins
             .retain(|p| !p.overlaps(pin.start, pin.start + pin.len));
         self.pins.push(pin);
         self.candidates.clear();
+        let after = self.composed_text();
+        if after != before {
+            self.reselected = Some((before, after));
+        }
     }
 
     fn handle_candidate_key(&mut self, key: Key) {
@@ -104,6 +144,66 @@ impl BopomofoEngine {
             Key::Esc | Key::Backspace => self.candidates.clear(),
             _ => {}
         }
+    }
+
+    /// 組句結果，以及每個詞在組好句子中的字元位置。
+    /// 詞 `n` 的修正候選與換成它時的讀音：同音詞在前，再來是近音詞（只換一個音節），各自依分數排序。
+    fn node_alts(&self, n: &Node) -> Vec<(Alt, Vec<String>)> {
+        let readings = &self.readings[n.start..n.start + n.len];
+        let mut out: Vec<(Alt, Vec<String>)> = Vec::new();
+        for (p, _) in self
+            .dict
+            .phrases(readings)
+            .iter()
+            .filter(|(p, _)| *p != n.phrase)
+            .take(MAX_HOMOPHONES)
+        {
+            let alt = Alt {
+                text: p.clone(),
+                kind: AltKind::Homophone,
+            };
+            out.push((alt, readings.to_vec()));
+        }
+        let mut near: Vec<(&String, f64, Vec<String>)> = Vec::new();
+        for i in 0..readings.len() {
+            for syllable in fuzzy::near_syllables(&readings[i]) {
+                let mut changed = readings.to_vec();
+                changed[i] = syllable;
+                for (p, score) in self.dict.phrases(&changed) {
+                    near.push((p, *score, changed.clone()));
+                }
+            }
+        }
+        near.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut added = 0;
+        for (p, _, changed) in near {
+            if added == fuzzy::MAX_NEAR_SOUND {
+                break;
+            }
+            if *p == n.phrase || out.iter().any(|(a, _)| a.text == *p) {
+                continue;
+            }
+            let alt = Alt {
+                text: p.clone(),
+                kind: AltKind::NearHomophone,
+            };
+            out.push((alt, changed));
+            added += 1;
+        }
+        out
+    }
+
+    fn nodes_with_offsets(&self) -> Vec<(usize, Node)> {
+        let mut start = 0;
+        self.dict
+            .walk(&self.readings, &self.pins)
+            .into_iter()
+            .map(|n| {
+                let at = start;
+                start += n.phrase.chars().count();
+                (at, n)
+            })
+            .collect()
     }
 
     fn response(&self, commit: String) -> EngineResponse {
@@ -203,6 +303,90 @@ impl Engine for BopomofoEngine {
             .map(|n| n.phrase.as_str())
             .collect()
     }
+
+    fn take_reselection(&mut self) -> Option<(String, String)> {
+        self.reselected.take()
+    }
+
+    fn fix_slots(&self) -> Vec<FixSlot> {
+        self.nodes_with_offsets()
+            .into_iter()
+            .filter(|(_, n)| !self.pins.contains(n))
+            .filter_map(|(start, n)| {
+                let alts: Vec<Alt> = self.node_alts(&n).into_iter().map(|(a, _)| a).collect();
+                (!alts.is_empty()).then_some(FixSlot {
+                    start,
+                    text: n.phrase,
+                    alts,
+                })
+            })
+            .collect()
+    }
+
+    fn apply_fixes(&mut self, fixes: &[Fix]) -> EngineResponse {
+        let mut pins = Vec::new();
+        let mut olds: Vec<String> = Vec::new();
+        for (start, n) in self.nodes_with_offsets() {
+            if self.pins.contains(&n) {
+                continue;
+            }
+            let Some(fix) = fixes
+                .iter()
+                .find(|f| f.start == start && f.from == n.phrase)
+            else {
+                continue;
+            };
+            if let Some((_, readings)) = self
+                .node_alts(&n)
+                .into_iter()
+                .find(|(a, _)| a.text == fix.to)
+            {
+                olds.push(n.phrase.clone());
+                pins.push((
+                    Node {
+                        phrase: fix.to.clone(),
+                        ..n
+                    },
+                    readings,
+                ));
+            }
+        }
+        // 沒固定的詞不會和已固定的詞重疊，不用移除其他 pin；換讀音也不影響其他詞的位置（音節數不變）。
+        for ((node, readings), old) in pins.into_iter().zip(olds) {
+            let before = self
+                .readings
+                .splice(node.start..node.start + node.len, readings)
+                .collect();
+            self.fixed
+                .retain(|(n, _, _)| !n.overlaps(node.start, node.start + node.len));
+            self.fixed.push((node.clone(), old, before));
+            self.pins.push(node);
+        }
+        self.response(String::new())
+    }
+
+    fn revert_fixes(&mut self, fixes: &[Fix]) -> EngineResponse {
+        for (start, n) in self.nodes_with_offsets() {
+            let Some(i) = self.fixed.iter().position(|(node, old, _)| {
+                *node == n
+                    && fixes
+                        .iter()
+                        .any(|f| f.start == start && f.from == n.phrase && f.to == *old)
+            }) else {
+                continue;
+            };
+            let (node, old, readings) = self.fixed.remove(i);
+            self.pins.retain(|p| *p != node);
+            self.readings
+                .splice(node.start..node.start + node.len, readings);
+            // 復原的詞也固定，不再列入修正（也不會再被自動改）。
+            self.pins.push(Node {
+                phrase: old,
+                ..node
+            });
+        }
+        self.response(String::new())
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +455,20 @@ mod tests {
         let mut e = engine();
         let r = type_keys(&mut e, "su3xk4");
         assert_eq!(r.preedit, "你");
+    }
+
+    #[test]
+    fn reselection_reports_sentence_before_and_after() {
+        let mut e = engine();
+        type_keys(&mut e, "su3");
+        e.handle_key(Key::Left);
+        e.handle_key(Key::Space);
+        e.handle_key(Key::Char('1'));
+        assert_eq!(e.take_reselection(), None, "選回同一個詞不算改選");
+        e.handle_key(Key::Space);
+        e.handle_key(Key::Char('2'));
+        assert_eq!(e.take_reselection(), Some(("你".into(), "妳".into())));
+        assert_eq!(e.take_reselection(), None, "取出後清空");
     }
 
     #[test]
@@ -365,5 +563,87 @@ mod tests {
         type_keys(&mut e, "su3");
         assert!(!e.handle_key(Key::Tab).consumed, "Tab 一律不吃");
         assert!(e.handle_key(Key::Up).consumed);
+    }
+
+    const NEAR_FIXTURE: &str = "\
+ㄒㄧㄤˇ 想 -3.0
+ㄒㄧㄤ 相 -3.2
+ㄒㄧㄣˋ 信 -3.0
+ㄒㄧㄣ 心 -3.1
+ㄒㄧㄤ-ㄒㄧㄣˋ 相信 -4.0
+";
+
+    #[test]
+    fn near_homophones_change_one_syllable_and_replace_readings() {
+        let mut e = BopomofoEngine::new(Dictionary::parse(NEAR_FIXTURE));
+        // ㄒㄧㄤˇ ㄒㄧㄣˋ：沒有「想信」這個詞，組成「想」「信」兩個詞。
+        type_keys(&mut e, "vu;3vup4");
+        assert_eq!(e.composed_text(), "想信");
+        let slots = e.fix_slots();
+        let alts: Vec<(&str, AltKind)> = slots[0]
+            .alts
+            .iter()
+            .map(|a| (a.text.as_str(), a.kind))
+            .collect();
+        assert_eq!(alts, [("相", AltKind::NearHomophone)]);
+        let fix = Fix {
+            start: 0,
+            from: "想".into(),
+            to: "相".into(),
+            source: super::super::FixSource::Local,
+        };
+        assert_eq!(e.apply_fixes(&[fix]).preedit, "相信");
+        // 讀音跟著換成 ㄒㄧㄤ，固定的是「相」。
+        assert_eq!(e.readings[0], "ㄒㄧㄤ");
+        assert!(e.fix_slots().iter().all(|s| s.start != 0));
+        // 在後面多打一個字後復原：讀音換回 ㄒㄧㄤˇ，固定的是「想」。
+        type_keys(&mut e, "vup4");
+        let back = Fix {
+            start: 0,
+            from: "相".into(),
+            to: "想".into(),
+            source: super::super::FixSource::Local,
+        };
+        assert_eq!(
+            e.revert_fixes(std::slice::from_ref(&back)).preedit,
+            "想信信"
+        );
+        assert_eq!(e.readings[0], "ㄒㄧㄤˇ");
+        assert!(e.fix_slots().iter().all(|s| s.start != 0));
+        assert_eq!(e.revert_fixes(&[back]).preedit, "想信信", "只復原一次");
+    }
+
+    #[test]
+    fn fix_slots_list_homophones_except_pinned() {
+        let mut e = engine();
+        type_keys(&mut e, "su3cl3a8 ");
+        assert_eq!(e.composed_text(), "你好媽");
+        let slots = e.fix_slots();
+        // 「媽」沒有同音字，不列入。
+        assert_eq!(slots.len(), 1);
+        assert_eq!((slots[0].start, slots[0].text.as_str()), (0, "你好"));
+        assert_eq!(slots[0].alts[0].text, "妳好");
+        assert_eq!(slots[0].alts[0].kind, AltKind::Homophone);
+        let fix = Fix {
+            start: 0,
+            from: "你好".into(),
+            to: "妳好".into(),
+            source: super::super::FixSource::Local,
+        };
+        let r = e.apply_fixes(&[fix]);
+        assert_eq!(r.preedit, "妳好媽");
+        assert!(r.commit.is_empty());
+        assert!(e.fix_slots().is_empty(), "修正後固定，不再列入");
+        // 固定住：之後組句仍保留。
+        let r = type_keys(&mut e, "su3");
+        assert_eq!(r.preedit, "妳好媽你");
+        // 已固定的詞不修正。
+        let fix = Fix {
+            start: 0,
+            from: "妳好".into(),
+            to: "你好".into(),
+            source: super::super::FixSource::Ai,
+        };
+        assert_eq!(e.apply_fixes(&[fix]).preedit, "妳好媽你");
     }
 }

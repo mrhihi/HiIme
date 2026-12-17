@@ -1,4 +1,4 @@
-// 候選窗與建議浮窗共用的無焦點浮動面板：顯示一段文字，貼在游標下方。
+// 候選窗與提示共用的無焦點浮動面板：顯示一段文字，貼在游標下方。
 
 import Cocoa
 
@@ -21,6 +21,10 @@ final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    /// 移到游標上方時，游標矩形至少當成這麼高：終端機等 App 回報的高度可能是 0 或太矮，
+    /// 只用 `caret.maxY` 會讓浮窗蓋住組字中的文字。
+    private static let minLineHeight: CGFloat = 22
+
     /// 顯示在游標矩形（螢幕座標）下方 `gap` 處；下方空間不夠時改放在游標上方。
     func show(_ text: NSAttributedString, caret: NSRect, gap: CGFloat = 4) {
         label.attributedStringValue = text
@@ -31,7 +35,7 @@ final class FloatingPanel: NSPanel {
         let screen = NSScreen.screens.first { $0.frame.contains(caret.origin) } ?? NSScreen.main
         if let visible = screen?.visibleFrame {
             if origin.y < visible.minY {
-                origin.y = caret.maxY + gap
+                origin.y = caret.minY + max(caret.height, Self.minLineHeight) + gap
             }
             origin.x = max(visible.minX, min(origin.x, visible.maxX - frameSize.width))
         }

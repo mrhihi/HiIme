@@ -1,15 +1,16 @@
 //! Apple 內建模型（Foundation Models，裝置上的 `SystemLanguageModel`）。
 //!
 //! 模型只有 Swift API，所以由 macOS 外殼實作 [`HostModel`]，啟動時以 [`register`] 註冊進來
-//! （macOS 26 以上才註冊）。prompt 組法與回應解析和其他 provider 共用，外殼只回傳原始文字。
+//! （macOS 26 以上才註冊）。prompt 組法與回應解析（續寫、錯字修正）和其他 provider 共用，外殼只回傳原始文字。
 
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    AiError, AiProvider, BoxFuture, CompletionRequest, Suggestion, parse_candidates, system_prompt,
-    user_prompt,
+    AiError, AiProvider, BoxFuture, CompletionRequest, CorrectionRequest, Suggestion,
+    correction_prompt, parse_candidates, parse_fixes, system_prompt, user_prompt,
 };
 use crate::config::AiProfile;
+use crate::engine::Fix;
 
 /// 外殼提供的模型：給指示與使用者訊息，回傳模型輸出的原始文字。
 pub trait HostModel: Send + Sync {
@@ -71,6 +72,14 @@ impl AiProvider for Apple {
                 &req.preedit,
             ))
         })
+    }
+
+    fn correct(&self, req: CorrectionRequest) -> BoxFuture<Result<Vec<Fix>, AiError>> {
+        let (instructions, prompt) = correction_prompt(&req);
+        let response = self
+            .model
+            .respond(instructions, prompt, self.temperature, self.max_tokens);
+        Box::pin(async move { Ok(parse_fixes(&response.await?, &req.slots)) })
     }
 }
 

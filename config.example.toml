@@ -14,6 +14,22 @@
 # id = "my-table"            # 穩定 id（ASCII，匯入時由檔名產生），AI 綁定用 cin:<id>
 # name = "我的字根表"        # 選單顯示的名稱，預設取 .cin 的 %cname，沒有就用檔名
 # file = "my-table.cin"      # 相對路徑相對於設定檔旁的 tables/；也可用絕對路徑或 ~/ 開頭
+# buffered = true            # 整段組字：選好的字先留在組字區，← → 移動、Space 改選，按 Enter 才送出（預設 false）
+
+# 組字區錯字修正：標示可能打錯的字，按 Tab 套用修正（再按 Tab 才送出），Esc 取消標示。
+# 找同音字與近音字（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ）；字根表另外找同碼字，字根表要開啟 buffered。
+[correction]
+enabled = false              # 預設 false
+use_ai = true                # 也用 AI 判斷（預設 true）；用該輸入法綁定的 profile，隱私規則與續寫相同，沒有就只用本機規則
+auto_learned = false         # 學到的常修正錯字在情境吻合、套用 3 次以上又沒被拒絕過時直接改（預設 false）
+# 自己定義的自動改字：組字區出現左邊這一段就直接換成右邊（兩邊字數要一樣；Esc 復原）。
+# 寫得越長越不會誤改，例如「我再家→我在家」只改這個情境；寫「再→在」則每個「再」都改。
+# auto_rules = ["我再家→我在家", "不在說→不再說"]
+
+# 這些 App 在組字文字的游標處放「│」（終端機不畫組字中的游標，移動游標改字時才看得到位置）。
+# 不寫時用內建的常見終端機清單。
+# [display]
+# inline_apps = ["com.apple.Terminal", "com.mitchellh.ghostty", "net.mrhihi.highostty"]
 
 [privacy]
 # 上下文快取保留秒數（預設 1800 = 30 分鐘）。快取只放在記憶體。

@@ -72,7 +72,23 @@ impl Dictionary {
         self.entries.contains_key(reading)
     }
 
-    fn phrases(&self, readings: &[String]) -> &[(String, f64)] {
+    /// 所有詞與分數（不含讀音），同一個詞可能因多種讀音出現多次。
+    pub fn scored_words(&self) -> impl Iterator<Item = (&str, f64)> {
+        self.entries
+            .values()
+            .flat_map(|list| list.iter().map(|(phrase, score)| (phrase.as_str(), *score)))
+    }
+
+    /// 單一音節的讀音與它的詞（依分數由高到低）。
+    pub fn single_syllables(&self) -> impl Iterator<Item = (&str, &[(String, f64)])> {
+        self.entries
+            .iter()
+            .filter(|(r, _)| !r.contains('-'))
+            .map(|(r, list)| (r.as_str(), list.as_slice()))
+    }
+
+    /// 這段讀音的詞，依分數由高到低。
+    pub(super) fn phrases(&self, readings: &[String]) -> &[(String, f64)] {
         self.entries
             .get(&readings.join("-"))
             .map_or(&[], |v| v.as_slice())

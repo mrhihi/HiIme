@@ -32,6 +32,46 @@ pub struct Config {
     /// App 識別（macOS bundle id 等）→ profile 名稱，優先於輸入法綁定。
     #[serde(default)]
     pub apps: BTreeMap<String, String>,
+    /// 組字區錯字修正；預設值不寫出。
+    #[serde(default, skip_serializing_if = "Correction::is_default")]
+    pub correction: Correction,
+    /// 顯示方式；預設值不寫出。
+    #[serde(default, skip_serializing_if = "Display::is_default")]
+    pub display: Display,
+}
+
+/// 顯示方式。
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Display {
+    /// 這些 App（bundle id）在游標不在最後時，於組字文字的游標處放「│」：
+    /// 終端機不畫組字文字的樣式，也不畫組字中的游標。
+    pub inline_apps: Vec<String>,
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            inline_apps: [
+                "com.apple.Terminal",
+                "com.mitchellh.ghostty",
+                "com.googlecode.iterm2",
+                "net.kovidgoyal.kitty",
+                "org.alacritty",
+                "com.github.wez.wezterm",
+                "dev.warp.Warp-Stable",
+                "net.mrhihi.highostty",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+}
+
+impl Display {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// 一張字根表。
@@ -44,6 +84,41 @@ pub struct CinTableEntry {
     pub name: String,
     /// `.cin` 檔案：相對路徑相對於設定檔所在目錄下的 `tables/`，也接受絕對路徑或 `~/` 開頭。
     pub file: String,
+    /// 整段組字：選好的字先留在組字區，按 Enter 才送出。預設關閉（`false` 不寫出）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub buffered: bool,
+}
+
+/// 組字區錯字修正（同音字、近音字、同碼字），見 [`crate::correct`]。
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Correction {
+    /// 是否啟用。預設關閉。
+    pub enabled: bool,
+    /// 是否也用 AI 判斷；需要輸入法有綁定（可用的）AI profile，沒有時只用本機規則。
+    pub use_ai: bool,
+    /// 學到的常修正錯字在情境吻合、套用夠多次又沒被拒絕過時，不用按 Tab 直接改。預設關閉。
+    pub auto_learned: bool,
+    /// 自己定義的自動改字，一行一組「錯的→對的」（兩邊等長，見 [`crate::correct::AutoRule`]）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub auto_rules: Vec<String>,
+}
+
+impl Default for Correction {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            use_ai: true,
+            auto_learned: false,
+            auto_rules: Vec::new(),
+        }
+    }
+}
+
+impl Correction {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -401,6 +476,10 @@ file = "z.cin"
 id = "a"
 name = "行列 30"
 file = "~/a b.cin"
+buffered = true
+[correction]
+enabled = true
+use_ai = false
 [privacy]
 context_ttl_secs = 60
 context_max_chars = 10
@@ -456,6 +535,26 @@ bopomofo = "名稱 有空白"
             let written = text.lines().any(|l| l.starts_with(&format!("{key} =")));
             assert!(!written, "{key} 不該寫出：{text}");
         }
+    }
+
+    #[test]
+    fn buffered_and_correction_defaults_are_not_written() {
+        let c =
+            Config::parse("[[cin_tables]]\nid = \"t\"\nname = \"T\"\nfile = \"t.cin\"\n").unwrap();
+        assert!(!c.cin_tables[0].buffered);
+        assert_eq!(
+            c.correction,
+            Correction {
+                enabled: false,
+                use_ai: true,
+                auto_learned: false,
+                auto_rules: Vec::new(),
+            }
+        );
+        let (back, text) = save_and_load(&c, "defaults");
+        assert_eq!(back, c);
+        assert!(!text.contains("buffered"), "{text}");
+        assert!(!text.contains("correction"), "{text}");
     }
 
     #[test]
@@ -544,5 +643,20 @@ cin = "remote"
             c.resolve("cin", "x").err(),
             Some(Disabled::CloudNotAllowed("remote".into()))
         );
+    }
+
+    #[test]
+    fn display_defaults_to_terminals_and_is_written_only_when_changed() {
+        let c = Config::parse("").unwrap();
+        assert!(
+            c.display
+                .inline_apps
+                .iter()
+                .any(|a| a == "com.apple.Terminal")
+        );
+        assert!(!toml::to_string(&c).unwrap().contains("display"));
+        let c = Config::parse("[display]\ninline_apps = [\"x.y\"]\n").unwrap();
+        assert_eq!(c.display.inline_apps, ["x.y"]);
+        assert!(toml::to_string(&c).unwrap().contains("inline_apps"));
     }
 }

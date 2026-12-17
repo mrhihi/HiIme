@@ -16,6 +16,9 @@ else {
     exit(1)
 }
 
+// 設定 App（另一個行程）透過這個通道請輸入法套用設定、清除學習紀錄等。
+ControlBridge.start()
+
 // server 是頂層常數，整個行程期間都存在。
 _ = server
 NSApplication.shared.run()
