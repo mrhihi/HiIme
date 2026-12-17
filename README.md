@@ -48,7 +48,7 @@ cargo xtask release 0.1.1          # 也接受 patch / minor / major；--install
 從輸入法選單（選單列的輸入法圖示）打開「偏好設定…」：
 
 - **一般**：選擇 `.cin` 字根表（選好後顯示可載入的字根數或錯誤）、設定檔位置。
-- **AI**：新增或刪除 AI profile（Ollama／Claude），設定注音、字根表各用哪個 profile，以及依 App 覆寫。每個 profile 有「測試」按鈕：送出固定的範例句子，顯示模型給的建議與耗時；耗時超過逾時設定時會提醒（打字時那樣的結果會被丟棄）。
+- **AI**：新增或刪除 AI profile（Ollama／Claude／Apple 內建模型），設定注音、字根表各用哪個 profile，以及依 App 覆寫。每個 profile 有「測試」按鈕：送出固定的範例句子，顯示模型給的建議與耗時；耗時超過逾時設定時會提醒（打字時那樣的結果會被丟棄）。
 - **隱私**：上下文保留時間與容量、App 黑名單、是否允許雲端、不可用雲端的 App。
 
 按「儲存」後立即生效，不必重新啟動輸入法。
@@ -83,6 +83,8 @@ cargo xtask release 0.1.1          # 也接受 patch / minor / major；--install
 | Esc | 取消建議；組字中交給輸入法（注音清掉組字，建議隨之清除；候選窗開著時只關候選窗，建議保留） |
 
 輸入法選單最上面一行顯示 AI 狀態：使用中的 profile 與模型、最近一次結果（耗時與建議數、逾時或錯誤訊息），或沒有使用 AI 的原因（例如這個輸入法沒有綁定 profile）。其下提供「清除上下文快取」、「暫停 AI（本次工作階段）」、「選擇字根表…」與「偏好設定…」。
+
+Apple 內建模型（provider `apple`）用的是 macOS 的 Foundation Models 裝置上模型，不連網路、不需要 API key，也不受「允許雲端」限制。需要 macOS 26 以上，以及支援並已開啟 Apple Intelligence 的 Mac；不符合時設定視窗的選項變灰並顯示原因，已設定的 profile 只是沒有建議，打字照常。
 
 Ollama 請求會帶 `think: false`：會先思考的模型（例如 gemma4、qwen3）不關掉的話，思考就用完 max tokens，回應是空的。模型閒置被卸載後，第一次請求要重新載入，可能超過逾時；常用大模型時可把逾時調高。
 

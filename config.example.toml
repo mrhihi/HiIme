@@ -22,10 +22,10 @@ cloud_disabled_apps = []
 
 # AI profile：名稱自訂。
 [profiles.local]
-provider = "ollama"                  # ollama 或 claude
+provider = "ollama"                  # ollama、claude 或 apple
 endpoint = "http://localhost:11434"  # 省略時用 provider 預設位址
 model = "qwen2.5:3b"
-temperature = 0.3                    # 只有 Ollama 使用（預設 0.3）
+temperature = 0.3                    # Ollama 與 Apple 使用（預設 0.3）
 max_tokens = 128                     # 模型輸出上限（預設 1024）
 candidates = 3                       # 一次要幾個續寫（預設 3）
 length = "balanced"                  # short、balanced、long（預設 balanced）
@@ -44,6 +44,12 @@ api_key_env = "ANTHROPIC_API_KEY"    # API key 從這個環境變數讀取，不
 effort = "low"                       # 降低延遲；省略則用模型預設
 max_tokens = 1024
 timeout_ms = 8000
+
+# Apple 內建模型（裝置上，不連網路）：需要 macOS 26 以上、支援並已開啟 Apple Intelligence 的 Mac。
+# 不需要 model、endpoint 與 API key；不支援時這個 profile 不會產生建議，打字照常。
+[profiles.mac]
+provider = "apple"
+max_tokens = 256
 
 # 輸入法 → profile。
 [ime]

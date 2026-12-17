@@ -5,6 +5,7 @@
 //! - AI 結果在 tokio 工作執行緒產生：先存進 session 內的暫存格，再呼叫外殼的
 //!   [`SuggestionListener::suggestions_ready`]。外殼轉回主執行緒後呼叫 [`ImeSession::on_suggestions`]
 //!   取出結果。工作執行緒不碰核心的 `Session`，也不需要把 AI 結果型別暴露給 Swift。
+//! - Apple 內建模型由外殼實作 [`HostLanguageModel`]，啟動時以 [`register_host_provider`] 註冊。
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -85,6 +86,70 @@ pub struct ImeResponse {
 #[uniffi::export(with_foreign)]
 pub trait SuggestionListener: Send + Sync {
     fn suggestions_ready(&self);
+}
+
+/// 外殼實作的模型（Apple 內建模型，macOS 26 以上）：給指示與使用者訊息，回傳模型輸出的原始文字；
+/// prompt 組法與回應解析在 Rust。在 tokio 工作執行緒上等待結果；[`test_profile`] 會在外殼的背景執行緒
+/// 阻塞等待，實作不可以要求主執行緒，否則會死鎖。
+#[uniffi::export(with_foreign)]
+#[async_trait::async_trait]
+pub trait HostLanguageModel: Send + Sync {
+    async fn respond(
+        &self,
+        instructions: String,
+        prompt: String,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> Result<String, HostModelError>;
+}
+
+/// 外殼模型的錯誤；`message` 直接顯示給使用者。
+#[derive(Debug, uniffi::Error)]
+pub enum HostModelError {
+    Failed { message: String },
+}
+
+impl std::fmt::Display for HostModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostModelError::Failed { message } => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for HostModelError {}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for HostModelError {
+    fn from(e: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        HostModelError::Failed { message: e.reason }
+    }
+}
+
+/// 註冊外殼的模型；只有第一次有效。外殼要在建立任何 session 之前呼叫。
+#[uniffi::export]
+pub fn register_host_provider(model: Arc<dyn HostLanguageModel>) {
+    hiime_core::ai::apple::register(Arc::new(HostAdapter(model)));
+}
+
+/// 把外殼的模型接到核心的 [`hiime_core::ai::apple::HostModel`]。
+struct HostAdapter(Arc<dyn HostLanguageModel>);
+
+impl hiime_core::ai::apple::HostModel for HostAdapter {
+    fn respond(
+        &self,
+        instructions: String,
+        prompt: String,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> hiime_core::ai::BoxFuture<Result<String, AiError>> {
+        let model = self.0.clone();
+        Box::pin(async move {
+            model
+                .respond(instructions, prompt, temperature, max_tokens)
+                .await
+                .map_err(|e| AiError::Api(e.to_string()))
+        })
+    }
 }
 
 /// 最新一次 AI 結果：`(generation, 結果)`。
@@ -332,7 +397,7 @@ pub struct ProfileSettings {
     pub length: Length,
     pub debounce_ms: u64,
     pub timeout_ms: u64,
-    /// `None`：沒寫（Claude 一律雲端，Ollama 視為本機）。
+    /// `None`：沒寫（Claude 一律雲端，Ollama 與 Apple 視為本機）。
     pub cloud: Option<bool>,
     pub api_key_env: Option<String>,
     /// Keychain 一般密碼項目的服務名稱（帳號固定 `hiime`）。
@@ -352,6 +417,8 @@ pub struct AppBinding {
 pub enum Provider {
     Ollama,
     Claude,
+    /// Apple 內建模型；`model`、`endpoint`、API key、`effort` 都不使用。
+    Apple,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum)]
@@ -361,12 +428,13 @@ pub enum Length {
     Long,
 }
 
-/// 新 profile 的預設值（與手寫設定檔省略欄位時相同）；`model` 是空字串，要使用者填。
+/// 新 profile 的預設值（與手寫設定檔省略欄位時相同）；`model` 是空字串，Apple 以外要使用者填。
 #[uniffi::export]
 pub fn default_profile_settings(provider: Provider) -> ProfileSettings {
     let provider_name = match provider {
         Provider::Ollama => "ollama",
         Provider::Claude => "claude",
+        Provider::Apple => "apple",
     };
     let text = format!("[profiles.p]\nprovider = \"{provider_name}\"\nmodel = \"\"\n");
     let config = Config::parse(&text).expect("內建的 profile 範本一定能解析");
@@ -414,6 +482,7 @@ impl From<Config> for Settings {
                     provider: match p.provider {
                         ProviderKind::Ollama => Provider::Ollama,
                         ProviderKind::Claude => Provider::Claude,
+                        ProviderKind::Apple => Provider::Apple,
                     },
                     endpoint: p.endpoint,
                     model: p.model,
@@ -495,7 +564,7 @@ fn to_ai_profile(p: ProfileSettings) -> Result<(String, AiProfile), String> {
     if name.is_empty() {
         return Err("AI profile 名稱不可空白".into());
     }
-    if p.model.trim().is_empty() {
+    if p.provider != Provider::Apple && p.model.trim().is_empty() {
         return Err(format!("AI profile「{name}」的模型不可空白"));
     }
     if !p.temperature.is_finite() || !p.min_confidence.is_finite() {
@@ -508,6 +577,7 @@ fn to_ai_profile(p: ProfileSettings) -> Result<(String, AiProfile), String> {
         provider: match p.provider {
             Provider::Ollama => ProviderKind::Ollama,
             Provider::Claude => ProviderKind::Claude,
+            Provider::Apple => ProviderKind::Apple,
         },
         endpoint: non_blank(p.endpoint),
         model: p.model.trim().to_string(),
@@ -543,7 +613,8 @@ pub struct ProfileTest {
 }
 
 /// 用設定視窗目前的 profile 內容（可以是還沒存的）送一次範例請求，最多等 60 秒。
-/// 會阻塞到有結果，外殼要在背景執行緒呼叫。Claude 讀的是 Keychain 裡已存的 key。
+/// 會阻塞到有結果，外殼要在背景執行緒呼叫。Claude 讀的是 Keychain 裡已存的 key；
+/// Apple 走外殼註冊的模型（見 [`HostLanguageModel`]）。
 #[uniffi::export]
 pub fn test_profile(profile: ProfileSettings) -> Result<ProfileTest, HiImeError> {
     let mut profile = profile;
@@ -766,7 +837,7 @@ mod tests {
         let dir = temp_dir("round-trip");
         let path = dir.join("nested/config.toml").display().to_string();
         let example = load_settings(EXAMPLE.into()).unwrap();
-        assert_eq!(example.profiles.len(), 2);
+        assert_eq!(example.profiles.len(), 3);
         save_settings(path.clone(), example.clone()).unwrap();
         let back = load_settings(path.clone()).unwrap();
         let core = Config::load(Path::new(&path)).unwrap();
@@ -976,6 +1047,47 @@ mod tests {
             panic!("連不上應該回錯誤");
         };
         assert!(m.starts_with("連線失敗"), "{m}");
+    }
+
+    /// 模擬外殼的模型：回傳 Apple 模型常見的 ```json 包住的陣列。
+    struct FakeAppleModel;
+
+    #[async_trait::async_trait]
+    impl HostLanguageModel for FakeAppleModel {
+        async fn respond(
+            &self,
+            instructions: String,
+            prompt: String,
+            _temperature: f32,
+            _max_tokens: u32,
+        ) -> Result<String, HostModelError> {
+            assert!(instructions.contains("續寫助手"));
+            assert!(prompt.ends_with(TEST_CONTEXT));
+            Ok("```json\n[\"我們去公園\", \"出去玩\"]\n```".into())
+        }
+    }
+
+    /// 這個測試會註冊全域的外殼模型；本檔其他測試都不用 Apple profile，不受影響。
+    #[test]
+    fn test_profile_uses_registered_apple_model() {
+        register_host_provider(Arc::new(FakeAppleModel));
+        let p = default_profile_settings(Provider::Apple);
+        assert!(p.model.is_empty());
+        let r = test_profile(p).unwrap();
+        assert_eq!(r.suggestions, ["去公園", "出去玩"]);
+    }
+
+    #[test]
+    fn apple_profile_saves_without_model() {
+        let dir = temp_dir("apple");
+        let path = dir.join("config.toml").display().to_string();
+        let mut s = load_settings(path.clone()).unwrap();
+        let mut p = default_profile_settings(Provider::Apple);
+        p.name = "mac".into();
+        s.profiles.push(p);
+        save_settings(path.clone(), s.clone()).unwrap();
+        assert_eq!(load_settings(path).unwrap(), s);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

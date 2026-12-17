@@ -210,6 +210,13 @@ fn build(debug: bool) -> Result<PathBuf> {
             "CoreFoundation",
             "-liconv",
         ])
+        // Apple 內建模型（macOS 26 起）：weak 連結，macOS 13–25 沒有這個 framework 也能啟動。
+        .args([
+            "-Xlinker",
+            "-weak_framework",
+            "-Xlinker",
+            "FoundationModels",
+        ])
         .arg("-o")
         .arg(contents.join("MacOS").join(APP_NAME))
         .env("MACOSX_DEPLOYMENT_TARGET", DEPLOYMENT_TARGET);

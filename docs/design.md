@@ -84,7 +84,10 @@ HiIme 是 MIT 授權、可在 macOS 和 Windows 上使用的中文輸入法，�
 - **AiProvider trait**：`complete(ctx) -> Stream<Suggestion>`、`transform(text, task)`、`capabilities()`。
   - Rust 內建：Ollama、OpenAI 相容、Claude、Gemini。
   - **Host provider**：Apple Foundation Models 和 Windows AI 只有 Swift／WinRT API，所以在外殼實作，再透過 UniFFI callback interface 註冊進 core。
-  - Apple FM 需要較新的 macOS 和支援 Apple Intelligence 的機器。實作前要查官方文件確認版本需求，不支援時在設定畫面變灰。
+  - Apple FM（已實作，provider `apple`）：
+    - 只用裝置上的 `SystemLanguageModel.default`，不用 Private Cloud Compute；視為本機 profile。
+    - 需要 macOS 26 以上和支援並已開啟 Apple Intelligence 的 Mac。HiIme 仍支援 macOS 13，FoundationModels 以 weak framework 連結，macOS 26 以上才註冊；不支援時設定畫面變灰並顯示原因。
+    - Swift 只把 system prompt 和使用者訊息交給模型、回傳原始文字；prompt 組法與回應解析沿用 Rust（`ai/apple.rs`）。
 - **API key** 存在 macOS Keychain 或 Windows Credential Manager，不放在 TOML。
 - **Windows 用 daemon**：TSF DLL 會被注入到每個 App，裡面不做網路或 AI，一律經 IPC 交給背景 daemon。macOS 的 IME 本身就是獨立行程，MVP 可以先在同一個行程內完成，之後再抽成 daemon。
 
@@ -202,7 +205,7 @@ IME 無法在任意 App 裡畫 inline 灰字，所以 MVP 用游標旁的**建�
 
 ### 後續階段
 
-- **Phase 2**：OpenAI 相容和 Gemini、Apple FM host provider、同音字重排、翻譯與改寫、個人學習。
+- **Phase 2**：OpenAI 相容和 Gemini、Apple FM host provider（已完成）、同音字重排、翻譯與改寫、個人學習。
 - **Phase 3**：Windows TSF DLL、設定介面（Tauri 或原生，另議）、daemon、named pipe、Windows AI provider、安裝程式、字根教練等功能。
 
 ### 預計檔案結構

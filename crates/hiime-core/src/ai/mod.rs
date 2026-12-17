@@ -2,6 +2,7 @@
 //!
 //! 設計文件中的 `transform`（翻譯、改寫）與 streaming 不在 MVP 範圍，這裡只做續寫。
 
+pub mod apple;
 pub mod claude;
 pub mod ollama;
 pub mod rank;
@@ -77,15 +78,19 @@ pub trait AiProvider: Send + Sync {
     fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<Suggestion>, AiError>>;
 }
 
-/// 依 profile 建立 provider。
+/// 依 profile 建立 provider。Apple 以外的 provider 必須指定 `model`。
 pub fn build_provider(profile: &AiProfile) -> Result<Arc<dyn AiProvider>, AiError> {
+    if profile.provider != ProviderKind::Apple && profile.model.is_empty() {
+        return Err(AiError::Config("profile 沒有指定 model".into()));
+    }
     Ok(match profile.provider {
         ProviderKind::Ollama => Arc::new(ollama::Ollama::new(profile)),
         ProviderKind::Claude => Arc::new(claude::Claude::new(profile)?),
+        ProviderKind::Apple => Arc::new(apple::Apple::new(profile)?),
     })
 }
 
-/// 兩個 provider 共用的指示（system prompt）。
+/// 所有 provider 共用的指示（system prompt）。
 pub(crate) fn system_prompt(n: usize, length: LengthPref) -> String {
     let length_hint = match length {
         LengthPref::Short => "每個續寫約 2 到 6 個字",
@@ -252,6 +257,28 @@ mod tests {
         // 已輸入「好」，續寫「好的」是正常的，不去掉。
         let raw = r#"["好的，沒問題"]"#;
         assert_eq!(texts(parse_candidates(raw, "你說好", "")), ["好的，沒問題"]);
+    }
+
+    fn profile(toml: &str) -> AiProfile {
+        toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn build_requires_model_except_apple() {
+        let Err(e) = build_provider(&profile("provider = \"ollama\"")) else {
+            panic!("沒有 model 應該失敗");
+        };
+        assert_eq!(e, AiError::Config("profile 沒有指定 model".into()));
+        assert!(build_provider(&profile("provider = \"ollama\"\nmodel = \"m\"")).is_ok());
+    }
+
+    #[test]
+    fn apple_without_host_is_config_error() {
+        // core 的測試從不註冊外殼模型，所以這裡一定是未註冊。
+        let Err(AiError::Config(m)) = build_provider(&profile("provider = \"apple\"")) else {
+            panic!("未註冊時應該是設定錯誤");
+        };
+        assert!(m.contains("macOS 26"), "{m}");
     }
 
     #[test]

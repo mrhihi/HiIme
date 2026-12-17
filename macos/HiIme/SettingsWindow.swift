@@ -438,22 +438,40 @@ private struct ProfileForm: View {
                                 }
                             })
         let p = draft.profile
+        let appleReason = appleModelUnavailableReason()
         Form {
             TextField("名稱", text: p.name)
-            Picker("Provider", selection: p.provider) {
+            // 換成 Apple 時清掉 cloud：從 Ollama 帶過來的 cloud = true 會讓 Apple profile 被當成雲端，
+            // 而 Apple 的表單沒有這個開關可以清掉。
+            Picker("Provider", selection: Binding(get: { p.wrappedValue.provider },
+                                                  set: { value in
+                                                      p.wrappedValue.provider = value
+                                                      if value == .apple { p.wrappedValue.cloud = nil }
+                                                  })) {
                 Text("Ollama").tag(Provider.ollama)
                 Text("Claude").tag(Provider.claude)
+                // 不能用時把原因放在選項上：選項變灰選不到，下面的說明就看不到。
+                Text(appleReason.map { "Apple（內建）：\($0)" } ?? "Apple（內建）")
+                    .tag(Provider.apple)
+                    .disabled(appleReason != nil)
             }
-            TextField("Endpoint（空白用預設）", text: optionalText(p.endpoint))
-            TextField("Model", text: p.model)
-            if p.wrappedValue.provider == .ollama {
+            switch p.wrappedValue.provider {
+            case .ollama:
+                TextField("Endpoint（空白用預設）", text: optionalText(p.endpoint))
+                TextField("Model", text: p.model)
                 TextField("Temperature", value: p.temperature, format: .number)
                 Toggle("遠端 Ollama，視為雲端", isOn: Binding(get: { p.wrappedValue.cloud ?? false },
                                                        set: { p.wrappedValue.cloud = $0 ? true : nil }))
-            } else {
+            case .claude:
+                TextField("Endpoint（空白用預設）", text: optionalText(p.endpoint))
+                TextField("Model", text: p.model)
                 TextField("Effort（low／medium／high，空白用模型預設）", text: optionalText(p.effort))
                 SecureField("API key", text: draft.newKey)
                 Text(keyStatus(draft.wrappedValue)).foregroundColor(.secondary)
+            case .apple:
+                TextField("Temperature", value: p.temperature, format: .number)
+                Text(appleReason.map { "無法使用：\($0)" } ?? "裝置上的模型，不連網路")
+                    .foregroundColor(appleReason == nil ? .secondary : .red)
             }
             TextField("Max tokens", value: p.maxTokens, format: .number)
             TextField("候選數", value: p.candidates, format: .number)

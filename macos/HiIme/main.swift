@@ -4,6 +4,11 @@
 import Cocoa
 import InputMethodKit
 
+// Apple 內建模型要在建立任何 session 之前註冊，session 建立 AI provider 時才找得到。
+if #available(macOS 26, *) {
+    registerHostProvider(model: AppleFMProvider())
+}
+
 guard let connectionName = Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String,
       let server = IMKServer(name: connectionName, bundleIdentifier: Bundle.main.bundleIdentifier)
 else {

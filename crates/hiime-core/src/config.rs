@@ -62,6 +62,8 @@ impl Default for Privacy {
 pub enum ProviderKind {
     Ollama,
     Claude,
+    /// Apple 內建模型（裝置上），由 macOS 外殼提供，見 [`crate::ai::apple`]。
+    Apple,
 }
 
 /// 候選的長度偏好，影響排序。
@@ -81,8 +83,10 @@ pub struct AiProfile {
     /// 服務位址；省略時用各 provider 的預設值。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// 模型名稱；Apple 內建模型不使用，可以省略（空字串不寫出）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
-    /// 只有 Ollama 使用；Claude API（2026-10-21 版）不接受 temperature。
+    /// Ollama 與 Apple 使用；Claude API（2026-10-21 版）不接受 temperature。
     #[serde(default = "default_temperature", serialize_with = "short_f32")]
     pub temperature: f32,
     /// 模型輸出上限（token）。
@@ -372,6 +376,18 @@ bopomofo = "名稱 有空白"
             let written = text.lines().any(|l| l.starts_with(&format!("{key} =")));
             assert!(!written, "{key} 不該寫出：{text}");
         }
+    }
+
+    #[test]
+    fn apple_profile_is_local_and_model_is_optional() {
+        let c = Config::parse("[profiles.a]\nprovider = \"apple\"\n").unwrap();
+        let a = &c.profiles["a"];
+        assert_eq!(a.provider, ProviderKind::Apple);
+        assert!(a.model.is_empty());
+        assert!(!a.is_cloud());
+        let (back, text) = save_and_load(&c, "apple");
+        assert_eq!(back, c);
+        assert!(!text.lines().any(|l| l.starts_with("model =")), "{text}");
     }
 
     #[test]

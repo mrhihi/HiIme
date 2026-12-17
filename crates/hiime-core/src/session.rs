@@ -24,7 +24,7 @@ use tokio::runtime::Handle;
 
 use crate::ai::scheduler::{OnResult, Scheduler};
 use crate::ai::{AiError, AiProvider, CompletionRequest, Suggestion, build_provider, rank::rank};
-use crate::config::{AiProfile, Config};
+use crate::config::{AiProfile, Config, ProviderKind};
 use crate::context::ContextCache;
 use crate::engine::{Engine, EngineResponse, Key};
 
@@ -161,7 +161,11 @@ impl Session {
             return format!("AI 未使用：{}", self.ai_off);
         };
         let last = self.last_outcome.as_deref().unwrap_or("還沒有結果");
-        format!("AI：{}（{}）・{last}", ai.profile_name, ai.profile.model)
+        let model = match ai.profile.provider {
+            ProviderKind::Apple => "Apple 內建模型",
+            _ => &ai.profile.model,
+        };
+        format!("AI：{}（{model}）・{last}", ai.profile_name)
     }
 
     fn start_ai(
