@@ -213,7 +213,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .bindings: return "link"
         case .privacy: return "hand.raised"
         case .learning: return "brain"
-        case .display: return "textformat"
+        case .display: return "character.cursor.ibeam"
         }
     }
 }

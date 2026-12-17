@@ -1,187 +1,195 @@
 # HiIme
 
-HiIme 是一個跨平台（先 macOS，之後 Windows）的中文輸入法，支援注音與相容 `.cin` 字根表的輸入法，並以 AI 依最近輸入的上下文推論後續內容，按 Option+數字帶入。
+English | [繁體中文](README.zh-Hant.md)
 
-> 開發中（MVP）：Rust 核心（注音、.cin 字根表、AI 續寫）與 macOS 輸入法外殼。
+HiIme is a Traditional Chinese input method, macOS first with Windows planned. It supports Bopomofo (Zhuyin) and table-based input methods in the `.cin` format. It also uses AI to predict what you are about to write from your recent context; press Option+number to insert a suggestion.
 
-- 設計文件：[docs/design.md](docs/design.md)
-- 資料來源與授權：[data/SOURCES.md](data/SOURCES.md)
-- 設定檔範例（AI profile、隱私）：[config.example.toml](config.example.toml)
+> Work in progress (MVP): a Rust core (Bopomofo, `.cin` tables, AI completion) and a macOS input method shell.
 
-## 建置
+- Design document (Chinese): [docs/design.md](docs/design.md)
+- Data sources and licenses: [data/SOURCES.md](data/SOURCES.md)
+- Example config (AI profiles, privacy): [config.example.toml](config.example.toml)
+
+## Building
 
 ```sh
 cargo build --workspace
-cargo xtask check          # fmt、clippy、test、cargo deny 授權檢查
+cargo xtask check          # fmt, clippy, tests, cargo deny license check
 ```
 
-## macOS 輸入法
+## macOS input method
 
-需要 macOS 13 以上、Xcode Command Line Tools（`swiftc`、`codesign`）與 Rust。不使用 Xcode 專案。
+Requires macOS 13 or later, the Xcode Command Line Tools (`swiftc`, `codesign`) and Rust. No Xcode project is used.
 
-### 建置、安裝與發佈（xtask）
+### Build, install and release (xtask)
 
 ```sh
-cargo xtask build                  # 產出 build/HiIme.app（只含目前機器的架構；--debug 為開發版）
-cargo xtask install                # 建置並安裝到 ~/Library/Input Methods，結束舊的 HiIme 行程並請系統重新讀取登錄資料（--skip-build 不重建）
-cargo xtask uninstall              # 移除 ~/Library 與 /Library/Input Methods 的 HiIme（後者用 sudo）及 pkg 收據；--purge 一併刪設定檔與 Keychain 的 API key，-y 略過確認
-cargo xtask check                  # fmt、clippy、test、cargo deny 授權檢查
-cargo xtask publish                # 打包 build/HiIme-<版本>-<架構>.pkg（安裝到 /Library/Input Methods），詢問是否也裝到 ~/Library
-cargo xtask clean                  # 清除 build/ 與 Cargo 輸出目錄
-cargo xtask push -m "訊息"         # commit 所有變更並推送到 GitHub（mrhihi/HiIme）；不帶 -m 只推送已 commit 的內容
-cargo xtask version                # 目前版本、依 commit 建議的下個版本與 release 指令
-cargo xtask release 0.1.1          # 也接受 patch / minor / major；--install 同時安裝，-y 略過確認
+cargo xtask build                  # build build/HiIme.app (current architecture only; --debug for a dev build)
+cargo xtask install                # build and install to ~/Library/Input Methods, stop the old HiIme process and re-register it (--skip-build skips the build)
+cargo xtask uninstall              # remove HiIme from ~/Library and /Library/Input Methods (the latter with sudo) and the pkg receipt; --purge also deletes the config and the API keys in Keychain, -y skips confirmation
+cargo xtask check                  # fmt, clippy, tests, cargo deny license check
+cargo xtask publish                # package build/HiIme-<version>-<arch>.pkg (installs to /Library/Input Methods); asks whether to also install to ~/Library
+cargo xtask clean                  # remove build/ and the Cargo output directory
+cargo xtask push -m "message"      # commit all changes and push to GitHub (mrhihi/HiIme); without -m, push only what is committed
+cargo xtask version                # current version, suggested next version based on commits, and the release command
+cargo xtask release 0.1.1          # also accepts patch / minor / major; --install installs too, -y skips confirmation
 ```
 
-- 簽章：自動使用鑰匙圈裡的 Apple Development 身分，重建後 Keychain 的「永遠允許」不會失效；`HIIME_SIGN_IDENTITY` 可指定身分（`-` 為 ad-hoc），找不到時退回 ad-hoc。
-- pkg 設定 `HIIME_INSTALLER_IDENTITY`（Developer ID Installer）才會簽章，否則 Gatekeeper 會警告。
-- pkg 裝在 `/Library/Input Methods`（所有使用者），`install` 裝在 `~/Library/Input Methods`（只有自己）；兩處都有時系統清單會出現兩份，留一份即可。
-- 版本號存在 `Cargo.toml` 的 `[workspace.package]`、`Cargo.lock` 與 `macos/HiIme/Info.plist`，由 `release` 一起更新。
+- `release` runs the checks, bumps the version, builds the pkg, commits, pushes, tags `v<version>` and creates a GitHub Release with the pkg attached.
+- Signing: the app is signed with the Apple Development identity found in your keychain, so Keychain "Always Allow" grants survive rebuilds. Set `HIIME_SIGN_IDENTITY` to choose an identity (`-` for ad-hoc). If none is found, the build falls back to ad-hoc signing.
+- The pkg is signed only when `HIIME_INSTALLER_IDENTITY` (a Developer ID Installer identity) is set; otherwise Gatekeeper warns when opening it.
+- The pkg installs to `/Library/Input Methods` (all users); `install` installs to `~/Library/Input Methods` (current user only). If both exist, the system list shows two copies; keep one.
+- The version lives in `[workspace.package]` of `Cargo.toml`, in `Cargo.lock` and in `macos/HiIme/Info.plist`; `release` updates all of them.
 
-第一次安裝後：
+After the first install:
 
-1. 打開「系統設定 → 鍵盤 → 輸入方式 → 編輯 → ＋」，在「繁體中文」下加入「HiIme 注音」（及「HiIme 字根表（.cin）」）。
-2. `install` 會請系統重新讀取 HiIme 的登錄資料，通常不必登出；清單裡仍沒有 HiIme、加入的模式和選的不一樣，或更新後仍是舊版行為時，登出再登入。pkg 安裝版沒有這一步，更新後請登出再登入。
+1. Open System Settings → Keyboard → Input Sources → Edit → ＋, and under Traditional Chinese add "HiIme 注音" (and "HiIme 字根表（.cin）" for tables).
+2. `install` asks the system to re-read HiIme's registration, so logging out is usually unnecessary. If HiIme is still missing from the list, the added mode differs from the one you picked, or an update still behaves like the old version, log out and back in. The pkg install has no such step: log out and back in after updating.
 
-### 設定
+### Settings
 
-從輸入法選單（選單列的輸入法圖示）打開「偏好設定…」。設定是另一個 App（「HiIme 偏好設定」，包在 HiIme.app 裡），因為輸入法沒辦法在自己的視窗裡打字；獨立出來後，設定裡的欄位也能用 HiIme 輸入中文。
+Open "偏好設定…" (Preferences) from the input method menu (the input method icon in the menu bar). Settings is a separate app ("HiIme 偏好設定", bundled inside HiIme.app): an input method cannot type into its own windows, so a separate app lets you type Chinese with HiIme in the settings fields too.
 
-左側欄分頁：
-
-- **字根表**：字根表清單，可匯入（顯示可載入的字根數或錯誤）、改名、移除、開關「整段組字（Enter 送出）」；設定檔位置。
-- **錯字修正**：標示錯字、使用 AI 判斷、學到的常錯字直接改，以及自己定義的自動改字（每條規則一列，左邊錯的、右邊對的，格式不對時在該列下方顯示原因）。
-- **AI Profile**：新增或刪除 AI profile（Ollama／Claude／Apple 內建模型）。每個 profile 有「測試」按鈕：送出固定的範例句子，顯示模型給的建議與耗時；耗時超過逾時設定時會提醒（打字時那樣的結果會被丟棄）。
-- **AI 綁定**：注音、字根表各用哪個 profile（「字根表（預設）」套用到所有字根表，也可以每張表個別設定），以及依 App 覆寫。
-- **隱私**：上下文保留時間與容量、不記錄上下文的 App、是否允許雲端、不可用雲端的 App。
-- **學習**：
-  - 「從選取與自行輸入的內容學習」（預設開啟）；
-  - 「學習紀錄也送給雲端 profile」（預設關閉）；
-  - 保留天數（預設 90）與筆數上限（預設 2000）；
-  - 學習統計：學到的紀錄、本機候選與 AI 建議的採用率（見下方「學習」）；
-  - 「清除學習紀錄…」：確認後立即清除，不必按儲存。
-- **顯示**：在組字文字中標示游標的 App。
-
-App 清單每列顯示 App 圖示、名稱與 bundle id，可以直接改 bundle id；「新增 App」可以從執行中的 App 挑、從 /Applications 選，或手動輸入。視窗大小與位置會記住。
-
-按「儲存」後立即生效，不必重新啟動輸入法。
-
-- 套用設定、清除學習紀錄、學習統計、寫入 API key、測試 profile 都交給執行中的輸入法做（透過設定檔旁只有自己的帳號能連的 `control.sock`）。
-  - 輸入法還沒啟動過（登入後還沒切換到 HiIme）時：儲存照樣寫入設定檔，下次啟動就會讀到；清除學習紀錄直接刪掉紀錄檔；學習統計不顯示；寫入 API key 與測試 profile 會提示先切換到 HiIme 打一個字。
-
-- 沒有設定檔時 AI 停用，打字照常。
-- Claude 的 API key 在 profile 的「API key」欄輸入，儲存時寫進 Keychain（服務名稱 `HiIme <profile 名稱>`，帳號 `hiime`），設定檔只記服務名稱。
-  - 欄位只顯示「已設定／未設定」，不會顯示已存的 key。
-  - HiIme 讀取時系統若詢問是否允許，選「永遠允許」。重新建置後簽章改變，可能需要再允許一次。
-  - profile 改名時，已存的 key 仍用原本的服務名稱；重新輸入 key 才會改存到新名稱。
-- 設定檔是 `~/Library/Application Support/HiIme/config.toml`，格式見 [config.example.toml](config.example.toml)。
-  - 仍可手改，但手改後要重新啟動輸入法（再跑一次 `cargo xtask install`，或登出再登入）才會生效。
-  - 從偏好設定儲存會重寫整個檔案，手寫的註解不會保留。
-  - 設定檔格式錯誤時，偏好設定只顯示錯誤、不能儲存，避免覆寫原檔。
-  - 手動把 key 放進 Keychain 也可以：`security add-generic-password -s "HiIme Claude" -a hiime -w`（依提示輸入，不要把 key 寫在指令列），profile 寫 `api_key_keychain = "HiIme Claude"`。
-
-#### 字根表模式
-
-字根表模式使用匯入的 `.cin` 字根表（repo 不隨附），可以匯入多張，每張是一種輸入法。
-
-- 匯入：輸入法選單「匯入字根表…」選檔，驗證通過後加進清單並切換到這張表；也可以在「偏好設定… → 字根表」匯入。
-  - 檔案會複製到 `~/Library/Application Support/HiIme/tables/`，之後原檔移動或刪除都不影響。
-  - 名稱預設取 `.cin` 的 `%cname`，沒有就用檔名；可在「偏好設定… → 字根表」改名。
-- 切換：系統輸入方式只有一個「HiIme 字根表（.cin）」，要用哪張表在 HiIme 的輸入法選單切換：
-  - 選單列出所有字根表，目前使用的打勾，點選就切換；
-  - 字根表模式下按 Control+Shift+Space，依清單順序換到下一張；
-  - 切換表或切到字根表模式時，游標旁會短暫顯示表名稱的第一個字（選單列圖示固定是「碼」，系統不提供執行中更換）；
-  - 記住上次選的表，下次切到字根表模式時沿用。
-- 整段組字：在「偏好設定… → 字根表」每張表各自開關（預設關閉）。開啟後選好的字先留在組字區，像注音一樣按 Enter 才送出：
-  - ← → 移動游標，在游標處插入；Space 或 ↓ 改選游標前那個字（這個字會以選取色標示），改選中 Enter 選第一個；
-  - 組字區有字時，標點、英數等表中沒有的字元原樣放進組字區；
-  - Backspace 先刪字根再刪字，Esc 先清字根再清空；
-  - 切換視窗時送出組字區的字（不送字根）。
-- 移除：在「偏好設定… → 字根表」移除後儲存。存檔時（偏好設定儲存或選單匯入），`tables/` 裡沒有任何一張表使用的 `.cin` 會一併刪除。
-- 舊設定檔的單一 `cin_table` 仍可使用（名稱取 `%cname`），存檔時（偏好設定儲存或選單匯入）會改寫成 `[[cin_tables]]` 格式。
-
-沒有字根表或載入失敗時，按鍵照樣交給 App（不會卡住打字），切到這個模式，或在這個模式下切換 App／輸入焦點後，第一個按鍵會在游標旁顯示原因，幾秒後或下次按鍵時消失。
-
-### 使用
-
-| 按鍵 | 行為 |
+| Typo correction | AI profiles |
 |---|---|
-| 注音鍵、聲調、Space | 組字；組字完成後 Space 或 ↓ 叫出候選 |
-| 1–9 | 選候選；候選超過 9 個時用 ← → 或 PageUp／PageDown 翻頁 |
-| Enter | 送出組好的句子（字根表沒開整段組字時，送出已打的字根按鍵）；用 Tab 選了錯字修正時改為套用那個修正 |
-| Tab／Shift+Tab | 有錯字修正標示時，在所有修正之間往後／往前巡迴選擇；沒有標示時照常交給輸入法或 App |
-| Option+1–3 | 帶入候選窗建議行的第 N 個建議；組字中（候選窗開著、音節或字根打到一半也可以）先送出組好的句子，打到一半的部分丟掉 |
-| Control+Shift+Space | 字根表模式下切換到下一張字根表（有兩張以上時；打到一半的字根會清除） |
-| Esc | 有錯字修正標示時先清掉全部標示；取消建議；組字中交給輸入法（注音清掉組字，建議隨之清除；候選窗開著時只關候選窗，建議保留） |
+| ![Typo correction and auto-correct rules](docs/images/settings-correction.png) | ![AI profile editor](docs/images/settings-ai.png) |
+| **AI bindings** | **Privacy** |
+| ![AI bindings per input method and app](docs/images/settings-bindings.png) | ![Privacy settings with app lists](docs/images/settings-privacy.png) |
 
-輸入法選單最上面一行顯示 AI 狀態：使用中的 profile 與模型、最近一次結果（耗時與建議數、逾時或錯誤訊息），或沒有使用 AI 的原因（例如這個輸入法沒有綁定 profile）。其下提供「清除上下文快取」、「清除學習紀錄…」、「暫停 AI（本次工作階段）」、字根表清單（打勾的是目前使用的表，點選切換）、「匯入字根表…」與「偏好設定…」。
+Sidebar pages:
 
-#### 錯字修正
+- **字根表 (Tables)**: the list of `.cin` tables. Import (shows how many entries loaded, or the error), rename, remove, and toggle "整段組字" (compose a whole phrase, send with Enter). Also shows the config file location.
+- **錯字修正 (Typo correction)**: mark likely typos, also ask AI, auto-correct learned typos, and your own auto-correct rules (one rule per row, wrong text on the left and correct text on the right; a malformed rule shows the reason below its row).
+- **AI Profile**: add or remove AI profiles (Ollama, Claude, Apple's on-device model). Each profile has a Test button that sends a fixed sample sentence and shows the model's suggestions and the time taken. It warns when that time exceeds the timeout, because such results are dropped while typing.
+- **AI 綁定 (AI bindings)**: which profile Bopomofo and the tables use. "字根表（預設）" (tables, default) applies to every table, and each table can override it. Per-app overrides take priority.
+- **隱私 (Privacy)**: how long and how much context is kept, apps whose context is never recorded, whether cloud profiles are allowed, and apps that may not use cloud profiles.
+- **學習 (Learning)**:
+  - "Learn from selected and typed text" (on by default);
+  - "Also send learned text to cloud profiles" (off by default);
+  - retention in days (default 90) and the maximum number of entries (default 2000);
+  - learning statistics: learned entries, and how often local candidates and AI suggestions were adopted (see "Learning" below);
+  - "清除學習紀錄…" (clear learning data): clears immediately after confirmation, without pressing Save.
+- **顯示 (Display)**: apps in which a cursor mark is drawn inside the composing text.
 
-在「偏好設定… → 錯字修正」開啟（預設關閉）。組字區中可能打錯的字會加上紅色粗底線，候選窗第一行列出所有修正，例如「修正：到→道／知→直｜再→在」（「／」分開修同一個錯的兩種改法，「｜」分開不同的錯）：
+Each row of an app list shows the app's icon, name and bundle id, and the bundle id can be edited in place. "新增 App" (add app) lets you pick a running app, choose one from /Applications, or type a bundle id. The window remembers its size and position.
 
-- 找同音字與近音字（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ）；字根表另外找同碼字，同音、近音字查注音詞庫，字根表要開啟該表的「整段組字」。
-- 一開始不選任何修正，Enter 照常送出句子。按 Tab 選第一個、再按 Tab 巡迴到下一個（Shift+Tab 往回），Enter 套用選到的那個（同組的另一種改法一起拿掉，其他的留著）；Esc 清掉全部標示，句子沒變就不再標示。
-- 只看詞語常用程度分不出該修哪個字時（例如「你知到」要「到→道」、「知到世界的盡頭」要「知→直」），兩種改法都列出來讓你選。
-- 只修正組字區，已送出的文字不動。
-- 常修正的錯字（越打越準）：學習開啟時，HiIme 記下你把哪個字改成哪個字，以及當時的前一字和後一字：
-  - 記錄來源：套用修正（Tab、Enter）、改選字（↓ 或 Space 叫出候選換掉），以及刪掉最後一個字後在同一個位置打了另一個字（只認只差一個字的）。
-  - 同一對字套用至少 2 次、套用多於拒絕才生效；之後再標到它時，修正後面有灰色小字「常錯」。標了卻按 Esc，或選了同組的另一種改法，算一次拒絕。
-  - 在記過的情境中（前一字和後一字都和某次修正時相同）門檻放寬，例如改過「我再家→我在家」後，「我再家裡」也會標「再→在」；情境不同時照一般規則，避免「再見了朋友」「我再說一次」這類通順的句子被亂標。
-  - 字根表：常改成的字即使不是同音、同碼字（例如鄰鍵打錯），只要表中有碼也會列為候選，套用時換成該字最短的碼。注音只在同音、近音候選裡加強。
-  - 開啟 AI 判斷時，和句子有關的常修正錯字與前後字也附給 AI 參考（雲端 profile 要開啟「學習紀錄也送給雲端 profile」）。
-  - 和學習紀錄一起加密存檔，「清除學習紀錄」一起清除。
-- 自動改字（不用按 Tab）：
-  - 自己定義：在「偏好設定… → 錯字修正」按「新增規則」，左邊填錯的、右邊填對的，兩邊字數要一樣，例如「我再家→我在家」。組字區出現左邊這一段就直接換成右邊。寫得越長越不會誤改；寫「再→在」則每個「再」都改。注音只能改成同音、近音字；字根表可以改成表中有碼的任何字。
-  - 學到的：開啟「學到的常錯字直接改」後，前後字和以前修過的一樣、套用 3 次以上又沒被拒絕過的常錯字也直接改。預設關閉。
-  - 自動改過的字在組字區加虛線底線，候選窗第一行顯示「已改：再→在　Esc 復原」。第一次按 Esc 把自動改的全部改回來（學到的那對記一次拒絕，之後就不再自動改），改回的字不會再被改；Enter 照常送出。
-- 本機用詞庫與學習紀錄判斷；「也用 AI 判斷」開啟且輸入法有綁定 AI profile 時，也請 AI 判斷，隱私規則和續寫相同（黑名單 App、密碼欄位、不可用雲端時不送）。
+Changes take effect as soon as you press Save; there is no need to restart the input method.
 
-#### 學習
+- Applying settings, clearing learning data, reading statistics, saving API keys and testing profiles are done by the running input method, over `control.sock` next to the config file, which only your own account can connect to.
+  - If the input method has not started yet (you have not switched to HiIme since logging in): Save still writes the config file, which is read on the next start; clearing learning data deletes the data file directly; statistics are not shown; saving an API key or testing a profile asks you to switch to HiIme and type a character first.
+- Without a config file, AI is disabled and typing works as usual.
+- A Claude API key is entered in the profile's "API key" field and saved to Keychain on Save (service `HiIme <profile name>`, account `hiime`); the config file stores only the service name.
+  - The field only shows whether a key is set; it never shows a saved key.
+  - If macOS asks whether HiIme may read it, choose "Always Allow". A rebuild changes the signature, so you may need to allow it again.
+  - Renaming a profile keeps the saved key under the old service name; entering the key again stores it under the new name.
+- The config file is `~/Library/Application Support/HiIme/config.toml`; see [config.example.toml](config.example.toml) for the format.
+  - You can still edit it by hand, but restart the input method afterwards (run `cargo xtask install` again, or log out and back in).
+  - Saving from Preferences rewrites the whole file, so hand-written comments are lost.
+  - If the config file has a syntax error, Preferences only shows the error and cannot save, so the original is never overwritten.
+  - You can also put a key in Keychain yourself: `security add-generic-password -s "HiIme Claude" -a hiime -w` (type the key at the prompt rather than on the command line), and set `api_key_keychain = "HiIme Claude"` in the profile.
 
-出現建議後，HiIme 會記下你接下去的內容，讓之後的建議更貼近你的寫法：
+#### Table mode
 
-- 記錄的內容：
-  - 用 Option+數字帶入的建議，或打的字和建議吻合；
-  - 沒選建議、自己打的內容（收到句末標點、Enter 等非文字鍵或 30 字為止）；
-  - 沒被採用的建議，之後排序時往後放。
-  - 送出後又用 Backspace 修改就不記錄（組字中的 Backspace 不影響）；沒出現建議時也不記錄。
-- 用途：
-  - 建議排序：像你選過或打過的內容排前面；
-  - 送給 AI 當範例，參考你的用詞與風格；
-  - 本機候選：打到和以前相同的開頭時，不等 AI 立即顯示（沒有設定 AI 也會出現；但沒有 AI 時不會出現 AI 建議，所以不會累積新紀錄，只用以前學到的）。浮窗裡本機候選的行尾有灰色小字「記憶」；AI 給出同一句時也算本機候選。
-- 統計（偏好設定的學習頁）：
-  - 學習紀錄筆數，以及記下選取、自行輸入、略過各幾次；
-  - 本機候選、AI 建議各出現幾次、採用幾次與採用率。「出現」以建議回合計（一次出現建議到接下去的內容告一段落）；回合中在分歧前已有至少 2 字和某個建議吻合（Option+數字帶入或打字吻合）就算「採用」，計入最後吻合的那個建議的來源；只按 Esc 不算採用。
-  - 從上次清除學習紀錄起累計，和學習紀錄一起加密存檔，清除時歸零；只在學習開啟、不是密碼欄位或黑名單 App 時累計。
-- 隱私：
-  - 存在 `~/Library/Application Support/HiIme/learning.bin`，用存在 Keychain 的金鑰（服務名稱 `HiIme Learning Key`）加密。系統詢問是否允許存取時選「永遠允許」；拒絕時學習紀錄只放記憶體，重新啟動輸入法就沒了。
-  - 有異動後約 30 秒才寫入檔案，這段時間內結束輸入法，最後的紀錄會遺失。
-  - 密碼欄位與 App 黑名單中不記錄也不使用。
-  - 所有輸入模式與 App 共用一份：在一個 App 學到的內容，也會出現在其他 App 的建議裡。
-  - 預設只給本機 profile 當範例。開啟「學習紀錄也送給雲端 profile」後，雲端 profile 也會收到，但在「不可用雲端」名單的 App 中學到的內容不會當雲端範例（本機 profile 的範例、排序與本機候選仍會使用）。舊版學習紀錄沒有記下來源，升級後一律不送雲端。
-  - 關閉學習時不刪資料，只停止記錄與使用；要刪除請用「清除學習紀錄」。
+Table mode uses `.cin` tables that you import (none are bundled). You can import several; each one is its own input method.
 
-Apple 內建模型（provider `apple`）用的是 macOS 的 Foundation Models 裝置上模型，不連網路、不需要 API key，也不受「允許雲端」限制。需要 macOS 26 以上，以及支援並已開啟 Apple Intelligence 的 Mac；不符合時偏好設定裡的選項變灰並顯示原因，已設定的 profile 只是沒有建議，打字照常。
+- Import: choose "匯入字根表…" (import table) in the input method menu. A valid table is added to the list and becomes the current one. You can also import from Preferences → 字根表.
+  - The file is copied to `~/Library/Application Support/HiIme/tables/`, so moving or deleting the original has no effect.
+  - The name defaults to the table's `%cname`, or the file name if there is none; rename it in Preferences → 字根表.
+- Switching: macOS has only one "HiIme 字根表（.cin）" input source, so you pick the table in HiIme's input method menu:
+  - the menu lists every table with a check mark on the current one; click one to switch;
+  - in table mode, Control+Shift+Space switches to the next table in list order;
+  - when you switch tables or enter table mode, the first character of the table's name briefly appears next to the cursor (the menu bar icon is always "碼", because macOS does not allow changing it at runtime);
+  - the last table you chose is used the next time you enter table mode.
+- Phrase composition ("整段組字"): toggled per table in Preferences → 字根表 (off by default). When on, chosen characters stay in the composing area and are sent with Enter, as in Bopomofo:
+  - ← → move the cursor and you insert at the cursor; Space or ↓ re-picks the character before the cursor (it is highlighted); Enter picks the first candidate while re-picking;
+  - while the composing area has text, characters the table does not have (punctuation, letters, digits) go into it as they are;
+  - Backspace deletes keystrokes first, then characters; Esc clears keystrokes first, then the whole area;
+  - switching windows sends the composed characters (not pending keystrokes).
+- Removing: remove the table in Preferences → 字根表 and save. Whenever settings are saved (from Preferences or a menu import), `.cin` files in `tables/` that no table uses are deleted.
+- The single `cin_table` key of older config files still works (named after `%cname`) and is rewritten as `[[cin_tables]]` when settings are saved.
 
-Ollama 請求會帶 `think: false`：會先思考的模型（例如 gemma4、qwen3）不關掉的話，思考就用完 max tokens，回應是空的。模型閒置被卸載後，第一次請求要重新載入，可能超過逾時；常用大模型時可把逾時調高。
+If there is no table or it fails to load, keys pass through to the app, so typing never gets stuck. After switching to this mode, or switching apps or focus while in it, the first key shows the reason next to the cursor; it disappears after a few seconds or at the next key.
 
-### 實機測試清單
+### Usage
 
-1. 執行 `cargo xtask install`，在系統設定加入 HiIme。
-2. 切換到 HiIme 注音；沒反應時執行 `killall HiIme` 後重新選取輸入法，必要時登出再登入。
-3. 確認「HiIme 注音」與「HiIme 字根表（.cin）」都出現在輸入方式清單，選單列圖示正常。
-4. 在 TextEdit、Safari、Slack 測試：
-   - 組字（例如 `su3cl3` 加 Enter 得到「你好」）與選字（翻頁）；
-   - 設好 AI profile 後，打字停頓會在候選窗出現建議行，測試 Option+數字、Esc；
-   - 切換視窗或點到別處時，組字有正確送出或清除；
-   - 字根表開啟整段組字後，選字留在組字區、← → 與改選正常、Enter 送出；
-   - 開啟錯字修正後，同音、近音錯字（字根表另有同碼錯字）會標示，Tab 巡迴選擇、Enter 套用、Esc 清掉標示。
-5. 在密碼欄位與 Terminal 的 `sudo` 提示下打字，確認沒有 AI 建議，「清除上下文快取」後也沒有殘留。
-6. 拔網路或關掉 Ollama，確認打字不受影響、沒有卡頓。
+| Key | Action |
+|---|---|
+| Bopomofo keys, tones, Space | Compose; once composed, Space or ↓ opens the candidates |
+| 1–9 | Pick a candidate; with more than 9, page with ← → or PageUp/PageDown |
+| Enter | Send the composed sentence (in a table without phrase composition, send the typed keystrokes); if a typo fix is selected with Tab, apply that fix instead |
+| Tab / Shift+Tab | With typo marks, cycle forward/backward through all fixes; otherwise passed to the input method or the app as usual |
+| Option+1–3 | Insert the Nth suggestion on the candidate window's suggestion line; while composing (even with candidates open or a syllable or keystrokes half typed), first send the composed sentence and drop the half-typed part |
+| Control+Shift+Space | In table mode, switch to the next table (with two or more tables; half-typed keystrokes are cleared) |
+| Esc | With typo marks, clear all marks first; otherwise cancel suggestions; while composing, handled by the input method (Bopomofo clears the composition and the suggestions with it; with candidates open, only closes the candidates and keeps the suggestions) |
 
-## 授權
+The top line of the input method menu shows the AI status: the active profile and model, the latest result (time taken and number of suggestions, a timeout or an error), or why AI is not used (for example, no profile is bound to this input method). Below it are "清除上下文快取" (clear context cache), "清除學習紀錄…" (clear learning data), "暫停 AI（本次工作階段）" (pause AI for this session), the table list (checked is current; click to switch), "匯入字根表…" (import table) and "偏好設定…" (Preferences).
 
-本專案以 [MIT License](LICENSE) 發佈。第三方出處見 [NOTICE](NOTICE)。
+#### Typo correction
 
-本 repo 不隨附任何專有字根表（例如嘸蝦米）；請自行匯入已合法取得的 `.cin` 檔。
+Turn it on in Preferences → 錯字修正 (off by default). Characters in the composing area that are likely typos get a thick red underline, and the first line of the candidate window lists every fix, for example "修正：到→道／知→直｜再→在" ("／" separates two ways to fix the same error; "｜" separates different errors):
+
+- Candidates are homophones and near-homophones (different tone, ㄓㄔㄕ↔ㄗㄘㄙ); tables also look for characters with the same code. Homophones come from the Bopomofo dictionary; tables need phrase composition turned on.
+- At first no fix is selected and Enter sends the sentence as usual. Tab selects the first fix and cycles to the next (Shift+Tab goes back); Enter applies the selected fix (removing the other way to fix the same error and keeping the rest). Esc clears all marks, and an unchanged sentence is not marked again.
+- When word frequency alone cannot tell which character to fix (for example 「你知到」 needs 到→道 but 「知到世界的盡頭」 needs 知→直), both ways are listed for you to choose.
+- Only the composing area is corrected; text already sent is left alone.
+- Typos you correct often (it gets better as you type): with learning on, HiIme remembers which character you changed into which, together with the characters just before and after:
+  - Sources: applying a fix (Tab, Enter), re-picking a character (↓ or Space, then another candidate), and deleting the last character and typing a different one in the same place (only changes of exactly one character count).
+  - A pair takes effect after at least 2 accepts and more accepts than rejects; from then on its fix shows a small gray "常錯" (frequent typo) tag. Pressing Esc on a marked fix, or choosing the other way to fix the same error, counts as a reject.
+  - In a remembered context (both the previous and the next character match a past fix), the threshold is relaxed. For example, after fixing 「我再家→我在家」, 「我再家裡」 also gets 再→在 marked. In other contexts the normal rule applies, so fluent sentences such as 「再見了朋友」 or 「我再說一次」 are not marked.
+  - Tables: a character you often change to is offered even if it is not a homophone or same-code character (for example a neighboring-key slip), as long as the table has a code for it; applying it uses its shortest code. Bopomofo only strengthens existing homophone and near-homophone candidates.
+  - With AI correction on, the frequent typos relevant to the sentence and their contexts are also sent to the AI as hints (for cloud profiles, only with "Also send learned text to cloud profiles").
+  - Stored encrypted with the learning data, and cleared together with it.
+- Auto-correct (without pressing Tab):
+  - Your own rules: in Preferences → 錯字修正, press "新增規則" (add rule) and fill in the wrong text on the left and the correct text on the right, with the same number of characters, for example 「我再家→我在家」. When the left side appears in the composing area, it is replaced by the right side. Longer rules are less likely to fire by mistake; 「再→在」 changes every 再. Bopomofo can only change to homophones and near-homophones; tables can change to any character the table has a code for.
+  - Learned typos: with "學到的常錯字直接改" (auto-correct learned typos) on, a learned typo is also corrected automatically when the context matches, it has been accepted 3 or more times, and it has never been rejected. Off by default.
+  - Auto-corrected characters get a dotted underline, and the first line of the candidate window shows "已改：再→在　Esc 復原" (changed: 再→在, Esc to undo). The first Esc reverts every auto-correction (a learned pair records a reject and is no longer auto-corrected), and reverted characters are not changed again; Enter sends as usual.
+- Detection runs locally with the dictionary and the learning data. With "也用 AI 判斷" (also ask AI) on and an AI profile bound to the input method, the AI is asked too, under the same privacy rules as completion (nothing is sent from blocked apps, password fields, or where cloud is not allowed).
+
+#### Learning
+
+After a suggestion appears, HiIme records what you write next, so later suggestions get closer to how you write:
+
+- What is recorded:
+  - a suggestion inserted with Option+number, or typed text that matches a suggestion;
+  - what you typed yourself instead of picking a suggestion (up to sentence-ending punctuation, a non-text key such as Enter, or 30 characters);
+  - suggestions you did not adopt, which are ranked lower later.
+  - Nothing is recorded if you edit with Backspace after sending (Backspace while composing does not count), or if no suggestion appeared.
+- What it is used for:
+  - ranking suggestions: ones like what you picked or typed come first;
+  - examples sent to the AI, so it follows your wording and style;
+  - local candidates: when you start typing something you have typed before, they appear immediately without waiting for the AI (even with no AI configured; but without AI no AI suggestions appear, so nothing new is recorded and only past learning is used). Local candidates show a small gray "記憶" (memory) tag at the end of the line; an AI suggestion identical to one also counts as a local candidate.
+- Statistics (the 學習 page in Preferences):
+  - the number of learned entries, and how many were recorded as selected, typed, or skipped;
+  - how often local candidates and AI suggestions appeared and were adopted, and the adoption rate. "Appeared" counts suggestion rounds (from when suggestions appear until what follows comes to a stop). A round counts as "adopted" if at least 2 characters matched a suggestion (inserted with Option+number or typed) before diverging, credited to the source of the last matching suggestion; pressing Esc alone is not an adoption.
+  - Counted since learning data was last cleared, stored encrypted with it, and reset when it is cleared; counted only with learning on, outside password fields and blocked apps.
+- Privacy:
+  - Stored in `~/Library/Application Support/HiIme/learning.bin`, encrypted with a key kept in Keychain (service `HiIme Learning Key`). Choose "Always Allow" when macOS asks; if you deny it, learning data stays in memory only and is lost when the input method restarts.
+  - Changes are written to the file about 30 seconds later; quitting the input method within that time loses the latest records.
+  - Nothing is recorded or used in password fields or blocked apps.
+  - All input modes and apps share one store: what is learned in one app shows up in suggestions in others.
+  - By default it is used as examples only for local profiles. With "Also send learned text to cloud profiles" on, cloud profiles receive it too, except what was learned in apps on the "may not use cloud" list (local examples, ranking and local candidates still use it). Records from older versions do not know their source and are never sent to the cloud.
+  - Turning learning off keeps the data and only stops recording and using it; use "清除學習紀錄" to delete it.
+
+Apple's on-device model (provider `apple`) uses the macOS Foundation Models on-device model: no network, no API key, and not subject to "allow cloud". It needs macOS 26 or later and a Mac that supports Apple Intelligence with it turned on. Otherwise the option is grayed out in Preferences with the reason, and a configured profile simply gives no suggestions; typing works as usual.
+
+Ollama requests send `think: false`: models that think first (such as gemma4 or qwen3) would otherwise spend all of max tokens thinking and return nothing. After an idle model is unloaded, the first request reloads it and may exceed the timeout; raise the timeout if you often use a large model.
+
+### Manual test checklist
+
+1. Run `cargo xtask install` and add HiIme in System Settings.
+2. Switch to HiIme 注音; if nothing happens, run `killall HiIme` and select the input method again, logging out and back in if needed.
+3. Check that "HiIme 注音" and "HiIme 字根表（.cin）" both appear in the input source list and the menu bar icons look right.
+4. In TextEdit, Safari and Slack, test:
+   - composing (for example `su3cl3` plus Enter gives 「你好」) and picking candidates (with paging);
+   - with an AI profile set up, a pause while typing shows a suggestion line in the candidate window; test Option+number and Esc;
+   - switching windows or clicking elsewhere sends or clears the composition correctly;
+   - with phrase composition on for a table, chosen characters stay in the composing area, ← → and re-picking work, and Enter sends;
+   - with typo correction on, homophone and near-homophone typos (and same-code typos in tables) are marked; Tab cycles, Enter applies, Esc clears the marks.
+5. Type in a password field and at a `sudo` prompt in Terminal; check that no AI suggestion appears and nothing remains after "清除上下文快取" (clear context cache).
+6. Unplug the network or stop Ollama; check that typing is unaffected and does not stall.
+
+## License
+
+HiIme is released under the [MIT License](LICENSE). See [NOTICE](NOTICE) for third-party attributions.
+
+This repository does not bundle any proprietary input tables (such as Boshiamy); import `.cin` files you have obtained legally.

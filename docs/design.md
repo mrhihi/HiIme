@@ -315,7 +315,7 @@ Tab 只給錯字修正用，建議只用 Option+數字帶入：兩者都用 Tab 
 
 ```
 HiIme/
-  LICENSE  NOTICE  README.md  deny.toml  Cargo.toml
+  LICENSE  NOTICE  README.md  README.zh-Hant.md  deny.toml  Cargo.toml
   docs/design.md            ← 本文件
   data/SOURCES.md  data/bpmf/…  tests/fixtures/toy.cin
   crates/hiime-core/src/{engine/{bopomofo,cin}, context, ai/{provider,ollama,claude,segment,scheduler}, config}
