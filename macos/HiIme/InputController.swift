@@ -155,6 +155,8 @@ final class InputController: IMKInputController {
     private var candidates: [String] = []
     private var page = 0
     private var suggestions: [[String]] = []
+    /// 和 `suggestions` 同順序：是否為學習紀錄的本機候選。
+    private var suggestionLocal: [Bool] = []
     private var selected = 0
     /// 上次告訴核心的安全輸入狀態。
     private var secure = false
@@ -312,6 +314,7 @@ final class InputController: IMKInputController {
             }
         }
         suggestions = r.suggestions
+        suggestionLocal = r.suggestionLocal
         selected = Int(r.selected)
         showCandidates(client)
     }
@@ -362,7 +365,8 @@ final class InputController: IMKInputController {
         Self.candidatePanel.show(text, caret: caretRect(client))
     }
 
-    /// 每個建議一行：選中的標 ▶，第一段（Tab 帶入的下一段）用強調色，最後一行是按鍵提示。
+    /// 每個建議一行：選中的標 ▶，第一段（Tab 帶入的下一段）用強調色，本機候選在行尾以灰色小字標「記憶」，
+    /// 最後一行是按鍵提示。
     private func showSuggestions(_ client: IMKTextInput) {
         guard !suggestions.isEmpty else {
             Self.suggestionPanel.hide()
@@ -386,6 +390,11 @@ final class InputController: IMKInputController {
                         .font: font, .foregroundColor: NSColor.tertiaryLabelColor,
                     ]))
                 }
+            }
+            if i < suggestionLocal.count, suggestionLocal[i] {
+                text.append(NSAttributedString(string: "　記憶", attributes: [
+                    .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
+                ]))
             }
             text.append(NSAttributedString(string: "\n"))
         }
@@ -445,6 +454,7 @@ final class InputController: IMKInputController {
         }
         log.debug("AI 結果顯示 \(r.suggestions.count, privacy: .public) 個建議，候選窗 \(self.candidates.count, privacy: .public)")
         suggestions = r.suggestions
+        suggestionLocal = r.suggestionLocal
         selected = Int(r.selected)
         if candidates.isEmpty {
             showSuggestions(client)
@@ -535,6 +545,7 @@ final class InputController: IMKInputController {
         candidates = []
         page = 0
         suggestions = []
+        suggestionLocal = []
         hidePanels()
     }
 
@@ -548,6 +559,7 @@ final class InputController: IMKInputController {
         menu.addItem(withTitle: status, action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(.separator())
         menu.addItem(withTitle: "清除上下文快取", action: #selector(clearContext(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "清除學習紀錄…", action: #selector(clearLearning(_:)), keyEquivalent: "")
         let pause = menu.addItem(withTitle: "暫停 AI（本次工作階段）",
                                  action: #selector(toggleAiPause(_:)), keyEquivalent: "")
         pause.state = Sessions.aiPaused ? .on : .off
@@ -633,6 +645,18 @@ final class InputController: IMKInputController {
     @objc func clearContext(_ sender: Any?) {
         Sessions.all.forEach { $0.clearContext() }
         suggestions = []
+        suggestionLocal = []
+        Self.suggestionPanel.hide()
+    }
+
+    @objc func clearLearning(_ sender: Any?) {
+        confirmClearLearning()
+    }
+
+    /// 核心已清掉建議（例如清除學習紀錄後）：外殼跟著收掉建議浮窗。
+    func hideSuggestions() {
+        suggestions = []
+        suggestionLocal = []
         Self.suggestionPanel.hide()
     }
 
@@ -640,6 +664,7 @@ final class InputController: IMKInputController {
         Sessions.aiPaused.toggle()
         Sessions.all.forEach { $0.setAiPaused(paused: Sessions.aiPaused) }
         suggestions = []
+        suggestionLocal = []
         Self.suggestionPanel.hide()
     }
 }

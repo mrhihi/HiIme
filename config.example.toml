@@ -26,6 +26,16 @@ app_blocklist = ["com.agilebits.onepassword7", "com.apple.keychainaccess"]
 allow_cloud = false
 # 即使開啟雲端，這些 App 仍不可用雲端 profile。
 cloud_disabled_apps = []
+# 從選取的建議與自行輸入的內容學習（預設 true），用於排序、prompt 範例與本機候選。
+# 紀錄加密存在設定檔旁的 learning.bin（金鑰在 Keychain）。關閉時不刪資料，只停止記錄與使用。
+learning = true
+# 雲端 profile 的 prompt 是否也附上學習紀錄當範例（預設 false）。
+# 開啟後，在 cloud_disabled_apps 中學到的內容仍不會當雲端範例；舊版學習紀錄（升級前記錄的）也不送雲端。
+learning_to_cloud = false
+# 學習紀錄最多保留幾筆（預設 2000），超過就丟掉最少用、最久沒用的。
+learning_max_entries = 2000
+# 學習紀錄多久沒用就丟掉（天，預設 90）。
+learning_retention_days = 90
 
 # AI profile：名稱自訂。
 [profiles.local]

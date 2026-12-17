@@ -6,6 +6,8 @@
 //!   [`SuggestionListener::suggestions_ready`]。外殼轉回主執行緒後呼叫 [`ImeSession::on_suggestions`]
 //!   取出結果。工作執行緒不碰核心的 `Session`，也不需要把 AI 結果型別暴露給 Swift。
 //! - Apple 內建模型由外殼實作 [`HostLanguageModel`]，啟動時以 [`register_host_provider`] 註冊。
+//! - 學習紀錄所有 session 共用一份（見 [`learn_store`]），外殼以 [`clear_learning`]、
+//!   [`learning_stats`] 管理。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,6 +18,7 @@ use hiime_core::config::{AiProfile, CinTableEntry, Config, LengthPref, Privacy, 
 use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary};
 use hiime_core::engine::cin::{CinEngine, CinTable};
 use hiime_core::engine::{Engine, Key};
+use hiime_core::learn::LearnStore;
 use hiime_core::session::{Modifiers, Session, SessionResponse};
 use tokio::runtime::Runtime;
 
@@ -79,6 +82,8 @@ pub struct ImeResponse {
     pub suggestions: Vec<Vec<String>>,
     /// 目前選中的建議索引。
     pub selected: u32,
+    /// 和 `suggestions` 同順序：是否為學習紀錄的本機候選（外殼在行尾標示「記憶」）。
+    pub suggestion_local: Vec<bool>,
 }
 
 /// 外殼實作：有新的 AI 結果時被呼叫（在 tokio 工作執行緒上）。外殼要轉回主執行緒再呼叫
@@ -265,6 +270,11 @@ impl ImeSession {
         self.lock().clear_context();
     }
 
+    /// 學習紀錄清除後呼叫：丟掉進行中的學習回合與目前的建議，上下文快取不動。
+    pub fn discard_learning(&self) {
+        self.lock().discard_learning();
+    }
+
     /// 一行 AI 狀態給選單顯示：使用中的 profile 與最近一次結果，或沒有使用 AI 的原因。
     pub fn ai_status(&self) -> String {
         self.lock().ai_status()
@@ -275,8 +285,8 @@ impl ImeSession {
         self.lock().reset();
     }
 
-    /// 設定視窗存檔後呼叫：重新讀設定檔並立即套用（AI profile、隱私規則），同時清掉 Keychain
-    /// key 快取，讓新的 API key 生效。設定檔不存在時視同預設（AI 停用）。
+    /// 設定視窗存檔後呼叫：重新讀設定檔並立即套用（AI profile、隱私規則、學習紀錄上限），同時清掉
+    /// Keychain key 快取，讓新的 API key 生效，並立即儲存學習紀錄。設定檔不存在時視同預設（AI 停用）。
     ///
     /// - 注音：只換設定，不重載詞庫。
     /// - 字根表：重新載入目前使用的表（檔案可能換了）；那張表已從設定移除時改用第一張。
@@ -294,6 +304,10 @@ impl ImeSession {
             .map(|id| load_cin_table(&config_path, &config, Some(id)));
         hiime_core::ai::claude::clear_keychain_cache();
         session.set_config(config);
+        // 新的上限可能淘汰了紀錄：立即存檔，不等延遲存檔。
+        if let Err(e) = learn_store(&self.config_path).lock().unwrap().save() {
+            eprintln!("HiIme：無法儲存學習紀錄：{e}");
+        }
         if let Some(table) = table {
             let (id, table) = table?;
             session.set_engine(Box::new(CinEngine::new(table)));
@@ -326,7 +340,8 @@ impl ImeSession {
             listener.suggestions_ready();
         });
         let handle = runtime().handle().clone();
-        let session = Session::new(engine, ime, config, Some((handle, on_result)));
+        let mut session = Session::new(engine, ime, config, Some((handle, on_result)));
+        session.set_learn_store(learn_store(&config_path));
         Arc::new(Self {
             session: Mutex::new(session),
             latest,
@@ -356,6 +371,67 @@ fn runtime() -> &'static Runtime {
             .build()
             .expect("無法建立 tokio runtime")
     })
+}
+
+/// 所有 session 共用的學習紀錄，存在設定檔旁的 `learning.bin`。第一次取用時讀檔並向 Keychain
+/// 取金鑰（拿不到就只放記憶體，見 [`LearnStore::open`]）；外殼只用一個設定檔，之後的路徑不再理會。
+fn learn_store(config_path: &str) -> Arc<Mutex<LearnStore>> {
+    static STORE: OnceLock<Arc<Mutex<LearnStore>>> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            let path = Path::new(config_path)
+                .parent()
+                .unwrap_or(Path::new(""))
+                .join("learning.bin");
+            // 測試不碰真的 Keychain 與檔案，只放記憶體。
+            let store = if cfg!(test) {
+                LearnStore::in_memory()
+            } else {
+                LearnStore::open(path)
+            };
+            Arc::new(Mutex::new(store))
+        })
+        .clone()
+}
+
+/// 清除所有學習紀錄（所有輸入模式共用）並立即存檔。
+#[uniffi::export]
+pub fn clear_learning(config_path: String) -> Result<(), HiImeError> {
+    learn_store(&config_path)
+        .lock()
+        .unwrap()
+        .clear()
+        .map_err(|e| HiImeError::Settings(format!("無法清除學習紀錄：{e}")))
+}
+
+/// 學習紀錄筆數與統計（從上次清除起累計），給設定視窗顯示。欄位意義見 [`hiime_core::learn::LearnStats`]。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct LearningStats {
+    pub entries: u64,
+    pub recorded_accepted: u64,
+    pub recorded_typed: u64,
+    pub recorded_rejected: u64,
+    pub local_shown: u64,
+    pub local_adopted: u64,
+    pub ai_shown: u64,
+    pub ai_adopted: u64,
+}
+
+#[uniffi::export]
+pub fn learning_stats(config_path: String) -> LearningStats {
+    let store = learn_store(&config_path);
+    let store = store.lock().unwrap();
+    let s = store.stats();
+    LearningStats {
+        entries: store.len() as u64,
+        recorded_accepted: s.recorded_accepted,
+        recorded_typed: s.recorded_typed,
+        recorded_rejected: s.recorded_rejected,
+        local_shown: s.local_shown,
+        local_adopted: s.local_adopted,
+        ai_shown: s.ai_shown,
+        ai_adopted: s.ai_adopted,
+    }
 }
 
 /// 讀設定檔；不存在或格式錯誤時用預設值（不使用 AI），格式錯誤印到 stderr。
@@ -564,6 +640,10 @@ pub struct PrivacySettings {
     pub app_blocklist: Vec<String>,
     pub allow_cloud: bool,
     pub cloud_disabled_apps: Vec<String>,
+    pub learning: bool,
+    pub learning_to_cloud: bool,
+    pub learning_max_entries: u64,
+    pub learning_retention_days: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -685,6 +765,10 @@ impl From<Config> for Settings {
                 app_blocklist: c.privacy.app_blocklist,
                 allow_cloud: c.privacy.allow_cloud,
                 cloud_disabled_apps: c.privacy.cloud_disabled_apps,
+                learning: c.privacy.learning,
+                learning_to_cloud: c.privacy.learning_to_cloud,
+                learning_max_entries: c.privacy.learning_max_entries as u64,
+                learning_retention_days: c.privacy.learning_retention_days,
             },
             profiles: c
                 .profiles
@@ -777,6 +861,10 @@ impl TryFrom<Settings> for Config {
             }
         }
         let apps = bindings(s.apps, "App")?;
+        // 0 會在套用時淘汰所有學習紀錄並立即存檔，無法復原。
+        if s.privacy.learning_max_entries == 0 || s.privacy.learning_retention_days == 0 {
+            return Err("學習紀錄的保留天數與筆數上限至少要 1".into());
+        }
         Ok(Config {
             cin_table: None,
             cin_tables,
@@ -786,6 +874,10 @@ impl TryFrom<Settings> for Config {
                 app_blocklist: s.privacy.app_blocklist,
                 allow_cloud: s.privacy.allow_cloud,
                 cloud_disabled_apps: s.privacy.cloud_disabled_apps,
+                learning: s.privacy.learning,
+                learning_to_cloud: s.privacy.learning_to_cloud,
+                learning_max_entries: s.privacy.learning_max_entries as usize,
+                learning_retention_days: s.privacy.learning_retention_days,
             },
             profiles,
             ime,
@@ -865,6 +957,7 @@ pub fn test_profile(profile: ProfileSettings) -> Result<ProfileTest, HiImeError>
         preedit: String::new(),
         n: profile.candidates,
         length: profile.length,
+        examples: Vec::new(),
     };
     let start = std::time::Instant::now();
     let result = runtime().block_on(async {
@@ -912,6 +1005,7 @@ impl From<SessionResponse> for ImeResponse {
             candidates: r.engine.candidates,
             suggestions: r.suggestions,
             selected: r.selected as u32,
+            suggestion_local: r.local,
         }
     }
 }
@@ -1285,6 +1379,69 @@ mod tests {
     }
 
     #[test]
+    fn learning_settings_round_trip() {
+        let dir = temp_dir("learning");
+        let path = dir.join("config.toml").display().to_string();
+        let mut s = load_settings(EXAMPLE.into()).unwrap();
+        s.privacy.learning = false;
+        s.privacy.learning_to_cloud = true;
+        s.privacy.learning_max_entries = 10;
+        s.privacy.learning_retention_days = 7;
+        save_settings(path.clone(), s.clone()).unwrap();
+        let back = load_settings(path.clone()).unwrap();
+        let core = Config::load(Path::new(&path)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(back, s);
+        assert!(!core.privacy.learning);
+        assert!(core.privacy.learning_to_cloud);
+        assert_eq!(core.privacy.learning_max_entries, 10);
+        assert_eq!(core.privacy.learning_retention_days, 7);
+    }
+
+    #[test]
+    fn clear_learning_empties_shared_store() {
+        learn_store("").lock().unwrap().record(
+            "今天天氣很好",
+            "我們去公園",
+            hiime_core::learn::Signal::Typed,
+            true,
+            1_800_000_000,
+        );
+        learn_store("")
+            .lock()
+            .unwrap()
+            .count_round(true, true, Some(true));
+        let st = learning_stats(String::new());
+        assert!(st.entries >= 1 && st.recorded_typed >= 1);
+        assert!(st.local_shown >= 1 && st.local_adopted >= 1 && st.ai_shown >= 1);
+        clear_learning(String::new()).unwrap();
+        let st = learning_stats(String::new());
+        assert_eq!(
+            st,
+            LearningStats {
+                entries: 0,
+                recorded_accepted: 0,
+                recorded_typed: 0,
+                recorded_rejected: 0,
+                local_shown: 0,
+                local_adopted: 0,
+                ai_shown: 0,
+                ai_adopted: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn response_carries_suggestion_local() {
+        let r = ImeResponse::from(SessionResponse {
+            suggestions: vec![vec!["好".into()], vec!["嗎".into()]],
+            local: vec![true, false],
+            ..Default::default()
+        });
+        assert_eq!(r.suggestion_local, [true, false]);
+    }
+
+    #[test]
     fn save_settings_blank_optional_text_is_none() {
         let dir = temp_dir("blank");
         let path = dir.join("config.toml").display().to_string();
@@ -1341,6 +1498,8 @@ mod tests {
                     profile,
                 });
             }),
+            ("至少要 1", |s| s.privacy.learning_max_entries = 0),
+            ("至少要 1", |s| s.privacy.learning_retention_days = 0),
         ];
         for (want, mutate) in cases {
             let mut s = base.clone();

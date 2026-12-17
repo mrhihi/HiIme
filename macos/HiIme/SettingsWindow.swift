@@ -48,6 +48,28 @@ func showAlert(_ message: String) {
     returnToPreviousApp()
 }
 
+/// 問過使用者後清除學習紀錄（所有輸入模式共用，立即存檔），再丟掉各 session 進行中的回合與
+/// 建議（可能是清除前學到的本機候選），否則回合結束時會把清除前的內容寫回去。
+func confirmClearLearning() {
+    bringHiImeToFront()
+    let alert = NSAlert()
+    alert.messageText = "清除學習紀錄？"
+    alert.informativeText = "從選取與自行輸入的內容學到的紀錄會全部刪除，無法復原。"
+    alert.addButton(withTitle: "清除")
+    alert.addButton(withTitle: "取消")
+    let confirmed = alert.runModal() == .alertFirstButtonReturn
+    returnToPreviousApp()
+    guard confirmed else { return }
+    do {
+        try clearLearning(configPath: Sessions.configPath)
+    } catch {
+        showAlert(errorMessage(error))
+        return
+    }
+    Sessions.all.forEach { $0.discardLearning() }
+    InputController.active?.hideSuggestions()
+}
+
 /// 開檔案面板選 .cin，選好後把路徑交給 `done`。
 func chooseCinTable(_ done: @escaping (String) -> Void) {
     bringHiImeToFront()
@@ -186,7 +208,9 @@ final class SettingsModel: ObservableObject {
             // 只是佔位：有 loadError 時不顯示表單、不能儲存。
             settings = Settings(cinTables: [],
                                 privacy: PrivacySettings(contextTtlSecs: 0, contextMaxChars: 0, appBlocklist: [],
-                                                         allowCloud: false, cloudDisabledApps: []),
+                                                         allowCloud: false, cloudDisabledApps: [],
+                                                         learning: false, learningToCloud: false,
+                                                         learningMaxEntries: 0, learningRetentionDays: 0),
                                 profiles: [], ime: [], apps: [])
             loadError = "設定檔無法讀取，請先修正 \(Sessions.configPath)：\n\(errorMessage(error))"
         }
@@ -609,6 +633,8 @@ private struct BindingsForm: View {
 
 private struct PrivacyPage: View {
     @ObservedObject var model: SettingsModel
+    /// 學習紀錄筆數與統計：打開頁面與清除後重讀。
+    @State private var stats: LearningStats?
 
     var body: some View {
         let privacy = $model.settings.privacy
@@ -622,7 +648,31 @@ private struct PrivacyPage: View {
             Section("不可使用雲端 profile 的 App（每行一個 bundle id）") {
                 TextEditor(text: lines(privacy.cloudDisabledApps)).frame(height: 80)
             }
+            Section("學習") {
+                Toggle("從選取與自行輸入的內容學習", isOn: privacy.learning)
+                Toggle("學習紀錄也送給雲端 profile", isOn: privacy.learningToCloud)
+                TextField("保留天數", value: privacy.learningRetentionDays, format: .number)
+                TextField("筆數上限", value: privacy.learningMaxEntries, format: .number)
+                // 立即清除，不等「儲存」。
+                Button("清除學習紀錄（目前 \(stats?.entries ?? 0) 筆）") {
+                    confirmClearLearning()
+                    stats = learningStats(configPath: Sessions.configPath)
+                }
+            }
+            if let s = stats {
+                Section("學習統計（從上次清除起累計）") {
+                    Text("學習紀錄 \(s.entries) 筆：選取 \(s.recordedAccepted) 次、自行輸入 \(s.recordedTyped) 次、略過 \(s.recordedRejected) 次")
+                    Text("本機候選：出現 \(s.localShown) 次、採用 \(s.localAdopted) 次（採用率 \(rate(s.localAdopted, s.localShown))）")
+                    Text("AI 建議：出現 \(s.aiShown) 次、採用 \(s.aiAdopted) 次（採用率 \(rate(s.aiAdopted, s.aiShown))）")
+                }
+            }
         }
+        .onAppear { stats = learningStats(configPath: Sessions.configPath) }
+    }
+
+    /// 採用率百分比；出現 0 次時顯示「—」。
+    private func rate(_ adopted: UInt64, _ shown: UInt64) -> String {
+        shown == 0 ? "—" : "\(adopted * 100 / shown)%"
     }
 
     private func lines(_ list: Binding<[String]>) -> Binding<String> {

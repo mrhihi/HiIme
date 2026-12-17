@@ -256,6 +256,7 @@ effort = "low"
             preedit: String::new(),
             n: 3,
             length: profile.length,
+            examples: Vec::new(),
         });
         assert!(body.get("temperature").is_none());
         assert_eq!(body["output_config"]["effort"], "low");

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# 學習紀錄檔（learning.bin）加密與金鑰／nonce 產生（皆 MIT OR Apache-2.0）。
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+getrandom = "0.4"
 # TLS 用 native-tls（macOS Security.framework）：rustls 預設組合會帶入白名單外授權的依賴。
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }

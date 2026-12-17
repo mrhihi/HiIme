@@ -4,6 +4,7 @@ pub mod ai;
 pub mod config;
 pub mod context;
 pub mod engine;
+pub mod learn;
 pub mod session;
 
 /// 核心版本，取自 Cargo 套件版本。

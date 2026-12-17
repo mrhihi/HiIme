@@ -50,3 +50,13 @@ License: MPL-2.0（https://mozilla.org/MPL/2.0/）
 
 HiIme.app 靜態連結 UniFFI 的執行期程式庫（uniffi、uniffi_core 等），並內含由 uniffi-bindgen
 產生的 Swift 綁定程式。HiIme 未修改任何 UniFFI 原始檔；UniFFI 原始碼可自上方網址取得。
+
+--------------------------------------------------------------------------
+RustCrypto chacha20poly1305 0.11 與其依賴（aead、chacha20、poly1305、cipher 等）
+— 學習紀錄檔（learning.bin）的 XChaCha20-Poly1305 加密
+https://github.com/RustCrypto/AEADs
+License: MIT OR Apache-2.0
+
+getrandom — 產生學習紀錄的加密金鑰與 nonce
+https://github.com/rust-random/getrandom
+License: MIT OR Apache-2.0

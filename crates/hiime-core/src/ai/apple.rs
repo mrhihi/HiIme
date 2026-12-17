@@ -119,6 +119,7 @@ mod tests {
             preedit: "我們".into(),
             n: 3,
             length: LengthPref::Short,
+            examples: Vec::new(),
         }
     }
 

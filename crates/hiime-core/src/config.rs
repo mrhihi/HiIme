@@ -59,6 +59,14 @@ pub struct Privacy {
     pub allow_cloud: bool,
     /// 即使允許雲端，這些 App 仍不可用雲端 profile。
     pub cloud_disabled_apps: Vec<String>,
+    /// 是否從選取的建議與自行輸入的內容學習。關閉時不刪資料，只停止記錄與使用。
+    pub learning: bool,
+    /// 雲端 profile 的 prompt 是否也附上學習紀錄當範例。預設關閉，要明確開啟。
+    pub learning_to_cloud: bool,
+    /// 學習紀錄最多保留幾筆，超過就丟掉最少用、最久沒用的。
+    pub learning_max_entries: usize,
+    /// 學習紀錄多久沒用就丟掉（天）。
+    pub learning_retention_days: u64,
 }
 
 impl Default for Privacy {
@@ -69,6 +77,10 @@ impl Default for Privacy {
             app_blocklist: Vec::new(),
             allow_cloud: false,
             cloud_disabled_apps: Vec::new(),
+            learning: true,
+            learning_to_cloud: false,
+            learning_max_entries: 2000,
+            learning_retention_days: 90,
         }
     }
 }
@@ -300,6 +312,10 @@ cin = "missing"
         let c = Config::parse("").unwrap();
         assert!(!c.privacy.allow_cloud);
         assert_eq!(c.privacy.context_ttl_secs, 1800);
+        assert!(c.privacy.learning);
+        assert!(!c.privacy.learning_to_cloud);
+        assert_eq!(c.privacy.learning_max_entries, 2000);
+        assert_eq!(c.privacy.learning_retention_days, 90);
         assert_eq!(c.resolve("bopomofo", "x").err(), Some(Disabled::NoProfile));
     }
 
@@ -391,6 +407,10 @@ context_max_chars = 10
 app_blocklist = ["a.b"]
 allow_cloud = true
 cloud_disabled_apps = ["c.d"]
+learning = false
+learning_to_cloud = true
+learning_max_entries = 5
+learning_retention_days = 7
 [profiles."名稱 有空白"]
 provider = "ollama"
 endpoint = "http://h:1"

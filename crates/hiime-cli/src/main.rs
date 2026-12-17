@@ -126,6 +126,7 @@ fn suggest(
         preedit,
         n: profile.candidates,
         length: profile.length,
+        examples: Vec::new(),
     };
     println!(
         "profile：{name}（{:?} {}）",
@@ -140,7 +141,13 @@ fn suggest(
         .block_on(async { tokio::time::timeout(timeout, provider.complete(req)).await })
         .map_err(|_| format!("AI 請求逾時（{} ms）", profile.timeout_ms))?
         .map_err(|e| e.to_string())?;
-    let ranked = rank(result, &context, profile.length, profile.min_confidence);
+    let ranked = rank(
+        result,
+        &context,
+        profile.length,
+        profile.min_confidence,
+        &[],
+    );
     if ranked.is_empty() {
         println!("（沒有建議）");
     }

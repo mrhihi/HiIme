@@ -27,7 +27,13 @@ pub struct CompletionRequest {
     /// 要幾個不同的續寫。
     pub n: usize,
     pub length: LengthPref,
+    /// 學習紀錄中類似情境的寫法 `(已輸入的結尾, 接下去的內容)`，最多 [`MAX_EXAMPLES`] 筆；
+    /// 雲端 profile 只有 `privacy.learning_to_cloud` 開啟時才帶。
+    pub examples: Vec<(String, String)>,
 }
+
+/// [`CompletionRequest::examples`] 的筆數上限。
+pub const MAX_EXAMPLES: usize = 5;
 
 /// 模型給的一個續寫。
 #[derive(Debug, Clone, PartialEq)]
@@ -104,12 +110,21 @@ pub(crate) fn system_prompt(n: usize, length: LengthPref) -> String {
     )
 }
 
-/// 使用者訊息：已輸入的文字（上下文加上組字中的文字）。
+/// 使用者訊息：有學習範例時先列範例，最後是已輸入的文字（上下文加上組字中的文字）。
 pub(crate) fn user_prompt(req: &CompletionRequest) -> String {
-    format!(
+    let mut out = String::new();
+    if !req.examples.is_empty() {
+        out.push_str("使用者在類似情境的寫法（參考用詞與風格）：\n");
+        for (prefix, text) in req.examples.iter().take(MAX_EXAMPLES) {
+            out.push_str(&format!("…{prefix} → {text}\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!(
         "已輸入的文字（續寫要接在最後面）：\n{}{}",
         req.context, req.preedit
-    )
+    ));
+    out
 }
 
 /// 解析模型輸出的續寫清單。優先找 JSON 字串陣列；失敗就逐行解析（去掉編號、項目符號與引號）。
@@ -288,8 +303,23 @@ mod tests {
             preedit: "我們".into(),
             n: 3,
             length: LengthPref::Short,
+            examples: Vec::new(),
         };
         assert!(system_prompt(3, LengthPref::Short).contains("3 個"));
         assert!(user_prompt(&req).ends_with("今天天氣很好，我們"));
+        assert!(!user_prompt(&req).contains("類似情境"));
+    }
+
+    #[test]
+    fn prompt_lists_examples_before_input() {
+        let req = CompletionRequest {
+            context: "天氣很好，".into(),
+            examples: vec![("天氣很好，".into(), "我們去公園".into())],
+            ..Default::default()
+        };
+        let p = user_prompt(&req);
+        assert!(p.contains("類似情境"), "{p}");
+        assert!(p.contains("…天氣很好， → 我們去公園"), "{p}");
+        assert!(p.ends_with("天氣很好，"), "{p}");
     }
 }

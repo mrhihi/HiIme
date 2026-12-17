@@ -86,6 +86,7 @@ mod tests {
             preedit: preedit.into(),
             n: 3,
             length: LengthPref::Balanced,
+            examples: Vec::new(),
         }
     }
 
