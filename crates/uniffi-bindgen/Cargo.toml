@@ -1,0 +1,10 @@
+[package]
+name = "uniffi-bindgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# 只在建置時用來產生 Swift 綁定（cargo xtask build），不會連結進 HiIme.app。
+[dependencies]
+uniffi = { version = "0.33", features = ["cli"] }

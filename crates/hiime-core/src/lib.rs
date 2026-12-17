@@ -1,0 +1,18 @@
+//! HiIme 共用核心：輸入法引擎、上下文快取、AI 續寫與設定。
+
+pub mod ai;
+pub mod config;
+pub mod context;
+pub mod engine;
+pub mod session;
+
+/// 核心版本，取自 Cargo 套件版本。
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn version_is_set() {
+        assert!(!super::VERSION.is_empty());
+    }
+}

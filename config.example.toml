@@ -1,0 +1,55 @@
+# HiIme 設定範例。macOS 上的實際位置：~/Library/Application Support/HiIme/config.toml
+# 省略的欄位使用預設值（見各欄位註解）。
+
+# .cin 字根表的絕對路徑（「HiIme 字根表」模式使用，可用 ~/ 開頭）。repo 不隨附任何字根表，
+# 請自行匯入已合法取得的表（可從輸入法選單「選擇字根表…」設定）。省略或無法載入時，該模式不處理按鍵
+# （按鍵原樣交給 App），切到該模式後的第一個按鍵會提示原因。
+# 從「偏好設定…」儲存會重寫整個檔案，這些註解不會保留。
+# 頂層設定要寫在所有 [區段] 之前。
+# cin_table = "~/Library/Application Support/HiIme/my-table.cin"
+
+[privacy]
+# 上下文快取保留秒數（預設 1800 = 30 分鐘）。快取只放在記憶體。
+context_ttl_secs = 1800
+# 每個 App 最多保留幾個字元（預設 2000）。
+context_max_chars = 2000
+# 這些 App 不記錄上下文也不觸發 AI（安全輸入／密碼欄位一律排除，不必列在這裡）。
+app_blocklist = ["com.agilebits.onepassword7", "com.apple.keychainaccess"]
+# 雲端 profile 預設不可用，要明確開啟（預設 false）。
+allow_cloud = false
+# 即使開啟雲端，這些 App 仍不可用雲端 profile。
+cloud_disabled_apps = []
+
+# AI profile：名稱自訂。
+[profiles.local]
+provider = "ollama"                  # ollama 或 claude
+endpoint = "http://localhost:11434"  # 省略時用 provider 預設位址
+model = "qwen2.5:3b"
+temperature = 0.3                    # 只有 Ollama 使用（預設 0.3）
+max_tokens = 128                     # 模型輸出上限（預設 1024）
+candidates = 3                       # 一次要幾個續寫（預設 3）
+length = "balanced"                  # short、balanced、long（預設 balanced）
+debounce_ms = 300                    # 停止打字多久後送出（預設 300）
+timeout_ms = 3000                    # 逾時就丟棄（預設 5000）
+# cloud = true                       # Ollama 指向遠端主機時要設 true，才會受 allow_cloud 管制；
+#                                    # Claude 一律視為雲端，設 false 也無效
+# min_confidence = 0.3               # 分段信心低於此值時截斷（provider 有回傳信心時才有作用）
+
+[profiles.claude]
+provider = "claude"
+model = "claude-opus-5-5"
+api_key_env = "ANTHROPIC_API_KEY"    # API key 從這個環境變數讀取，不寫在設定檔
+# api_key_keychain = "HiIme Claude"  # 改從 macOS Keychain 讀取（優先於 api_key_env；帳號固定 hiime）。
+#                                    # 輸入法由系統啟動、讀不到 shell 的環境變數，macOS 上請用這個。
+effort = "low"                       # 降低延遲；省略則用模型預設
+max_tokens = 1024
+timeout_ms = 8000
+
+# 輸入法 → profile。
+[ime]
+bopomofo = "local"
+cin = "local"
+
+# App（macOS bundle id）→ profile，優先於輸入法綁定。雲端 profile 仍須 allow_cloud = true。
+[apps]
+"com.tinyspeck.slackmacgap" = "claude"

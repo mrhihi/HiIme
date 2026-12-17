@@ -1,0 +1,52 @@
+HiIme
+Copyright (c) 2026 HiIme contributors
+Licensed under the MIT License (see LICENSE).
+
+This product includes third-party material listed below.
+Each item keeps its original copyright notice and license.
+
+--------------------------------------------------------------------------
+McBopomofo（小麥注音）詞庫資料 — data/bpmf/mcbopomofo-data.txt
+https://github.com/openvanilla/McBopomofo
+取自 3.1.1 發行版（commit f5ba010ce8795d283ee336ca7d16380f200bd2ec）內的 data.txt，未修改
+License: MIT
+
+其中多字詞部分衍生自 libtabe 的 tsi.src（BSD 授權）。依據：上游 tag 3.1.1 的
+Source/Data/README.md 原文（兩行，逐字）：
+  BPMFMappings.txt      Multi-character phrases (2-6 chars)
+  Originally simplified from tsi.src of libtabe (BSD Licensed) with modifications
+上游未附 libtabe 授權全文；
+libtabe 的 BSD 授權全文與著作權行為上線前待補（與向 McBopomofo 作者確認資料出處一併處理）。
+
+Copyright (c) 2011-2026 Mengjuei Hsieh et al.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------
+librime — 僅參考引擎設計概念，未複製程式碼或 schema 資料
+https://github.com/rime/librime
+License: BSD-3-Clause
+
+--------------------------------------------------------------------------
+UniFFI — Rust 與 Swift 之間的綁定產生器與執行期程式庫（uniffi 0.33 系列套件）
+https://github.com/mozilla/uniffi-rs
+License: MPL-2.0（https://mozilla.org/MPL/2.0/）
+
+HiIme.app 靜態連結 UniFFI 的執行期程式庫（uniffi、uniffi_core 等），並內含由 uniffi-bindgen
+產生的 Swift 綁定程式。HiIme 未修改任何 UniFFI 原始檔；UniFFI 原始碼可自上方網址取得。

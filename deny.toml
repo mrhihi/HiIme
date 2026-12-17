@@ -1,0 +1,24 @@
+# cargo-deny 設定：只允許與 MIT 發佈相容的寬鬆授權。
+# 執行：cargo deny check licenses
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    # 使用者決定（2026-12-16）：僅為 UniFFI（Rust ↔ Swift 綁定工具，uniffi*）放寬。
+    # MPL-2.0 是檔案層級的 copyleft：只要不修改 UniFFI 原始檔，HiIme 自己的程式仍以 MIT 發佈；
+    # 散佈時在 NOTICE 註明 UniFFI 原始碼取得處。其他 MPL-2.0 依賴要另外討論，不因此自動放行。
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+# target-lexicon 是 Apache-2.0 加上 LLVM 例外（比 Apache-2.0 更寬鬆），只經 uniffi_bindgen
+# 用在建置時產生 Swift 綁定（crates/uniffi-bindgen），不會連結進 HiIme.app。只對這個套件放行。
+[[licenses.exceptions]]
+crate = "target-lexicon"
+allow = ["Apache-2.0 WITH LLVM-exception"]

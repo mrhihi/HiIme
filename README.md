@@ -1,0 +1,105 @@
+# HiIme
+
+HiIme 是一個跨平台（先 macOS，之後 Windows）的中文輸入法，支援注音與相容 `.cin` 字根表的輸入法，並以 AI 依最近輸入的上下文推論後續內容，按 Tab 帶入。
+
+> 開發中（MVP）：Rust 核心（注音、.cin 字根表、AI 續寫）與 macOS 輸入法外殼。
+
+- 設計文件：[docs/design.md](docs/design.md)
+- 資料來源與授權：[data/SOURCES.md](data/SOURCES.md)
+- 設定檔範例（AI profile、隱私）：[config.example.toml](config.example.toml)
+
+## 建置
+
+```sh
+cargo build --workspace
+cargo xtask check          # fmt、clippy、test、cargo deny 授權檢查
+```
+
+## macOS 輸入法
+
+需要 macOS 13 以上、Xcode Command Line Tools（`swiftc`、`codesign`）與 Rust。不使用 Xcode 專案。
+
+### 建置、安裝與發佈（xtask）
+
+```sh
+cargo xtask build                  # 產出 build/HiIme.app（只含目前機器的架構；--debug 為開發版）
+cargo xtask install                # 建置並安裝到 ~/Library/Input Methods，結束舊的 HiIme 行程並請系統重新讀取登錄資料（--skip-build 不重建）
+cargo xtask uninstall              # 移除 ~/Library 與 /Library/Input Methods 的 HiIme（後者用 sudo）及 pkg 收據；--purge 一併刪設定檔與 Keychain 的 API key，-y 略過確認
+cargo xtask check                  # fmt、clippy、test、cargo deny 授權檢查
+cargo xtask publish                # 打包 build/HiIme-<版本>-<架構>.pkg（安裝到 /Library/Input Methods），詢問是否也裝到 ~/Library
+cargo xtask clean                  # 清除 build/ 與 Cargo 輸出目錄
+cargo xtask push -m "訊息"         # commit 所有變更並推送到 GitHub（mrhihi/HiIme）；不帶 -m 只推送已 commit 的內容
+cargo xtask version                # 目前版本、依 commit 建議的下個版本與 release 指令
+cargo xtask release 0.1.1          # 也接受 patch / minor / major；--install 同時安裝，-y 略過確認
+```
+
+- 簽章：自動使用鑰匙圈裡的 Apple Development 身分，重建後 Keychain 的「永遠允許」不會失效；`HIIME_SIGN_IDENTITY` 可指定身分（`-` 為 ad-hoc），找不到時退回 ad-hoc。
+- pkg 設定 `HIIME_INSTALLER_IDENTITY`（Developer ID Installer）才會簽章，否則 Gatekeeper 會警告。
+- pkg 裝在 `/Library/Input Methods`（所有使用者），`install` 裝在 `~/Library/Input Methods`（只有自己）；兩處都有時系統清單會出現兩份，留一份即可。
+- 版本號存在 `Cargo.toml` 的 `[workspace.package]`、`Cargo.lock` 與 `macos/HiIme/Info.plist`，由 `release` 一起更新。
+
+第一次安裝後：
+
+1. 打開「系統設定 → 鍵盤 → 輸入方式 → 編輯 → ＋」，在「繁體中文」下加入「HiIme 注音」（及「HiIme 字根表（.cin）」）。
+2. `install` 會請系統重新讀取 HiIme 的登錄資料，通常不必登出；清單裡仍沒有 HiIme、加入的模式和選的不一樣，或更新後仍是舊版行為時，登出再登入。pkg 安裝版沒有這一步，更新後請登出再登入。
+
+### 設定
+
+從輸入法選單（選單列的輸入法圖示）打開「偏好設定…」：
+
+- **一般**：選擇 `.cin` 字根表（選好後顯示可載入的字根數或錯誤）、設定檔位置。
+- **AI**：新增或刪除 AI profile（Ollama／Claude），設定注音、字根表各用哪個 profile，以及依 App 覆寫。每個 profile 有「測試」按鈕：送出固定的範例句子，顯示模型給的建議與耗時；耗時超過逾時設定時會提醒（打字時那樣的結果會被丟棄）。
+- **隱私**：上下文保留時間與容量、App 黑名單、是否允許雲端、不可用雲端的 App。
+
+按「儲存」後立即生效，不必重新啟動輸入法。
+
+- 沒有設定檔時 AI 停用，打字照常。
+- Claude 的 API key 在 profile 的「API key」欄輸入，儲存時寫進 Keychain（服務名稱 `HiIme <profile 名稱>`，帳號 `hiime`），設定檔只記服務名稱。
+  - 欄位只顯示「已設定／未設定」，不會顯示已存的 key。
+  - HiIme 讀取時系統若詢問是否允許，選「永遠允許」。重新建置後簽章改變，可能需要再允許一次。
+  - profile 改名時，已存的 key 仍用原本的服務名稱；重新輸入 key 才會改存到新名稱。
+- 設定檔是 `~/Library/Application Support/HiIme/config.toml`，格式見 [config.example.toml](config.example.toml)。
+  - 仍可手改，但手改後要重新啟動輸入法（再跑一次 `cargo xtask install`，或登出再登入）才會生效。
+  - 從設定視窗儲存會重寫整個檔案，手寫的註解不會保留。
+  - 設定檔格式錯誤時，設定視窗只顯示錯誤、不能儲存，避免覆寫原檔。
+  - 手動把 key 放進 Keychain 也可以：`security add-generic-password -s "HiIme Claude" -a hiime -w`（依提示輸入，不要把 key 寫在指令列），profile 寫 `api_key_keychain = "HiIme Claude"`。
+
+#### 字根表模式
+
+字根表模式需要一個 `.cin` 字根表（repo 不隨附）。從輸入法選單「選擇字根表…」選檔，驗證通過後立即可以打字；也可以在「偏好設定… → 一般」設定。
+
+沒有設定字根表或載入失敗時，按鍵照樣交給 App（不會卡住打字），切到這個模式，或在這個模式下切換 App／輸入焦點後，第一個按鍵會在游標旁顯示原因，幾秒後或下次按鍵時消失。
+
+### 使用
+
+| 按鍵 | 行為 |
+|---|---|
+| 注音鍵、聲調、Space | 組字；組字完成後 Space 或 ↓ 叫出候選 |
+| 1–9 | 選候選；候選超過 9 個時用 ← → 或 PageUp／PageDown 翻頁 |
+| Enter | 送出組好的句子 |
+| Tab | 有 AI 建議時帶入下一段；注音組字中會先送出組好的句子再帶入（候選窗開著或音節打到一半時照常交給輸入法；沒有建議時照常送給 App） |
+| Shift+Tab | 帶入整個建議 |
+| Option+1–9、Option+↑／↓ | 切換選中的建議（之後按 Tab 帶入） |
+| Esc | 取消建議；組字中交給輸入法（注音清掉組字，建議隨之清除；候選窗開著時只關候選窗，建議保留） |
+
+輸入法選單最上面一行顯示 AI 狀態：使用中的 profile 與模型、最近一次結果（耗時與建議數、逾時或錯誤訊息），或沒有使用 AI 的原因（例如這個輸入法沒有綁定 profile）。其下提供「清除上下文快取」、「暫停 AI（本次工作階段）」、「選擇字根表…」與「偏好設定…」。
+
+Ollama 請求會帶 `think: false`：會先思考的模型（例如 gemma4、qwen3）不關掉的話，思考就用完 max tokens，回應是空的。模型閒置被卸載後，第一次請求要重新載入，可能超過逾時；常用大模型時可把逾時調高。
+
+### 實機測試清單
+
+1. 執行 `cargo xtask install`，在系統設定加入 HiIme。
+2. 切換到 HiIme 注音；沒反應時執行 `killall HiIme` 後重新選取輸入法，必要時登出再登入。
+3. 確認「HiIme 注音」與「HiIme 字根表（.cin）」都出現在輸入方式清單，選單列圖示正常。
+4. 在 TextEdit、Safari、Slack 測試：
+   - 組字（例如 `su3cl3` 加 Enter 得到「你好」）與選字（翻頁）；
+   - 設好 AI profile 後，打字停頓會出現建議浮窗，測試 Tab、Shift+Tab、Option+數字、Esc；
+   - 切換視窗或點到別處時，組字有正確送出或清除。
+5. 在密碼欄位與 Terminal 的 `sudo` 提示下打字，確認沒有建議浮窗，「清除上下文快取」後也沒有殘留。
+6. 拔網路或關掉 Ollama，確認打字不受影響、沒有卡頓。
+
+## 授權
+
+本專案以 [MIT License](LICENSE) 發佈。第三方出處見 [NOTICE](NOTICE)。
+
+本 repo 不隨附任何專有字根表（例如嘸蝦米）；請自行匯入已合法取得的 `.cin` 檔。

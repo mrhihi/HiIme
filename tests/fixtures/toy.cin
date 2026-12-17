@@ -1,0 +1,20 @@
+# HiIme 自製玩具字根表，只供測試。內容為本專案自行編寫，不取自任何真實字根表。
+# Copyright (c) 2026 HiIme contributors. MIT License.
+%gen_inp
+%ename Toy
+%cname 玩具
+%selkey 123
+%keyname begin
+a 甲
+b 乙
+c 丙
+d 丁
+%keyname end
+%chardef begin
+a 日
+ab 果
+ab 菓
+abc 東
+c 木
+d 火
+%chardef end

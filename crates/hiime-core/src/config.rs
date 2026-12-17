@@ -1,0 +1,452 @@
+//! 設定檔（TOML）：AI profile、輸入法與 App 的 profile 綁定、隱私規則。
+//!
+//! 範例見 repo 根目錄的 `config.example.toml`。API key 不寫在設定檔裡，profile 只寫要從
+//! macOS Keychain（`api_key_keychain`）或哪個環境變數（`api_key_env`）取得。
+//!
+//! [`Config::save`] 寫回時，`None` 欄位不輸出；原檔的註解不保留。表格依名稱排序（`BTreeMap`），
+//! 每次寫出的順序固定。
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize, Serializer};
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// `.cin` 字根表路徑（`cin` 輸入法使用）；省略時 `cin` 輸入法不啟用。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cin_table: Option<String>,
+    #[serde(default)]
+    pub privacy: Privacy,
+    /// profile 名稱 → 設定。
+    #[serde(default)]
+    pub profiles: BTreeMap<String, AiProfile>,
+    /// 輸入法 id（例如 `bopomofo`、`cin`）→ profile 名稱。
+    #[serde(default)]
+    pub ime: BTreeMap<String, String>,
+    /// App 識別（macOS bundle id 等）→ profile 名稱，優先於輸入法綁定。
+    #[serde(default)]
+    pub apps: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Privacy {
+    /// 上下文快取保留秒數。
+    pub context_ttl_secs: u64,
+    /// 每個 App 的快取最多保留幾個字元，超過就丟掉最舊的紀錄。
+    pub context_max_chars: usize,
+    /// 這些 App 不記錄上下文也不觸發 AI。
+    pub app_blocklist: Vec<String>,
+    /// 是否允許雲端 profile。預設關閉，要明確開啟。
+    pub allow_cloud: bool,
+    /// 即使允許雲端，這些 App 仍不可用雲端 profile。
+    pub cloud_disabled_apps: Vec<String>,
+}
+
+impl Default for Privacy {
+    fn default() -> Self {
+        Self {
+            context_ttl_secs: 30 * 60,
+            context_max_chars: 2000,
+            app_blocklist: Vec::new(),
+            allow_cloud: false,
+            cloud_disabled_apps: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Ollama,
+    Claude,
+}
+
+/// 候選的長度偏好，影響排序。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LengthPref {
+    Short,
+    #[default]
+    Balanced,
+    Long,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiProfile {
+    pub provider: ProviderKind,
+    /// 服務位址；省略時用各 provider 的預設值。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    pub model: String,
+    /// 只有 Ollama 使用；Claude API（2026-10-21 版）不接受 temperature。
+    #[serde(default = "default_temperature", serialize_with = "short_f32")]
+    pub temperature: f32,
+    /// 模型輸出上限（token）。
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    /// 一次要求幾個不同的續寫。
+    #[serde(default = "default_candidates")]
+    pub candidates: usize,
+    #[serde(default)]
+    pub length: LengthPref,
+    /// 停止打字多久後才送出請求。
+    #[serde(default = "default_debounce_ms")]
+    pub debounce_ms: u64,
+    /// 請求逾時，超過就丟棄結果。
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    /// 設為 `true` 可把 profile 標成雲端（例如 Ollama 指向遠端主機）。Claude 一律是雲端，
+    /// 設 `false` 也不會變成本機，避免繞過 `allow_cloud`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<bool>,
+    /// 取 API key 的環境變數名稱（Claude 用）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// 取 API key 的 macOS Keychain 一般密碼項目的服務名稱（帳號固定為 `hiime`）；
+    /// 設定時優先於 `api_key_env`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_keychain: Option<String>,
+    /// Claude 的 `output_config.effort`（例如 `low` 以降低延遲）；省略則不送。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// 分段信心低於此值時，從該段起截斷建議。
+    #[serde(default = "default_min_confidence", serialize_with = "short_f32")]
+    pub min_confidence: f32,
+}
+
+fn default_temperature() -> f32 {
+    0.3
+}
+fn default_max_tokens() -> u32 {
+    1024
+}
+fn default_candidates() -> usize {
+    3
+}
+fn default_debounce_ms() -> u64 {
+    300
+}
+fn default_timeout_ms() -> u64 {
+    5000
+}
+fn default_min_confidence() -> f32 {
+    0.3
+}
+
+/// f32 直接寫出會先轉成 f64，`0.3` 變成 `0.30000001192092896`。改用 f32 的最短十進位表示，
+/// 讓使用者手改設定檔時看到的是原本的數字。
+fn short_f32<S: Serializer>(v: &f32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64(v.to_string().parse().unwrap_or(f64::from(*v)))
+}
+
+impl AiProfile {
+    pub fn is_cloud(&self) -> bool {
+        self.provider == ProviderKind::Claude || self.cloud == Some(true)
+    }
+}
+
+/// 為什麼這次不使用 AI。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Disabled {
+    /// App 在黑名單。
+    Blocklisted,
+    /// 輸入法和 App 都沒有綁定 profile。
+    NoProfile,
+    /// 綁定的 profile 名稱不存在。
+    UnknownProfile(String),
+    /// 雲端 profile，但隱私設定沒開雲端或這個 App 關閉雲端。
+    CloudNotAllowed(String),
+}
+
+impl std::fmt::Display for Disabled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Disabled::Blocklisted => write!(f, "App 在黑名單"),
+            Disabled::NoProfile => write!(f, "輸入法與 App 都沒有綁定 AI profile"),
+            Disabled::UnknownProfile(p) => write!(f, "找不到 AI profile「{p}」"),
+            Disabled::CloudNotAllowed(p) => write!(
+                f,
+                "profile「{p}」是雲端，但隱私設定未允許雲端（privacy.allow_cloud）或此 App 已關閉雲端"
+            ),
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    /// 寫回設定檔：先寫到同目錄的暫存檔再改名，寫到一半中斷也不會留下壞檔；必要時建立目錄。
+    /// 寫出前先用 [`Config::parse`] 讀一次，確保寫出的檔案讀得回來。
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        Self::parse(&text).map_err(|e| format!("寫出的設定無法讀回：{e}"))?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    /// 依（輸入法, App）決定要用的 profile：黑名單 → App 覆寫 → 輸入法綁定 → 雲端檢查。
+    /// App 覆寫的雲端 profile 不可用時直接停用，不退回輸入法綁定（避免使用者以為在用雲端）。
+    pub fn resolve(&self, ime: &str, app: &str) -> Result<(&str, &AiProfile), Disabled> {
+        if self.privacy.app_blocklist.iter().any(|a| a == app) {
+            return Err(Disabled::Blocklisted);
+        }
+        let name = self
+            .apps
+            .get(app)
+            .or_else(|| self.ime.get(ime))
+            .ok_or(Disabled::NoProfile)?;
+        let profile = self
+            .profiles
+            .get(name)
+            .ok_or_else(|| Disabled::UnknownProfile(name.clone()))?;
+        if profile.is_cloud()
+            && (!self.privacy.allow_cloud
+                || self.privacy.cloud_disabled_apps.iter().any(|a| a == app))
+        {
+            return Err(Disabled::CloudNotAllowed(name.clone()));
+        }
+        Ok((name, profile))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+[privacy]
+context_ttl_secs = 600
+app_blocklist = ["com.agilebits.onepassword7"]
+allow_cloud = true
+cloud_disabled_apps = ["com.example.secret"]
+
+[profiles.local]
+provider = "ollama"
+model = "qwen2.5:3b"
+
+[profiles.cloud]
+provider = "claude"
+model = "claude-opus-5-5"
+api_key_env = "ANTHROPIC_API_KEY"
+candidates = 5
+length = "short"
+
+[ime]
+bopomofo = "local"
+cin = "missing"
+
+[apps]
+"com.tinyspeck.slackmacgap" = "cloud"
+"com.example.secret" = "cloud"
+"#;
+
+    #[test]
+    fn parses_with_defaults() {
+        let c = Config::parse(SAMPLE).unwrap();
+        assert_eq!(c.privacy.context_ttl_secs, 600);
+        assert_eq!(c.privacy.context_max_chars, 2000);
+        let local = &c.profiles["local"];
+        assert_eq!(local.provider, ProviderKind::Ollama);
+        assert_eq!(local.candidates, 3);
+        assert_eq!(local.debounce_ms, 300);
+        assert_eq!(local.length, LengthPref::Balanced);
+        assert!(!local.is_cloud());
+        let cloud = &c.profiles["cloud"];
+        assert!(cloud.is_cloud());
+        assert_eq!(cloud.candidates, 5);
+        assert_eq!(cloud.length, LengthPref::Short);
+    }
+
+    #[test]
+    fn empty_config_has_safe_defaults() {
+        let c = Config::parse("").unwrap();
+        assert!(!c.privacy.allow_cloud);
+        assert_eq!(c.privacy.context_ttl_secs, 1800);
+        assert_eq!(c.resolve("bopomofo", "x").err(), Some(Disabled::NoProfile));
+    }
+
+    #[test]
+    fn parses_cin_table_and_keychain() {
+        let c = Config::parse(
+            "cin_table = \"/tmp/x.cin\"\n[profiles.c]\nprovider = \"claude\"\nmodel = \"m\"\napi_key_keychain = \"HiIme Claude\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.cin_table.as_deref(), Some("/tmp/x.cin"));
+        assert_eq!(
+            c.profiles["c"].api_key_keychain.as_deref(),
+            Some("HiIme Claude")
+        );
+        assert!(Config::parse("").unwrap().cin_table.is_none());
+    }
+
+    #[test]
+    fn example_config_parses() {
+        Config::parse(include_str!("../../../config.example.toml")).unwrap();
+    }
+
+    /// 存到測試專用的暫存目錄再讀回。
+    fn save_and_load(c: &Config, test: &str) -> (Config, String) {
+        let dir = std::env::temp_dir().join(format!("hiime-config-{test}-{}", std::process::id()));
+        let path = dir.join("sub/config.toml");
+        c.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let back = Config::load(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (back, text)
+    }
+
+    #[test]
+    fn example_config_round_trips() {
+        let c = Config::parse(include_str!("../../../config.example.toml")).unwrap();
+        let (back, text) = save_and_load(&c, "example");
+        assert_eq!(back, c);
+        // f32 寫出最短表示，不是 0.30000001192092896。
+        assert!(text.contains("temperature = 0.3\n"), "{text}");
+    }
+
+    #[test]
+    fn all_fields_round_trip() {
+        let c = Config::parse(
+            r#"
+cin_table = "~/a b.cin"
+[privacy]
+context_ttl_secs = 60
+context_max_chars = 10
+app_blocklist = ["a.b"]
+allow_cloud = true
+cloud_disabled_apps = ["c.d"]
+[profiles."名稱 有空白"]
+provider = "ollama"
+endpoint = "http://h:1"
+model = "m"
+temperature = 0.7
+max_tokens = 5
+candidates = 2
+length = "long"
+debounce_ms = 1
+timeout_ms = 2
+cloud = false
+api_key_env = "E"
+api_key_keychain = "K"
+effort = "high"
+min_confidence = 0.55
+[ime]
+bopomofo = "名稱 有空白"
+[apps]
+"com.x.y" = "名稱 有空白"
+"#,
+        )
+        .unwrap();
+        assert_eq!(save_and_load(&c, "all").0, c);
+    }
+
+    #[test]
+    fn none_fields_are_not_written() {
+        let c = Config::parse("[profiles.p]\nprovider = \"ollama\"\nmodel = \"m\"\n").unwrap();
+        let (back, text) = save_and_load(&c, "none");
+        assert_eq!(back, c);
+        for key in [
+            "cin_table",
+            "endpoint",
+            "cloud",
+            "api_key_env",
+            "api_key_keychain",
+            "effort",
+        ] {
+            let written = text.lines().any(|l| l.starts_with(&format!("{key} =")));
+            assert!(!written, "{key} 不該寫出：{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        assert!(Config::parse("[privacy]\nallow_clod = true").is_err());
+    }
+
+    #[test]
+    fn resolves_ime_and_app_override() {
+        let c = Config::parse(SAMPLE).unwrap();
+        assert_eq!(
+            c.resolve("bopomofo", "com.apple.TextEdit").unwrap().0,
+            "local"
+        );
+        assert_eq!(
+            c.resolve("bopomofo", "com.tinyspeck.slackmacgap")
+                .unwrap()
+                .0,
+            "cloud"
+        );
+        assert_eq!(
+            c.resolve("cin", "x").err(),
+            Some(Disabled::UnknownProfile("missing".into()))
+        );
+        assert_eq!(c.resolve("other", "x").err(), Some(Disabled::NoProfile));
+        assert_eq!(
+            c.resolve("bopomofo", "com.agilebits.onepassword7").err(),
+            Some(Disabled::Blocklisted)
+        );
+    }
+
+    #[test]
+    fn cloud_profile_requires_opt_in() {
+        let mut c = Config::parse(SAMPLE).unwrap();
+        assert_eq!(
+            c.resolve("bopomofo", "com.example.secret").err(),
+            Some(Disabled::CloudNotAllowed("cloud".into()))
+        );
+        c.privacy.allow_cloud = false;
+        assert_eq!(
+            c.resolve("bopomofo", "com.tinyspeck.slackmacgap").err(),
+            Some(Disabled::CloudNotAllowed("cloud".into()))
+        );
+        // 本機 profile 不受雲端開關影響。
+        assert!(c.resolve("bopomofo", "com.apple.TextEdit").is_ok());
+    }
+
+    #[test]
+    fn cloud_flag_only_upgrades() {
+        let toml = r#"
+[profiles.claude]
+provider = "claude"
+model = "claude-opus-5-5"
+cloud = false
+
+[profiles.remote]
+provider = "ollama"
+endpoint = "http://gpu.example.com:11434"
+model = "qwen2.5:3b"
+cloud = true
+
+[ime]
+bopomofo = "claude"
+cin = "remote"
+"#;
+        let c = Config::parse(toml).unwrap();
+        assert!(c.profiles["claude"].is_cloud());
+        assert!(c.profiles["remote"].is_cloud());
+        assert_eq!(
+            c.resolve("bopomofo", "x").err(),
+            Some(Disabled::CloudNotAllowed("claude".into()))
+        );
+        assert_eq!(
+            c.resolve("cin", "x").err(),
+            Some(Disabled::CloudNotAllowed("remote".into()))
+        );
+    }
+}

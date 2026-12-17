@@ -1,0 +1,4 @@
+"CFBundleName" = "HiIme";
+"org.hiime.inputmethod.HiIme" = "HiIme";
+"org.hiime.inputmethod.HiIme.Bopomofo" = "HiIme Bopomofo";
+"org.hiime.inputmethod.HiIme.Cin" = "HiIme Table (.cin)";

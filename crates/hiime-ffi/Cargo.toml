@@ -1,0 +1,14 @@
+[package]
+name = "hiime-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# staticlib 連結進 HiIme.app，uniffi-bindgen 也從它讀取介面資訊產生 Swift 綁定。
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+hiime-core = { path = "../hiime-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }

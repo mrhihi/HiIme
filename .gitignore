@@ -1,0 +1,12 @@
+# Rust
+/target/
+
+# macOS
+.DS_Store
+
+# Build output
+/build/
+/dist/
+*.xcuserstate
+xcuserdata/
+DerivedData/

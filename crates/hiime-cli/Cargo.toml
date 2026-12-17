@@ -1,0 +1,9 @@
+[package]
+name = "hiime-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hiime-core = { path = "../hiime-core" }
+tokio = { version = "1", features = ["rt", "time"] }
