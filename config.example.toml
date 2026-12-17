@@ -1,12 +1,19 @@
 # HiIme 設定範例。macOS 上的實際位置：~/Library/Application Support/HiIme/config.toml
 # 省略的欄位使用預設值（見各欄位註解）。
 
-# .cin 字根表的絕對路徑（「HiIme 字根表」模式使用，可用 ~/ 開頭）。repo 不隨附任何字根表，
-# 請自行匯入已合法取得的表（可從輸入法選單「選擇字根表…」設定）。省略或無法載入時，該模式不處理按鍵
-# （按鍵原樣交給 App），切到該模式後的第一個按鍵會提示原因。
 # 從「偏好設定…」儲存會重寫整個檔案，這些註解不會保留。
-# 頂層設定要寫在所有 [區段] 之前。
-# cin_table = "~/Library/Application Support/HiIme/my-table.cin"
+
+# .cin 字根表（「HiIme 字根表」模式使用），每張一個 [[cin_tables]]，排列順序就是輸入法選單與
+# Control+Shift+Space 循環切換的順序。repo 不隨附任何字根表，請自行匯入已合法取得的表：
+# 從輸入法選單「匯入字根表…」或「偏好設定… → 一般」匯入，會複製到 tables/ 並自動加一筆。
+# 一張都沒有或無法載入時，該模式不處理按鍵（按鍵原樣交給 App），切到該模式後的第一個按鍵會提示原因。
+# 存檔時（偏好設定儲存或選單匯入），tables/ 裡沒被任何一筆引用的 .cin 會被刪除（只限 tables/）。
+# 舊格式的單一 cin_table = "路徑" 仍可讀（名稱取 %cname），存檔時會改寫成下面的格式。
+# 下面的範例要先匯入 my-table.cin 才能用；個別綁定 cin:<id> 要對應到存在的表，兩者一起取消註解。
+# [[cin_tables]]
+# id = "my-table"            # 穩定 id（ASCII，匯入時由檔名產生），AI 綁定用 cin:<id>
+# name = "我的字根表"        # 選單顯示的名稱，預設取 .cin 的 %cname，沒有就用檔名
+# file = "my-table.cin"      # 相對路徑相對於設定檔旁的 tables/；也可用絕對路徑或 ~/ 開頭
 
 [privacy]
 # 上下文快取保留秒數（預設 1800 = 30 分鐘）。快取只放在記憶體。
@@ -54,7 +61,8 @@ max_tokens = 256
 # 輸入法 → profile。
 [ime]
 bopomofo = "local"
-cin = "local"
+cin = "local"                # 所有字根表的預設綁定
+# "cin:my-table" = "mac"     # 個別字根表的綁定（cin:<id>），優先於 cin
 
 # App（macOS bundle id）→ profile，優先於輸入法綁定。雲端 profile 仍須 allow_cloud = true。
 [apps]

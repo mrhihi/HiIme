@@ -64,6 +64,7 @@ enum Sessions {
             // 新 session 還沒有 App 狀態：清掉擁有者，讓下一個動用它的 controller 先 setApp。
             appOwner[mode] = nil
             cache[mode] = session
+            saveActiveTable()
             return session
         } catch {
             NSLog("HiIme：無法建立 \(mode) 輸入法：\(error)")
@@ -81,7 +82,9 @@ enum Sessions {
             }
             return try ImeSession.newBopomofo(dictPath: dict, configPath: configPath, listener: listener)
         case .cin:
-            return try ImeSession.newCin(configPath: configPath, listener: listener)
+            return try ImeSession.newCin(configPath: configPath,
+                                         tableId: UserDefaults.standard.string(forKey: activeTableKey),
+                                         listener: listener)
         }
     }
 
@@ -102,7 +105,35 @@ enum Sessions {
             }
         }
         failures.removeAll()
+        // 目前的表被刪掉時核心改用第一張，記下來。
+        saveActiveTable()
         return message
+    }
+
+    /// 目前使用的字根表 id 存在 UserDefaults，不寫進設定檔：切表不必重寫設定檔（會洗掉註解）。
+    static let activeTableKey = "cinActiveTable"
+
+    /// 目前使用的字根表 id：字根表 session 還沒建立時取 UserDefaults 記的值。
+    static var activeTable: String? {
+        cache[.cin]?.activeCinTable() ?? UserDefaults.standard.string(forKey: activeTableKey)
+    }
+
+    /// 把字根表 session 實際使用的表（id 不存在時核心改用第一張）記到 UserDefaults。
+    private static func saveActiveTable() {
+        if let id = cache[.cin]?.activeCinTable() {
+            UserDefaults.standard.set(id, forKey: activeTableKey)
+        }
+    }
+
+    /// 換字根表並記住。字根表 session 還沒建立（或建立失敗）時只記下 id，清掉失敗記錄，
+    /// 下次建立時用它；切換失敗時原表不變、不記。
+    static func switchTable(_ id: String) throws {
+        if let session = cache[.cin] {
+            try session.switchCinTable(id: id)
+        } else {
+            failures[.cin] = nil
+        }
+        UserDefaults.standard.set(id, forKey: activeTableKey)
     }
 }
 
@@ -114,7 +145,7 @@ final class InputController: IMKInputController {
     // 同一時間只有一個 client 在打字，面板全行程共用。
     private static let candidatePanel = FloatingPanel()
     private static let suggestionPanel = FloatingPanel()
-    /// 模式無法使用（例如字根表沒設定）時的提示。
+    /// 短暫提示：模式無法使用的原因（例如字根表沒設定）、循環切換後的字根表名稱。
     private static let hintPanel = FloatingPanel()
     private static var hintHide: DispatchWorkItem?
     private static let pageSize = 9
@@ -148,6 +179,16 @@ final class InputController: IMKInputController {
         guard let event, event.type == .keyDown, let client = sender as? IMKTextInput else {
             log.debug("key 放行：不是 keyDown 或 sender 不是 IMKTextInput")
             return false
+        }
+        // Control+Shift+Space 循環切換字根表。放在 session 檢查之前：記住的表載入失敗時也要能換到
+        // 別張；也要在下面的 Control 放行之前判斷。
+        if mode == .cin, Int(event.keyCode) == kVK_Space,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]) == [.control, .shift] {
+            let tables = listCinTables(configPath: Sessions.configPath)
+            if tables.count >= 2 {
+                cycleTable(tables, client: client)
+                return true
+            }
         }
         guard let session else {
             log.debug("key 放行：模式 \(String(describing: self.mode), privacy: .public) 沒有 session")
@@ -194,6 +235,21 @@ final class InputController: IMKInputController {
             """)
         apply(r, client: client)
         return r.consumed
+    }
+
+    /// 換到清單中目前那張的下一張（最後一張接回第一張），提示新表名稱。
+    private func cycleTable(_ tables: [CinTableInfo], client: IMKTextInput) {
+        finishComposition(client)
+        let current = tables.firstIndex { $0.id == Sessions.activeTable } ?? -1
+        let next = tables[(current + 1) % tables.count]
+        do {
+            try Sessions.switchTable(next.id)
+            // 原本沒有 session 時，新表要到下一個按鍵才載入；載入失敗就照缺表提示顯示原因。
+            hintPending = true
+            showTableIndicator(client)
+        } catch {
+            showHint(errorMessage(error), client: client)
+        }
     }
 
     /// 候選超過一頁時，← → 與 PageUp／PageDown 翻頁。回傳是否處理了這個鍵。
@@ -348,15 +404,29 @@ final class InputController: IMKInputController {
     private func showUnavailableHint(_ client: IMKTextInput) {
         let reason = Sessions.failures[mode] ?? ""
         let message = mode == .cin
-            ? "HiIme 字根表無法使用：\(reason)\n請從輸入法選單選擇「選擇字根表…」或「偏好設定…」。"
+            ? "HiIme 字根表無法使用：\(reason)\n請從輸入法選單選擇「匯入字根表…」或「偏好設定…」。"
             : "HiIme 注音無法使用：\(reason)"
+        showHint(message, client: client)
+    }
+
+    /// 在游標旁短暫顯示一段提示（4 秒後收起）。
+    private func showHint(_ message: String, client: IMKTextInput, size: CGFloat = 13, seconds: Double = 4) {
         Self.hintPanel.show(NSAttributedString(string: message, attributes: [
-            .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor,
+            .font: NSFont.systemFont(ofSize: size), .foregroundColor: NSColor.labelColor,
         ]), caret: caretRect(client))
         Self.hintHide?.cancel()
         let hide = DispatchWorkItem { Self.hintPanel.hide() }
         Self.hintHide = hide
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: hide)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: hide)
+    }
+
+    /// 在游標旁短暫顯示目前字根表名稱的第一個字（選單列圖示固定是「碼」，無法跟著換）。
+    private func showTableIndicator(_ client: IMKTextInput?) {
+        guard let client else { return }
+        let tables = listCinTables(configPath: Sessions.configPath)
+        guard let table = tables.first(where: { $0.id == Sessions.activeTable }) ?? tables.first,
+              let first = table.name.first else { return }
+        showHint(String(first), client: client, size: 24, seconds: 1)
     }
 
     /// AI 結果（主執行緒）：只更新建議浮窗，不動組字。
@@ -417,6 +487,9 @@ final class InputController: IMKInputController {
         mode = newMode
         hintPending = true
         applyApp(sender)
+        if mode == .cin, !NSApp.isActive {
+            showTableIndicator(sender as? IMKTextInput ?? client())
+        }
     }
 
     /// 告訴核心目前的 App 與是否為安全輸入（密碼欄位等），決定要不要用 AI、記不記錄上下文。
@@ -479,30 +552,80 @@ final class InputController: IMKInputController {
                                  action: #selector(toggleAiPause(_:)), keyEquivalent: "")
         pause.state = Sessions.aiPaused ? .on : .off
         menu.addItem(.separator())
-        menu.addItem(withTitle: "選擇字根表…", action: #selector(chooseTable(_:)), keyEquivalent: "")
+        // 字根表清單（注音模式也列出，方便管理）；目前使用的那張打勾。記住的 id 不在清單時，
+        // 建立 session 會用第一張，所以勾第一張。
+        let tables = listCinTables(configPath: Sessions.configPath)
+        let active = tables.contains { $0.id == Sessions.activeTable } ? Sessions.activeTable : tables.first?.id
+        for (i, table) in tables.enumerated() {
+            let item = menu.addItem(withTitle: table.name, action: #selector(selectTable(_:)), keyEquivalent: "")
+            item.representedObject = table.id
+            item.tag = i
+            item.state = table.id == active ? .on : .off
+        }
+        menu.addItem(withTitle: "匯入字根表…", action: #selector(importTable(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "偏好設定…", action: #selector(openSettings(_:)), keyEquivalent: "")
         return menu
+    }
+
+    /// IMK 呼叫選單動作時 sender 是字典，選單項目放在 kIMKCommandMenuItemName。選單由系統在別的行程
+    /// 顯示，不確定 representedObject 會不會帶回來，帶不回來時改用 tag（清單索引）重讀清單。
+    @objc func selectTable(_ sender: Any?) {
+        guard let item = (sender as? [String: Any])?[kIMKCommandMenuItemName] as? NSMenuItem
+                ?? sender as? NSMenuItem else { return }
+        let tables = listCinTables(configPath: Sessions.configPath)
+        guard let id = item.representedObject as? String
+                ?? (tables.indices.contains(item.tag) ? tables[item.tag].id : nil) else { return }
+        // 字根表模式下先收掉組字，避免舊表的字根留在 App 裡。
+        if mode == .cin {
+            finishComposition(client())
+        }
+        do {
+            try Sessions.switchTable(id)
+        } catch {
+            showAlert(errorMessage(error))
+            return
+        }
+        if mode == .cin {
+            showTableIndicator(client())
+        }
     }
 
     @objc func openSettings(_ sender: Any?) {
         SettingsWindow.show()
     }
 
-    /// 選好表就驗證、寫進設定檔並立即套用，不必打開偏好設定。
-    @objc func chooseTable(_ sender: Any?) {
+    /// 選好表就匯入、加進設定檔並切到這張表，不必打開偏好設定。
+    /// 設定視窗開著時改成帶到設定視窗、在那裡匯入：這裡存檔會清掉視窗草稿裡還沒存的匯入複本，
+    /// 之後視窗存檔又會蓋掉這裡加的那筆。
+    @objc func importTable(_ sender: Any?) {
+        if SettingsWindow.isOpen {
+            SettingsWindow.show()
+            return
+        }
         chooseCinTable { path in
+            let table: CinTableInfo
             do {
-                _ = try checkCinTable(path: path)
+                table = try importCinTable(configPath: Sessions.configPath, srcPath: path)
                 // 設定檔格式錯誤時 loadSettings 會 throw，不會拿預設值覆寫原檔。
                 var settings = try loadSettings(path: Sessions.configPath)
-                settings.cinTable = path
+                settings.cinTables.append(table)
                 try saveSettings(path: Sessions.configPath, settings: settings)
             } catch {
                 showAlert(errorMessage(error))
                 return
             }
+            // 先 reload：切表查的是 session 記憶體中的設定，要先讀進新加的這張。
+            var errors: [String] = []
             if let error = Sessions.reloadAll() {
-                showAlert(error)
+                errors.append(error)
+            }
+            do {
+                try Sessions.switchTable(table.id)
+            } catch {
+                errors.append(errorMessage(error))
+            }
+            if !errors.isEmpty {
+                showAlert(errors.joined(separator: "\n"))
             }
         }
     }

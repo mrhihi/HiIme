@@ -4,7 +4,7 @@
 //! macOS Keychain（`api_key_keychain`）或哪個環境變數（`api_key_env`）取得。
 //!
 //! [`Config::save`] 寫回時，`None` 欄位不輸出；原檔的註解不保留。表格依名稱排序（`BTreeMap`），
-//! 每次寫出的順序固定。
+//! 每次寫出的順序固定；字根表清單（`[[cin_tables]]`）照使用者排列的順序保留。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,9 +14,13 @@ use serde::{Deserialize, Serialize, Serializer};
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// `.cin` 字根表路徑（`cin` 輸入法使用）；省略時 `cin` 輸入法不啟用。
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// 舊格式的單一字根表路徑：仍可讀入（`deny_unknown_fields` 下不收會讓舊設定檔讀不進來），
+    /// 但不再寫出。轉成 [`Config::cin_tables`] 的遷移由 FFI 層讀設定時處理（名稱要讀表取 `%cname`）。
+    #[serde(default, skip_serializing)]
     pub cin_table: Option<String>,
+    /// 字根表清單，順序就是選單與循環切換的順序；空的時候字根表模式不啟用。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cin_tables: Vec<CinTableEntry>,
     #[serde(default)]
     pub privacy: Privacy,
     /// profile 名稱 → 設定。
@@ -28,6 +32,18 @@ pub struct Config {
     /// App 識別（macOS bundle id 等）→ profile 名稱，優先於輸入法綁定。
     #[serde(default)]
     pub apps: BTreeMap<String, String>,
+}
+
+/// 一張字根表。
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CinTableEntry {
+    /// 穩定的 id（ASCII），AI 綁定用 `[ime]` 的 `cin:<id>`。
+    pub id: String,
+    /// 顯示名稱。
+    pub name: String,
+    /// `.cin` 檔案：相對路徑相對於設定檔所在目錄下的 `tables/`，也接受絕對路徑或 `~/` 開頭。
+    pub file: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -205,6 +221,7 @@ impl Config {
     }
 
     /// 依（輸入法, App）決定要用的 profile：黑名單 → App 覆寫 → 輸入法綁定 → 雲端檢查。
+    /// 字根表的輸入法 id 是 `cin:<id>`，沒有個別綁定時改用 `cin` 的綁定。
     /// App 覆寫的雲端 profile 不可用時直接停用，不退回輸入法綁定（避免使用者以為在用雲端）。
     pub fn resolve(&self, ime: &str, app: &str) -> Result<(&str, &AiProfile), Disabled> {
         if self.privacy.app_blocklist.iter().any(|a| a == app) {
@@ -214,6 +231,7 @@ impl Config {
             .apps
             .get(app)
             .or_else(|| self.ime.get(ime))
+            .or_else(|| ime.strip_prefix("cin:").and_then(|_| self.ime.get("cin")))
             .ok_or(Disabled::NoProfile)?;
         let profile = self
             .profiles
@@ -300,6 +318,37 @@ cin = "missing"
     }
 
     #[test]
+    fn legacy_cin_table_is_read_but_not_written() {
+        let c = Config::parse("cin_table = \"~/x.cin\"\n").unwrap();
+        assert_eq!(c.cin_table.as_deref(), Some("~/x.cin"));
+        let (back, text) = save_and_load(&c, "legacy");
+        assert!(!text.contains("cin_table"), "{text}");
+        assert_eq!(back.cin_table, None);
+    }
+
+    #[test]
+    fn cin_table_binding_falls_back_to_cin() {
+        let c = Config::parse(
+            r#"
+[profiles.a]
+provider = "ollama"
+model = "m"
+[profiles.b]
+provider = "ollama"
+model = "m"
+[ime]
+cin = "a"
+"cin:x" = "b"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.resolve("cin:x", "app").unwrap().0, "b");
+        assert_eq!(c.resolve("cin:y", "app").unwrap().0, "a");
+        // 只有字根表才退回 cin。
+        assert_eq!(c.resolve("other:y", "app").err(), Some(Disabled::NoProfile));
+    }
+
+    #[test]
     fn example_config_parses() {
         Config::parse(include_str!("../../../config.example.toml")).unwrap();
     }
@@ -328,7 +377,14 @@ cin = "missing"
     fn all_fields_round_trip() {
         let c = Config::parse(
             r#"
-cin_table = "~/a b.cin"
+[[cin_tables]]
+id = "z"
+name = "最後的表"
+file = "z.cin"
+[[cin_tables]]
+id = "a"
+name = "行列 30"
+file = "~/a b.cin"
 [privacy]
 context_ttl_secs = 60
 context_max_chars = 10
@@ -352,11 +408,15 @@ effort = "high"
 min_confidence = 0.55
 [ime]
 bopomofo = "名稱 有空白"
+"cin:a" = "名稱 有空白"
 [apps]
 "com.x.y" = "名稱 有空白"
 "#,
         )
         .unwrap();
+        // 字根表照寫的順序保留，不排序。
+        let ids: Vec<_> = c.cin_tables.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["z", "a"]);
         assert_eq!(save_and_load(&c, "all").0, c);
     }
 
@@ -366,7 +426,7 @@ bopomofo = "名稱 有空白"
         let (back, text) = save_and_load(&c, "none");
         assert_eq!(back, c);
         for key in [
-            "cin_table",
+            "cin_tables",
             "endpoint",
             "cloud",
             "api_key_env",

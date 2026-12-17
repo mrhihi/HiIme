@@ -52,7 +52,7 @@ func showAlert(_ message: String) {
 func chooseCinTable(_ done: @escaping (String) -> Void) {
     bringHiImeToFront()
     let panel = NSOpenPanel()
-    panel.title = "選擇 .cin 字根表"
+    panel.title = "匯入 .cin 字根表"
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = false
     if let cin = UTType(filenameExtension: "cin") {
@@ -184,7 +184,7 @@ final class SettingsModel: ObservableObject {
             loadError = nil
         } catch {
             // 只是佔位：有 loadError 時不顯示表單、不能儲存。
-            settings = Settings(cinTable: nil,
+            settings = Settings(cinTables: [],
                                 privacy: PrivacySettings(contextTtlSecs: 0, contextMaxChars: 0, appBlocklist: [],
                                                          allowCloud: false, cloudDisabledApps: []),
                                 profiles: [], ime: [], apps: [])
@@ -209,16 +209,25 @@ final class SettingsModel: ObservableObject {
         drafts.first { $0.profile.name == name }?.id.uuidString ?? name
     }
 
-    func pickCinTable() {
+    /// 驗證並複製到 tables/，加進清單；按「儲存」才寫進設定檔（取消時複本在下次存檔時清掉）。
+    func importCinTableDraft() {
         chooseCinTable { [weak self] path in
             guard let self else { return }
-            settings.cinTable = path
             do {
-                cinStatus = "可載入，共 \(try checkCinTable(path: path)) 筆字根"
+                let table = try importCinTable(configPath: Sessions.configPath, srcPath: path)
+                settings.cinTables.append(table)
+                cinStatus = "已匯入「\(table.name)」，共 \(try checkCinTable(path: path)) 筆字根"
             } catch {
                 cinStatus = errorMessage(error)
             }
         }
+    }
+
+    /// 移除字根表時一併移除它的個別 AI 綁定，否則存檔驗證會失敗。
+    func removeCinTable(_ id: String) {
+        settings.cinTables.removeAll { $0.id == id }
+        settings.ime.removeAll { $0.key == "cin:\(id)" }
+        cinStatus = ""
     }
 
     func addProfile() {
@@ -240,7 +249,8 @@ final class SettingsModel: ObservableObject {
         selection = drafts.first?.id
     }
 
-    /// 輸入法綁定（`bopomofo`、`cin`），值為 profile 的 id；空字串表示不使用 AI。
+    /// 輸入法綁定（`bopomofo`、`cin`、`cin:<字根表 id>`），值為 profile 的 id；空字串表示沒有綁定
+    /// （`bopomofo`、`cin` 不使用 AI，`cin:<id>` 改用 `cin` 的綁定）。
     func imeBinding(_ key: String) -> Binding<String> {
         Binding(get: { self.settings.ime.first { $0.key == key }?.profile ?? "" },
                 set: { value in
@@ -355,15 +365,18 @@ private struct GeneralPage: View {
 
     var body: some View {
         Form {
-            Section("字根表（.cin）") {
-                Text(model.settings.cinTable ?? "未設定").textSelection(.enabled)
-                HStack {
-                    Button("選擇…") { model.pickCinTable() }
-                    Button("清除") {
-                        model.settings.cinTable = nil
-                        model.cinStatus = ""
+            Section("字根表（.cin，依清單順序循環切換）") {
+                if model.settings.cinTables.isEmpty {
+                    Text("尚未匯入").foregroundColor(.secondary)
+                }
+                ForEach(model.settings.cinTables, id: \.id) { table in
+                    HStack {
+                        TextField("名稱", text: tableName(table.id))
+                        Text(table.file).foregroundColor(.secondary).textSelection(.enabled)
+                        Button("移除") { model.removeCinTable(table.id) }
                     }
                 }
+                Button("匯入…") { model.importCinTableDraft() }
                 if !model.cinStatus.isEmpty {
                     Text(model.cinStatus).foregroundColor(.secondary)
                 }
@@ -382,6 +395,16 @@ private struct GeneralPage: View {
                     .foregroundColor(.secondary)
             }
         }
+    }
+
+    /// 依 id 存取：移除一列後舊的列可能再算一次，固定索引會越界。
+    private func tableName(_ id: String) -> Binding<String> {
+        Binding(get: { model.settings.cinTables.first { $0.id == id }?.name ?? "" },
+                set: { value in
+                    if let i = model.settings.cinTables.firstIndex(where: { $0.id == id }) {
+                        model.settings.cinTables[i].name = value
+                    }
+                })
     }
 }
 
@@ -542,14 +565,18 @@ private struct BindingsForm: View {
     var body: some View {
         Form {
             Section("綁定") {
-                profilePicker("注音", selection: model.imeBinding("bopomofo"), allowNone: true)
-                profilePicker("字根表", selection: model.imeBinding("cin"), allowNone: true)
+                profilePicker("注音", selection: model.imeBinding("bopomofo"), none: "不使用 AI")
+                profilePicker("字根表（預設）", selection: model.imeBinding("cin"), none: "不使用 AI")
+                ForEach(model.settings.cinTables, id: \.id) { table in
+                    profilePicker(table.name, selection: model.imeBinding("cin:\(table.id)"),
+                                  none: "同字根表（預設）")
+                }
             }
             Section("App 覆寫（bundle id → profile，優先於上面）") {
                 ForEach(model.settings.apps.indices, id: \.self) { i in
                     HStack {
                         TextField("bundle id", text: app(i, \.key))
-                        profilePicker("", selection: app(i, \.profile), allowNone: false)
+                        profilePicker("", selection: app(i, \.profile), none: nil)
                         Button("－") {
                             if i < model.settings.apps.count { model.settings.apps.remove(at: i) }
                         }
@@ -569,10 +596,11 @@ private struct BindingsForm: View {
                 set: { if i < model.settings.apps.count { model.settings.apps[i][keyPath: field] = $0 } })
     }
 
-    private func profilePicker(_ title: String, selection: Binding<String>, allowNone: Bool) -> some View {
+    /// `none` 是沒有綁定（空字串）那個選項的文字；nil 表示必須選一個 profile。
+    private func profilePicker(_ title: String, selection: Binding<String>, none: String?) -> some View {
         Picker(title, selection: selection) {
-            if allowNone {
-                Text("不使用 AI").tag("")
+            if let none {
+                Text(none).tag("")
             }
             ForEach(model.drafts) { Text($0.profile.name).tag($0.id.uuidString) }
         }

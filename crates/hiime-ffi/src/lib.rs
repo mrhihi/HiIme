@@ -7,12 +7,12 @@
 //!   取出結果。工作執行緒不碰核心的 `Session`，也不需要把 AI 結果型別暴露給 Swift。
 //! - Apple 內建模型由外殼實作 [`HostLanguageModel`]，啟動時以 [`register_host_provider`] 註冊。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hiime_core::ai::scheduler::OnResult;
 use hiime_core::ai::{AiError, CompletionRequest, Suggestion, build_provider};
-use hiime_core::config::{AiProfile, Config, LengthPref, Privacy, ProviderKind};
+use hiime_core::config::{AiProfile, CinTableEntry, Config, LengthPref, Privacy, ProviderKind};
 use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary};
 use hiime_core::engine::cin::{CinEngine, CinTable};
 use hiime_core::engine::{Engine, Key};
@@ -160,8 +160,8 @@ pub struct ImeSession {
     /// 外殼只在主執行緒呼叫，Mutex 只是為了滿足 UniFFI 物件的 Send + Sync，實際上不會互相等待。
     session: Mutex<Session>,
     latest: Latest,
-    /// 輸入法 id（`bopomofo` 或 `cin`），[`ImeSession::reload_config`] 依此決定要不要換表。
-    ime: &'static str,
+    /// 設定檔路徑；字根表的相對路徑由它推導（見 [`table_path`]）。
+    config_path: String,
 }
 
 #[uniffi::export]
@@ -181,25 +181,52 @@ impl ImeSession {
             Box::new(BopomofoEngine::new(dict)),
             "bopomofo",
             config,
+            config_path,
             listener,
         ))
     }
 
-    /// 字根表輸入法：字根表路徑取自設定檔的 `cin_table`；沒有設定或無法載入時回傳錯誤，
-    /// 外殼此時讓該模式不處理按鍵。
+    /// 字根表輸入法：載入設定檔 `cin_tables` 中 id 為 `table_id` 的表；沒給 id 或 id 不存在時用
+    /// 第一張。一張表都沒有或無法載入時回傳錯誤，外殼此時讓該模式不處理按鍵。
     #[uniffi::constructor]
     pub fn new_cin(
         config_path: String,
+        table_id: Option<String>,
         listener: Arc<dyn SuggestionListener>,
     ) -> Result<Arc<Self>, HiImeError> {
         let config = load_config(&config_path);
-        let table = load_cin_table(&config)?;
+        let (id, table) = load_cin_table(&config_path, &config, table_id.as_deref())?;
         Ok(Self::new(
             Box::new(CinEngine::new(table)),
-            "cin",
+            &format!("cin:{id}"),
             config,
+            config_path,
             listener,
         ))
+    }
+
+    /// 換到設定中 id 為 `id` 的字根表，AI 改用 `cin:<id>` 的綁定。找不到或無法載入時回傳錯誤，
+    /// 維持原本的表；注音 session 呼叫也回傳錯誤。
+    pub fn switch_cin_table(&self, id: String) -> Result<(), HiImeError> {
+        let mut session = self.lock();
+        if self.active_table(&session).is_none() {
+            return Err(HiImeError::Load("不是字根表輸入法".into()));
+        }
+        let entry = session
+            .config()
+            .cin_tables
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| HiImeError::Load(format!("找不到字根表「{id}」")))?;
+        let table = read_cin_table(&table_path(&self.config_path, &entry.file))?;
+        session.set_engine(Box::new(CinEngine::new(table)));
+        session.set_ime(&format!("cin:{id}"));
+        Ok(())
+    }
+
+    /// 目前使用的字根表 id；注音 session 回傳 `None`。
+    pub fn active_cin_table(&self) -> Option<String> {
+        self.active_table(&self.lock()).map(str::to_string)
     }
 
     pub fn handle_key(&self, key: ImeKey, shift: bool, option: bool) -> ImeResponse {
@@ -252,21 +279,25 @@ impl ImeSession {
     /// key 快取，讓新的 API key 生效。設定檔不存在時視同預設（AI 停用）。
     ///
     /// - 注音：只換設定，不重載詞庫。
-    /// - 字根表：依新的 `cin_table` 重新載入表。
+    /// - 字根表：重新載入目前使用的表（檔案可能換了）；那張表已從設定移除時改用第一張。
     ///
     /// 錯誤處理：
     /// - 設定檔格式錯誤：回傳錯誤，什麼都不套用。
-    /// - 字根表沒有指定或載入失敗：新設定（隱私規則、AI profile）照樣套用，避免黑名單等隱私設定
+    /// - 一張表都沒有或載入失敗：新設定（隱私規則、AI profile）照樣套用，避免黑名單等隱私設定
     ///   因表的問題而沒生效；字根表維持舊表並回傳錯誤。外殼收到錯誤時應丟掉這個字根表 session，
     ///   改為顯示缺表提示。
     pub fn reload_config(&self, config_path: String) -> Result<(), HiImeError> {
         let config = read_config(Path::new(&config_path))?;
-        let table = (self.ime == "cin").then(|| load_cin_table(&config));
-        hiime_core::ai::claude::clear_keychain_cache();
         let mut session = self.lock();
+        let table = self
+            .active_table(&session)
+            .map(|id| load_cin_table(&config_path, &config, Some(id)));
+        hiime_core::ai::claude::clear_keychain_cache();
         session.set_config(config);
         if let Some(table) = table {
-            session.set_engine(Box::new(CinEngine::new(table?)));
+            let (id, table) = table?;
+            session.set_engine(Box::new(CinEngine::new(table)));
+            session.set_ime(&format!("cin:{id}"));
         }
         Ok(())
     }
@@ -283,8 +314,9 @@ impl ImeSession {
 impl ImeSession {
     fn new(
         engine: Box<dyn Engine>,
-        ime: &'static str,
+        ime: &str,
         config: Config,
+        config_path: String,
         listener: Arc<dyn SuggestionListener>,
     ) -> Arc<Self> {
         let latest: Latest = Arc::default();
@@ -298,12 +330,17 @@ impl ImeSession {
         Arc::new(Self {
             session: Mutex::new(session),
             latest,
-            ime,
+            config_path,
         })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Session> {
         self.session.lock().unwrap()
+    }
+
+    /// 字根表 session 的輸入法 id 是 `cin:<字根表 id>`；注音回傳 `None`。
+    fn active_table<'a>(&self, session: &'a Session) -> Option<&'a str> {
+        session.ime().strip_prefix("cin:")
     }
 }
 
@@ -330,34 +367,178 @@ fn load_config(path: &str) -> Config {
 }
 
 /// 讀設定檔；不存在時回傳預設值，無法讀取或格式錯誤時回傳錯誤。
+///
+/// 舊格式只有 `cin_table` 時轉成一筆 `cin_tables`（檔案路徑照舊，不複製），只在記憶體裡轉，
+/// 下次存檔才寫成新格式。名稱取該表的 `%cname`；表讀不到時用檔名，不讓設定讀取失敗。
 fn read_config(path: &Path) -> Result<Config, HiImeError> {
     if !path.exists() {
         return Ok(Config::default());
     }
-    Config::load(path)
-        .map_err(|e| HiImeError::Settings(format!("設定檔 {} 有誤：{e}", path.display())))
+    let mut config = Config::load(path)
+        .map_err(|e| HiImeError::Settings(format!("設定檔 {} 有誤：{e}", path.display())))?;
+    if let Some(file) = config.cin_table.take()
+        && config.cin_tables.is_empty()
+    {
+        let stem = file_stem(Path::new(&file));
+        let cname = read_cin_table(&table_path(&path.to_string_lossy(), &file))
+            .map(|t| t.cname)
+            .unwrap_or_default();
+        config.cin_tables.push(CinTableEntry {
+            id: ascii_id(&stem),
+            name: name_or(cname, stem),
+            file,
+        });
+    }
+    Ok(config)
 }
 
-/// 載入設定指定的字根表。
-fn load_cin_table(config: &Config) -> Result<CinTable, HiImeError> {
-    let path = config
-        .cin_table
-        .as_deref()
-        .ok_or_else(|| HiImeError::Load("設定檔沒有指定字根表（cin_table）".into()))?;
-    read_cin_table(path)
+/// 設定檔所在目錄下的 `tables/`：匯入的字根表複製到這裡。
+fn tables_dir(config_path: &str) -> PathBuf {
+    Path::new(config_path)
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join("tables")
 }
 
-/// 載入字根表（支援 `~/` 開頭）。
-fn read_cin_table(path: &str) -> Result<CinTable, HiImeError> {
-    let path = expand_home(path);
-    CinTable::load(Path::new(&path))
-        .map_err(|e| HiImeError::Load(format!("無法載入字根表 {path}：{e}")))
+/// 設定中字根表 `file` 的實際路徑：`~/` 開頭展開家目錄，絕對路徑照用，其餘相對於 [`tables_dir`]。
+fn table_path(config_path: &str, file: &str) -> PathBuf {
+    let file = PathBuf::from(expand_home(file));
+    if file.is_absolute() {
+        file
+    } else {
+        tables_dir(config_path).join(file)
+    }
 }
 
-/// 檢查字根表能否載入（設定視窗選檔後用）；成功時回傳 `%chardef` 的條目數（同碼多字各算一筆）。
+/// 載入設定中 id 為 `id` 的字根表；沒給 id 或 id 不存在時用第一張。回傳實際使用的 id 與表。
+fn load_cin_table(
+    config_path: &str,
+    config: &Config,
+    id: Option<&str>,
+) -> Result<(String, CinTable), HiImeError> {
+    let entry = config
+        .cin_tables
+        .iter()
+        .find(|t| Some(t.id.as_str()) == id)
+        .or(config.cin_tables.first())
+        .ok_or_else(|| HiImeError::Load("設定檔沒有任何字根表（cin_tables）".into()))?;
+    let table = read_cin_table(&table_path(config_path, &entry.file))?;
+    Ok((entry.id.clone(), table))
+}
+
+fn read_cin_table(path: &Path) -> Result<CinTable, HiImeError> {
+    CinTable::load(path)
+        .map_err(|e| HiImeError::Load(format!("無法載入字根表 {}：{e}", path.display())))
+}
+
+/// 檢查字根表能否載入（支援 `~/` 開頭）；成功時回傳 `%chardef` 的條目數（同碼多字各算一筆）。
 #[uniffi::export]
 pub fn check_cin_table(path: String) -> Result<u64, HiImeError> {
-    Ok(read_cin_table(&path)?.entry_count() as u64)
+    Ok(read_cin_table(Path::new(&expand_home(&path)))?.entry_count() as u64)
+}
+
+/// 一張字根表（選單、匯入結果與設定視窗共用），欄位對應設定檔的 `[[cin_tables]]`。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct CinTableInfo {
+    /// 穩定 id（ASCII），AI 綁定用輸入法 id `cin:<id>`。
+    pub id: String,
+    /// 顯示名稱。
+    pub name: String,
+    /// 相對路徑相對於設定檔旁的 `tables/`；也可以是絕對路徑或 `~/` 開頭。
+    pub file: String,
+}
+
+impl From<CinTableEntry> for CinTableInfo {
+    fn from(t: CinTableEntry) -> Self {
+        Self {
+            id: t.id,
+            name: t.name,
+            file: t.file,
+        }
+    }
+}
+
+/// 設定中的字根表，依設定檔的順序（給選單用）。設定檔不存在或有誤時回傳空清單。
+#[uniffi::export]
+pub fn list_cin_tables(config_path: String) -> Vec<CinTableInfo> {
+    read_config(Path::new(&config_path))
+        .map(|c| c.cin_tables.into_iter().map(Into::into).collect())
+        .unwrap_or_default()
+}
+
+/// 匯入字根表：驗證後複製到設定檔旁的 `tables/<id>.cin`，回傳新的一筆。**不寫設定檔**，
+/// 由呼叫端加進清單後存檔（設定視窗沒存就取消時，複本在下次存檔時清掉）。
+///
+/// - id 由檔名產生（ASCII 小寫），和設定中的 id 或 `tables/` 已有的檔案重複時加 `-2`、`-3`…。
+/// - 名稱取 `%cname`，沒有就用檔名。
+#[uniffi::export]
+pub fn import_cin_table(config_path: String, src_path: String) -> Result<CinTableInfo, HiImeError> {
+    let src = PathBuf::from(expand_home(&src_path));
+    let table = read_cin_table(&src)?;
+    let config = read_config(Path::new(&config_path))?;
+    let ids: Vec<&str> = config.cin_tables.iter().map(|t| t.id.as_str()).collect();
+    let dir = tables_dir(&config_path);
+    let stem = file_stem(&src);
+    let id = unique_table_id(&ascii_id(&stem), &ids, &dir);
+    let file = format!("{id}.cin");
+    std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::copy(&src, dir.join(&file)))
+        .map_err(|e| HiImeError::Load(format!("無法複製字根表到 {}：{e}", dir.display())))?;
+    Ok(CinTableInfo {
+        id,
+        name: name_or(table.cname, stem),
+        file,
+    })
+}
+
+/// 檔名去掉副檔名。
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// `name` 空白時改用 `fallback`。
+fn name_or(name: String, fallback: String) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        fallback
+    } else {
+        name.to_string()
+    }
+}
+
+/// 把檔名轉成 ASCII id：英數字轉小寫（APFS 預設不分大小寫），其他字元換成 `-`，頭尾的 `-` 去掉；
+/// 什麼都不剩時用 `table`。
+fn ascii_id(stem: &str) -> String {
+    let id: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let id = id.trim_matches('-');
+    if id.is_empty() {
+        "table".into()
+    } else {
+        id.to_string()
+    }
+}
+
+/// `base` 與 `taken` 或 `dir/<id>.cin` 已有的檔案重複時，依序加 `-2`、`-3`…。
+fn unique_table_id(base: &str, taken: &[&str], dir: &Path) -> String {
+    let free = |id: &str| !taken.contains(&id) && !dir.join(format!("{id}.cin")).exists();
+    if free(base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|id| free(id))
+        .unwrap()
 }
 
 // ---- 設定視窗用的設定讀寫 ----
@@ -366,11 +547,11 @@ pub fn check_cin_table(path: String) -> Result<u64, HiImeError> {
 /// 選填的文字欄位給空白字串視同未設定。
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct Settings {
-    /// `.cin` 字根表路徑（可用 `~/` 開頭）。
-    pub cin_table: Option<String>,
+    /// 字根表清單，順序就是選單與循環切換的順序。
+    pub cin_tables: Vec<CinTableInfo>,
     pub privacy: PrivacySettings,
     pub profiles: Vec<ProfileSettings>,
-    /// 輸入法 id（`bopomofo`、`cin`）→ profile 名稱。
+    /// 輸入法 id（`bopomofo`、`cin`、`cin:<字根表 id>`）→ profile 名稱。
     pub ime: Vec<AppBinding>,
     /// App bundle id → profile 名稱，優先於輸入法綁定。
     pub apps: Vec<AppBinding>,
@@ -449,13 +630,44 @@ pub fn load_settings(path: String) -> Result<Settings, HiImeError> {
     Ok(read_config(Path::new(&path))?.into())
 }
 
-/// 驗證後寫回設定檔（原檔的註解不保留）。
+/// 驗證後寫回設定檔（原檔的註解不保留）。存檔成功後刪掉設定檔旁 `tables/` 裡沒有被任何字根表
+/// 引用的 `.cin`（移除的表、匯入後又取消的複本）；清理失敗不影響存檔結果。
 #[uniffi::export]
 pub fn save_settings(path: String, settings: Settings) -> Result<(), HiImeError> {
     let config = Config::try_from(settings).map_err(HiImeError::Settings)?;
     config
         .save(Path::new(&path))
-        .map_err(|e| HiImeError::Settings(format!("無法寫入設定檔 {path}：{e}")))
+        .map_err(|e| HiImeError::Settings(format!("無法寫入設定檔 {path}：{e}")))?;
+    remove_unused_tables(&path, &config);
+    Ok(())
+}
+
+/// 只動 `tables/` 目錄裡（不遞迴）的 `.cin` 一般檔。用檔案身分（裝置與 inode）判斷有沒有被引用，
+/// 設定裡的路徑大小寫不同（APFS 不分大小寫）、經過 `..` 或 symlink 指向同一個檔案都算引用。
+fn remove_unused_tables(config_path: &str, config: &Config) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = std::fs::read_dir(tables_dir(config_path)) else {
+        return;
+    };
+    let used: Vec<(u64, u64)> = config
+        .cin_tables
+        .iter()
+        .filter_map(|t| std::fs::metadata(table_path(config_path, &t.file)).ok())
+        .map(|m| (m.dev(), m.ino()))
+        .collect();
+    for entry in dir.flatten() {
+        let path = entry.path();
+        let is_cin = path.extension().is_some_and(|e| e == "cin");
+        let unused = entry
+            .metadata()
+            .is_ok_and(|m| m.is_file() && !used.contains(&(m.dev(), m.ino())));
+        if is_cin
+            && unused
+            && let Err(e) = std::fs::remove_file(&path)
+        {
+            eprintln!("HiIme：無法刪除未使用的字根表 {}：{e}", path.display());
+        }
+    }
 }
 
 impl From<Config> for Settings {
@@ -466,7 +678,7 @@ impl From<Config> for Settings {
                 .collect()
         };
         Self {
-            cin_table: c.cin_table,
+            cin_tables: c.cin_tables.into_iter().map(Into::into).collect(),
             privacy: PrivacySettings {
                 context_ttl_secs: c.privacy.context_ttl_secs,
                 context_max_chars: c.privacy.context_max_chars as u64,
@@ -540,10 +752,34 @@ impl TryFrom<Settings> for Config {
             }
             Ok(map)
         };
+        let mut cin_tables: Vec<CinTableEntry> = Vec::new();
+        for t in s.cin_tables {
+            let id = t.id.trim().to_string();
+            let name = t.name.trim().to_string();
+            let file = t.file.trim().to_string();
+            if id.is_empty() || file.is_empty() {
+                return Err(format!("字根表「{name}」的 id 或檔案不可空白"));
+            }
+            if name.is_empty() {
+                return Err(format!("字根表「{id}」的名稱不可空白"));
+            }
+            if cin_tables.iter().any(|e| e.id == id) {
+                return Err(format!("字根表 id「{id}」重複"));
+            }
+            cin_tables.push(CinTableEntry { id, name, file });
+        }
         let ime = bindings(s.ime, "輸入法")?;
+        for key in ime.keys() {
+            if let Some(id) = key.strip_prefix("cin:")
+                && !cin_tables.iter().any(|t| t.id == id)
+            {
+                return Err(format!("輸入法「{key}」綁定的字根表「{id}」不存在"));
+            }
+        }
         let apps = bindings(s.apps, "App")?;
         Ok(Config {
-            cin_table: non_blank(s.cin_table),
+            cin_table: None,
+            cin_tables,
             privacy: Privacy {
                 context_ttl_secs: s.privacy.context_ttl_secs,
                 context_max_chars: s.privacy.context_max_chars as usize,
@@ -786,22 +1022,224 @@ mod tests {
 
     #[test]
     fn cin_without_table_is_error() {
-        let r = ImeSession::new_cin("/nonexistent/config.toml".into(), Arc::new(NoopListener));
+        let r = ImeSession::new_cin(
+            "/nonexistent/config.toml".into(),
+            None,
+            Arc::new(NoopListener),
+        );
         assert!(matches!(r, Err(HiImeError::Load(_))));
     }
 
+    /// 舊格式的 `cin_table` 遷移成一筆：id 取檔名、名稱取 `%cname`。
     #[test]
-    fn cin_loads_table_from_config() {
-        let dir = std::env::temp_dir().join(format!("hiime-ffi-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn cin_loads_legacy_cin_table() {
+        let dir = temp_dir("legacy");
         let config = dir.join("config.toml");
-        let table = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/toy.cin");
-        std::fs::write(&config, format!("cin_table = \"{table}\"\n")).unwrap();
-        let s = ImeSession::new_cin(config.display().to_string(), Arc::new(NoopListener)).unwrap();
+        let config_path = config.display().to_string();
+        std::fs::write(&config, format!("cin_table = \"{TOY}\"\n")).unwrap();
+        let s = ImeSession::new_cin(config_path.clone(), None, Arc::new(NoopListener)).unwrap();
+        let tables = list_cin_tables(config_path.clone());
+        let settings = load_settings(config_path.clone()).unwrap();
+        // 表讀不到時名稱用檔名，設定照樣讀得進來。
+        std::fs::write(&config, "cin_table = \"/nonexistent/My Table.cin\"\n").unwrap();
+        let missing = list_cin_tables(config_path);
         std::fs::remove_dir_all(&dir).unwrap();
         type_keys(&s, "a");
         let r = s.handle_key(ImeKey::Space, false, false);
         assert_eq!(r.commit, "日");
+        assert_eq!(s.active_cin_table().as_deref(), Some("toy"));
+        let want = CinTableInfo {
+            id: "toy".into(),
+            name: "玩具".into(),
+            file: TOY.into(),
+        };
+        assert_eq!(tables, std::slice::from_ref(&want));
+        assert_eq!(settings.cin_tables, [want]);
+        assert_eq!(
+            missing,
+            [CinTableInfo {
+                id: "my-table".into(),
+                name: "My Table".into(),
+                file: "/nonexistent/My Table.cin".into(),
+            }]
+        );
+    }
+
+    /// 另一張玩具表：`a` 打出「月」。
+    const OTHER_CIN: &str =
+        "%cname 另一張\n%keyname begin\na 甲\n%keyname end\n%chardef begin\na 月\n%chardef end\n";
+
+    /// 設定檔：`toy`（絕對路徑）與 `b`（tables/ 下的相對路徑）兩張表，各自綁不同的 profile。
+    fn two_tables(test: &str) -> (std::path::PathBuf, String) {
+        let dir = temp_dir(test);
+        std::fs::create_dir_all(dir.join("tables")).unwrap();
+        std::fs::write(dir.join("tables/b.cin"), OTHER_CIN).unwrap();
+        let config = dir.join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[[cin_tables]]\nid = \"toy\"\nname = \"玩具\"\nfile = \"{TOY}\"\n\
+                 [[cin_tables]]\nid = \"b\"\nname = \"B\"\nfile = \"b.cin\"\n\
+                 [profiles.p]\nprovider = \"ollama\"\nmodel = \"m\"\n\
+                 [profiles.q]\nprovider = \"ollama\"\nmodel = \"m2\"\n\
+                 [ime]\ncin = \"p\"\n\"cin:b\" = \"q\"\n"
+            ),
+        )
+        .unwrap();
+        let path = config.display().to_string();
+        (dir, path)
+    }
+
+    fn first_char(s: &ImeSession) -> String {
+        type_keys(s, "a");
+        s.handle_key(ImeKey::Space, false, false).commit
+    }
+
+    #[test]
+    fn new_cin_picks_table_by_id() {
+        let (dir, config) = two_tables("pick");
+        let open = |id: Option<&str>| {
+            ImeSession::new_cin(config.clone(), id.map(Into::into), Arc::new(NoopListener)).unwrap()
+        };
+        let b = open(Some("b"));
+        let unknown = open(Some("nope"));
+        let none = open(None);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(first_char(&b), "月");
+        assert_eq!(b.active_cin_table().as_deref(), Some("b"));
+        assert!(
+            b.ai_status().starts_with("AI：q（m2）"),
+            "{}",
+            b.ai_status()
+        );
+        for s in [unknown, none] {
+            assert_eq!(first_char(&s), "日");
+            assert_eq!(s.active_cin_table().as_deref(), Some("toy"));
+            assert!(s.ai_status().starts_with("AI：p（m）"), "{}", s.ai_status());
+        }
+    }
+
+    #[test]
+    fn switch_cin_table_changes_table_and_ai_binding() {
+        let (dir, config) = two_tables("switch");
+        let s = ImeSession::new_cin(config, None, Arc::new(NoopListener)).unwrap();
+        s.switch_cin_table("b".into()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(s.active_cin_table().as_deref(), Some("b"));
+        assert_eq!(first_char(&s), "月");
+        assert!(
+            s.ai_status().starts_with("AI：q（m2）"),
+            "{}",
+            s.ai_status()
+        );
+        // 找不到：回報錯誤，維持原表。
+        assert!(matches!(
+            s.switch_cin_table("nope".into()),
+            Err(HiImeError::Load(_))
+        ));
+        assert_eq!(first_char(&s), "月");
+        s.switch_cin_table("toy".into()).unwrap();
+        assert_eq!(first_char(&s), "日");
+        assert!(s.ai_status().starts_with("AI：p（m）"), "{}", s.ai_status());
+        // 注音 session 不能換表。
+        assert!(bopomofo().switch_cin_table("toy".into()).is_err());
+        assert_eq!(bopomofo().active_cin_table(), None);
+    }
+
+    #[test]
+    fn list_cin_tables_keeps_order() {
+        let (dir, config) = two_tables("list");
+        let tables = list_cin_tables(config);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let ids: Vec<_> = tables.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["toy", "b"]);
+        assert_eq!(tables[1].file, "b.cin");
+        assert!(list_cin_tables("/nonexistent/config.toml".into()).is_empty());
+    }
+
+    #[test]
+    fn import_cin_table_copies_and_dedupes_id() {
+        let (dir, config) = two_tables("import");
+        // id「toy」已在設定中 → toy-2；沒存檔再匯入一次，tables/toy-2.cin 已存在 → toy-3。
+        let first = import_cin_table(config.clone(), TOY.into()).unwrap();
+        let second = import_cin_table(config.clone(), TOY.into()).unwrap();
+        // 沒有 %cname 的表用檔名當名稱；非 ASCII 字元不進 id。
+        let src = dir.join("我的 Array30.cin");
+        std::fs::write(&src, OTHER_CIN.replace("%cname 另一張\n", "")).unwrap();
+        let third = import_cin_table(config.clone(), src.display().to_string()).unwrap();
+        let copied = std::fs::read_to_string(dir.join("tables/toy-2.cin")).unwrap();
+        let has_third = dir.join("tables/array30.cin").exists();
+        // 無效的表不複製。
+        let bad = dir.join("bad.cin");
+        std::fs::write(&bad, "%chardef begin\n%chardef end\n").unwrap();
+        let r = import_cin_table(config.clone(), bad.display().to_string());
+        let bad_copied = dir.join("tables/bad.cin").exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let info = |id: &str, name: &str| CinTableInfo {
+            id: id.into(),
+            name: name.into(),
+            file: format!("{id}.cin"),
+        };
+        assert_eq!(first, info("toy-2", "玩具"));
+        assert_eq!(second, info("toy-3", "玩具"));
+        assert_eq!(third, info("array30", "我的 Array30"));
+        assert_eq!(copied, std::fs::read_to_string(TOY).unwrap());
+        assert!(has_third);
+        assert!(matches!(r, Err(HiImeError::Load(_))));
+        assert!(!bad_copied);
+    }
+
+    /// 設定的路徑和實際檔名寫法不同（大小寫、經過 `..`），指向同一個檔案就不刪。
+    #[test]
+    fn save_settings_keeps_tables_referenced_by_other_spelling() {
+        let (dir, config) = two_tables("cleanup-spelling");
+        std::fs::write(dir.join("tables/upper.cin"), OTHER_CIN).unwrap();
+        let mut s = load_settings(config.clone()).unwrap();
+        s.cin_tables[1].file = "../tables/b.cin".into();
+        s.cin_tables.push(CinTableInfo {
+            id: "upper".into(),
+            name: "U".into(),
+            file: "UPPER.cin".into(),
+        });
+        // 分大小寫的檔案系統上 UPPER.cin 找不到，upper.cin 就沒有被引用。
+        let case_insensitive = dir.join("tables/UPPER.cin").exists();
+        save_settings(config, s).unwrap();
+        let b_left = dir.join("tables/b.cin").exists();
+        let upper_left = dir.join("tables/upper.cin").exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(b_left);
+        assert_eq!(upper_left, case_insensitive);
+    }
+
+    #[test]
+    fn ascii_ids() {
+        assert_eq!(ascii_id("Array30"), "array30");
+        assert_eq!(ascii_id("行列 30 版"), "30");
+        assert_eq!(ascii_id("my table!"), "my-table");
+        assert_eq!(ascii_id("行列"), "table");
+    }
+
+    #[test]
+    fn save_settings_removes_unused_tables() {
+        let (dir, config) = two_tables("cleanup");
+        let imported = import_cin_table(config.clone(), TOY.into()).unwrap();
+        std::fs::write(dir.join("tables/notes.txt"), "keep").unwrap();
+        let mut s = load_settings(config.clone()).unwrap();
+        // 匯入的表加進清單，移除 b：tables/b.cin 沒有被引用，存檔後刪掉。
+        s.cin_tables.retain(|t| t.id != "b");
+        s.ime.retain(|b| b.key != "cin:b");
+        s.cin_tables.push(imported.clone());
+        save_settings(config.clone(), s.clone()).unwrap();
+        let b_left = dir.join("tables/b.cin").exists();
+        let imported_left = dir.join("tables").join(&imported.file).exists();
+        let notes_left = dir.join("tables/notes.txt").exists();
+        let back = load_settings(config).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!b_left);
+        assert!(imported_left && notes_left);
+        // 絕對路徑的表不在 tables/，不受影響。
+        assert!(Path::new(TOY).exists());
+        assert_eq!(back, s);
     }
 
     /// 測試專用的暫存目錄（名稱含測試名稱，平行執行不互相干擾）。
@@ -851,13 +1289,11 @@ mod tests {
         let dir = temp_dir("blank");
         let path = dir.join("config.toml").display().to_string();
         let mut s = load_settings(EXAMPLE.into()).unwrap();
-        s.cin_table = Some(" ".into());
         s.profiles[0].endpoint = Some(String::new());
         s.profiles[0].effort = Some("".into());
         save_settings(path.clone(), s).unwrap();
         let back = load_settings(path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(back.cin_table, None);
         assert_eq!(back.profiles[0].endpoint, None);
         assert_eq!(back.profiles[0].effort, None);
     }
@@ -866,7 +1302,12 @@ mod tests {
     fn save_settings_rejects_invalid() {
         let dir = temp_dir("invalid");
         let path = dir.join("config.toml").display().to_string();
-        let base = load_settings(EXAMPLE.into()).unwrap();
+        let mut base = load_settings(EXAMPLE.into()).unwrap();
+        base.cin_tables.push(CinTableInfo {
+            id: "a".into(),
+            name: "A".into(),
+            file: "a.cin".into(),
+        });
         type Mutate = fn(&mut Settings);
         let cases: Vec<(&str, Mutate)> = vec![
             ("名稱不可空白", |s| s.profiles[0].name = " ".into()),
@@ -882,6 +1323,23 @@ mod tests {
             ("重複綁定", |s| {
                 let dup = s.ime[0].clone();
                 s.ime.push(dup);
+            }),
+            ("字根表「a」的名稱不可空白", |s| {
+                s.cin_tables[0].name = " ".into()
+            }),
+            ("id 或檔案不可空白", |s| {
+                s.cin_tables[0].file = "".into()
+            }),
+            ("字根表 id「a」重複", |s| {
+                let dup = s.cin_tables[0].clone();
+                s.cin_tables.push(dup);
+            }),
+            ("字根表「x」不存在", |s| {
+                let profile = s.profiles[0].name.clone();
+                s.ime.push(AppBinding {
+                    key: "cin:x".into(),
+                    profile,
+                });
             }),
         ];
         for (want, mutate) in cases {
@@ -914,40 +1372,44 @@ mod tests {
 
     #[test]
     fn reload_config_swaps_cin_table() {
-        let dir = temp_dir("reload-cin");
-        let config = dir.join("config.toml");
-        let config_path = config.display().to_string();
-        std::fs::write(&config, format!("cin_table = \"{TOY}\"\n")).unwrap();
-        let s = ImeSession::new_cin(config_path.clone(), Arc::new(NoopListener)).unwrap();
-        type_keys(&s, "a");
-        assert_eq!(s.handle_key(ImeKey::Space, false, false).commit, "日");
-
-        let other = dir.join("other.cin");
-        std::fs::write(
-            &other,
-            "%keyname begin\na 甲\n%keyname end\n%chardef begin\na 月\n%chardef end\n",
+        let (dir, config_path) = two_tables("reload-cin");
+        let config = Path::new(&config_path);
+        let s = ImeSession::new_cin(
+            config_path.clone(),
+            Some("b".into()),
+            Arc::new(NoopListener),
         )
         .unwrap();
-        std::fs::write(&config, format!("cin_table = \"{}\"\n", other.display())).unwrap();
+        assert_eq!(first_char(&s), "月");
+
+        // 目前的表換了檔案內容：重新載入。
+        std::fs::write(dir.join("tables/b.cin"), OTHER_CIN.replace("a 月", "a 星")).unwrap();
         s.reload_config(config_path.clone()).unwrap();
-        type_keys(&s, "a");
-        assert_eq!(s.handle_key(ImeKey::Space, false, false).commit, "月");
+        assert_eq!(first_char(&s), "星");
+
+        // 目前的表被移除：改用第一張，AI 綁定跟著換。
+        let toy_only = format!("[[cin_tables]]\nid = \"toy\"\nname = \"玩具\"\nfile = \"{TOY}\"\n");
+        std::fs::write(config, &toy_only).unwrap();
+        s.reload_config(config_path.clone()).unwrap();
+        assert_eq!(s.active_cin_table().as_deref(), Some("toy"));
+        assert_eq!(first_char(&s), "日");
+        assert!(s.ai_status().starts_with("AI 未使用"), "{}", s.ai_status());
 
         // 新表載入失敗：回報錯誤，保留舊表。
-        std::fs::write(&config, "cin_table = \"/nonexistent/x.cin\"\n").unwrap();
+        std::fs::write(config, toy_only.replace(TOY, "/nonexistent/x.cin")).unwrap();
         assert!(matches!(
             s.reload_config(config_path.clone()),
             Err(HiImeError::Load(_))
         ));
         // 設定檔格式錯誤：回報錯誤，保留舊狀態。
-        std::fs::write(&config, "cin_table = \n").unwrap();
+        std::fs::write(config, "cin_tables = \n").unwrap();
         assert!(matches!(
             s.reload_config(config_path),
             Err(HiImeError::Settings(_))
         ));
         std::fs::remove_dir_all(&dir).unwrap();
-        type_keys(&s, "a");
-        assert_eq!(s.handle_key(ImeKey::Space, false, false).commit, "月");
+        assert_eq!(first_char(&s), "日");
+        assert_eq!(s.active_cin_table().as_deref(), Some("toy"));
     }
 
     /// 字根表沒設定或載入失敗時，新的隱私設定仍立即套用（黑名單、allow_cloud = false）。
@@ -971,6 +1433,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let s = ImeSession::new_cin(
             config_path.clone(),
+            None,
             Arc::new(ChannelListener(Mutex::new(tx))),
         )
         .unwrap();
@@ -1025,7 +1488,8 @@ mod tests {
             ),
         )
         .unwrap();
-        let s = ImeSession::new_cin(config.display().to_string(), Arc::new(NoopListener)).unwrap();
+        let s = ImeSession::new_cin(config.display().to_string(), None, Arc::new(NoopListener))
+            .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             s.ai_status(),

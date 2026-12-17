@@ -199,6 +199,23 @@ impl Session {
         self.set_app(&app, self.secure);
     }
 
+    /// 目前的設定。
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// 目前的輸入法 id（例如 `bopomofo`、`cin:<字根表 id>`）。
+    pub fn ime(&self) -> &str {
+        &self.ime
+    }
+
+    /// 換成另一個輸入法 id（例如字根表換表後的 `cin:<id>`），以目前的 App／欄位重新決定 AI profile。
+    pub fn set_ime(&mut self, ime: &str) {
+        self.ime = ime.to_string();
+        let app = self.app.clone();
+        self.set_app(&app, self.secure);
+    }
+
     /// 換掉輸入引擎（例如字根表換表），清掉組字狀態與建議。
     pub fn set_engine(&mut self, engine: Box<dyn Engine>) {
         self.engine = engine;
@@ -853,6 +870,24 @@ mod tests {
         s.set_config(cin_config("[privacy]\napp_blocklist = [\"com.x\"]"));
         assert!(s.ai.is_none());
         assert!(s.context.is_excluded("com.x", false));
+    }
+
+    #[tokio::test]
+    async fn set_ime_rebinds_profile() {
+        let (mut s, _, _) = mock_session(&[]);
+        let mut c = cin_config("");
+        let mut q = c.profiles["p"].clone();
+        q.model = "m2".into();
+        c.profiles.insert("q".into(), q);
+        c.ime.insert("cin:b".into(), "q".into());
+        s.set_config(c);
+        assert_eq!(active_model(&s), Some("m"));
+        s.set_ime("cin:b");
+        assert_eq!(s.ime(), "cin:b");
+        assert_eq!(active_model(&s), Some("m2"));
+        // 沒有個別綁定的表用 cin 的綁定。
+        s.set_ime("cin:a");
+        assert_eq!(active_model(&s), Some("m"));
     }
 
     #[test]
