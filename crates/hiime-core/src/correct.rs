@@ -9,6 +9,8 @@
 //! - 每個位置看它和前後各 [`WINDOW`] 個字：換成候選後分數比原本高出至少 [`MIN_GAIN`]
 //!   （近音候選再多要 [`NEAR_EXTRA`]）才算數；有多個候選算數時取高出最多的，
 //!   和第二名差不到 [`TIE_GAP`] 就不修正（避免亂改）。只看和原字（詞）字數相同的候選。
+//! - 換字後，改到的字要落在最佳切法中 2 字以上的詞裡才算數。前後文組不成詞時分數只反映單字
+//!   常用度：詞庫沒有「台泥」也沒有「台你」，「你」又比「泥」常用得多，不加這條就會標「泥→你」。
 //! - 位置之間依序挑選：先取高出最多的修正套進句子，其他位置用改過的句子重新判斷。相鄰兩個位置常常
 //!   在修同一個錯（「知到」改「知→直」或「到→道」都通順），這樣只會留下一個；因為它而不再夠格的
 //!   修正中高出最多的，留作另一個選擇（[`Choice::alt`]）。只看詞語分數分不出該修哪個字
@@ -419,14 +421,23 @@ fn best_alt<'a>(
             .chain(right.iter().copied())
             .collect()
     };
-    let base = best_segmentation(&window(&slot.text), score);
+    let (base, _) = best_segmentation(&window(&slot.text), score);
     // (超過門檻多少, 候選, 是否為常修正的錯字)
     let mut margins: Vec<(f64, &str, bool)> = slot
         .alts
         .iter()
         .filter(|alt| alt.text.chars().count() == len)
         .filter_map(|alt| {
-            let gain = best_segmentation(&window(&alt.text), score) - base;
+            let (alt_score, word_len) = best_segmentation(&window(&alt.text), score);
+            let gain = alt_score - base;
+            // 改到的字都要落在 2 字以上的詞裡：否則只是在比單字常用度（「台泥」會被改成「台你」）。
+            let in_words = slot
+                .text
+                .chars()
+                .zip(alt.text.chars())
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .all(|(i, _)| word_len[left.len() + i] >= 2);
             // 常修正的錯字在記過的情境中才放寬：看換字處的前一字、後一字（可能在詞內或詞外）。
             let habit = char_change(&slot.text, &alt.text).is_some_and(|(i, a, b)| {
                 let at = slot.start + i;
@@ -441,7 +452,8 @@ fn best_alt<'a>(
             } else {
                 MIN_GAIN
             };
-            (gain >= need).then_some((gain - need, alt.text.as_str(), habit))
+            // 常修正的錯字是使用者自己的習慣，不受「要組成詞」限制。
+            (gain >= need && (habit || in_words)).then_some((gain - need, alt.text.as_str(), habit))
         })
         .collect();
     margins.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -457,11 +469,15 @@ fn best_alt<'a>(
     Some((best.0, best.1))
 }
 
-/// 把 `chars` 切成 1–4 字的詞，回傳分數總和最高的切法的分數；查不到的單字算 [`UNKNOWN_CHAR`]。
-fn best_segmentation(chars: &[char], score: &impl Fn(&str) -> Option<f64>) -> f64 {
-    let mut best = vec![f64::NEG_INFINITY; chars.len() + 1];
+/// 把 `chars` 切成 1–4 字的詞，回傳分數總和最高的切法的分數，以及每個字在這個切法中所在詞的長度；
+/// 查不到的單字算 [`UNKNOWN_CHAR`]。
+fn best_segmentation(chars: &[char], score: &impl Fn(&str) -> Option<f64>) -> (f64, Vec<usize>) {
+    let n = chars.len();
+    let mut best = vec![f64::NEG_INFINITY; n + 1];
+    // 到第 end 個字為止的最佳切法中，最後一個詞的長度。
+    let mut last = vec![0usize; n + 1];
     best[0] = 0.0;
-    for end in 1..=chars.len() {
+    for end in 1..=n {
         for len in 1..=MAX_WORD.min(end) {
             let start = end - len;
             let word: String = chars[start..end].iter().collect();
@@ -470,10 +486,20 @@ fn best_segmentation(chars: &[char], score: &impl Fn(&str) -> Option<f64>) -> f6
                 None if len == 1 => UNKNOWN_CHAR,
                 None => continue,
             };
-            best[end] = best[end].max(best[start] + s);
+            if best[start] + s > best[end] {
+                best[end] = best[start] + s;
+                last[end] = len;
+            }
         }
     }
-    best[chars.len()]
+    let mut word_len = vec![1; n];
+    let mut end = n;
+    while end > 0 {
+        let len = last[end];
+        word_len[end - len..end].fill(len);
+        end -= len;
+    }
+    (best[n], word_len)
 }
 
 #[cfg(test)]
@@ -534,6 +560,20 @@ mod tests {
     fn fixes_when_candidate_makes_text_much_more_common() {
         let slots = [slot(1, "想", &[("相", NEAR)])];
         assert_eq!(fixes("先想信", &slots, &xiang()), [(1, "相".to_string())]);
+    }
+
+    #[test]
+    fn fix_must_form_a_word() {
+        // 實際詞庫的分數：「台泥」「台你」都不是詞，「你」只是比「泥」常用，不修正。
+        let words = [("台", -2.87), ("泥", -4.55), ("你", -2.97)];
+        let slots = [slot(1, "泥", &[("你", NEAR)])];
+        assert!(fixes("台泥", &slots, &scored(&words)).is_empty());
+        let mut with_word = words.to_vec();
+        with_word.push(("台你", -4.0));
+        assert_eq!(
+            fixes("台泥", &slots, &scored(&with_word)),
+            [(1, "你".to_string())]
+        );
     }
 
     #[test]
