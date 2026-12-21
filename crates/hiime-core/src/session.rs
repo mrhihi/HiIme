@@ -1,8 +1,11 @@
 //! 輸入工作階段：把輸入引擎、上下文快取與 AI 建議串起來。外殼每個按鍵只呼叫 [`Session::handle_key`]，
 //! AI 結果經 callback 回到外殼後，在主執行緒呼叫 [`Session::on_suggestions`]。
 //!
-//! AI 請求的上下文 = 上下文快取 + 引擎的 [`Engine::composed_text`]（注音組好的句子，不含未完成的
+//! AI 請求的上下文 =（前文, 目前這段）+ 引擎的 [`Engine::composed_text`]（注音組好的句子，不含未完成的
 //! 注音符號；字根表的字根不送）。建議是接在「已送出文字 + 組好的句子」之後的續寫。
+//! - 外殼讀得到 App 中游標前的文字時（[`Session::set_text_before`]）用它，以最後一個換行切成前文與
+//!   目前這段；讀不到時用上下文快取的段落（見 [`crate::context`]）。合計不超過 profile 的 `context_chars`。
+//! - 學習紀錄的查詢與回合用「目前這段 + 組好的句子」，不帶前文。
 //!
 //! 建議最多 [`MAX_SHOWN`] 個，外殼顯示在候選窗的第二行。按鍵規則（有建議時才生效，其餘交給引擎）：
 //! - Option+1..3：帶入第 N 個建議的全部。組字中（候選窗開著、有未完成的符號也可以）先送出
@@ -61,10 +64,10 @@ use tokio::runtime::Handle;
 use crate::ai::scheduler::{OnResult, Scheduler};
 use crate::ai::{
     AiError, AiProvider, CompletionRequest, CorrectionRequest, MAX_EXAMPLES, MAX_HABIT_HINTS,
-    Suggestion, build_provider, rank::rank,
+    MAX_LOCAL_EXAMPLES, MIN_EXAMPLE_COMMON, Suggestion, build_provider, rank::rank,
 };
-use crate::config::{AiProfile, Config, LengthPref, ProviderKind};
-use crate::context::ContextCache;
+use crate::config::{AiProfile, Config, DEFAULT_CONTEXT_CHARS, LengthPref, ProviderKind};
+use crate::context::{ContextCache, split_context};
 use crate::correct::{
     AutoRule, Choice, FixHabits, Habit, PhraseSet, auto_fixes, char_pair, local_fixes,
     parse_auto_rules,
@@ -203,6 +206,9 @@ pub struct Session {
     ime: String,
     config: Config,
     context: ContextCache,
+    /// 外殼讀到的 App 中游標前的文字（組字開始前讀）；`None` 表示讀不到，改用上下文快取。
+    /// 之後送出的文字、交給 App 的 Backspace 與 Enter 跟著更新，同一個按鍵內排程的請求才正確。
+    text_before: Option<String>,
     /// AI 在哪個 runtime 執行、結果交給誰；`None` 表示不使用 AI。
     ai_runtime: Option<(Handle, OnResult)>,
     ai: Option<ActiveAi>,
@@ -268,6 +274,7 @@ impl Session {
             ime: ime.to_string(),
             config,
             context,
+            text_before: None,
             ai_runtime,
             ai: None,
             app: String::new(),
@@ -327,6 +334,7 @@ impl Session {
     /// 切換目前的 App 或欄位狀態（`secure` 為安全輸入／密碼欄位）。重新決定 AI profile，並清掉建議。
     pub fn set_app(&mut self, app: &str, secure: bool) {
         self.finish_episode();
+        self.text_before = None;
         self.app = app.to_string();
         self.secure = secure;
         self.clear_suggestions();
@@ -446,6 +454,7 @@ impl Session {
     /// 清除組字狀態與建議（例如焦點切換時），不送出任何文字；上下文快取保留。
     pub fn reset(&mut self) {
         self.finish_episode();
+        self.text_before = None;
         self.engine.reset();
         self.preedit.clear();
         self.cursor = 0;
@@ -550,6 +559,25 @@ impl Session {
         text
     }
 
+    /// 外殼讀到的 App 中游標前的文字；`None` 或空字串時改用上下文快取。不寫入快取。
+    pub fn set_text_before(&mut self, text: Option<String>) {
+        // 空字串視同讀不到：之後送出的文字不接在它後面，免得只剩剛送出的字、蓋掉快取。
+        self.text_before = text.filter(|t| !t.is_empty());
+    }
+
+    /// 目前的（前文, 目前這段）：有游標前文就用它，否則用上下文快取；合計不超過 profile 的
+    /// `context_chars`（沒有 AI profile 時用預設值）。
+    fn split_context(&mut self) -> (String, String) {
+        let limit = self
+            .ai
+            .as_ref()
+            .map_or(DEFAULT_CONTEXT_CHARS, |a| a.profile.context_chars);
+        match self.text_before.as_deref() {
+            Some(text) => split_context(text, limit),
+            None => self.context.recent_split(&self.app, Instant::now(), limit),
+        }
+    }
+
     /// 清除所有上下文快取與目前的建議。
     pub fn clear_context(&mut self) {
         self.context.clear_all();
@@ -580,6 +608,8 @@ impl Session {
             return None;
         }
         self.pending = None;
+        let (background, current) = self.split_context();
+        let history = join_context(&background, &current);
         let ai = self.ai.as_ref()?;
         // 耗時從排程算起，扣掉 debounce 才是等模型的時間。
         let secs = self
@@ -604,8 +634,7 @@ impl Session {
                 return None;
             }
         };
-        let history = self.context.recent(&self.app, Instant::now());
-        let typed = format!("{history}{}", self.base);
+        let typed = format!("{current}{}", self.base);
         let hits = self.lookup(&typed);
         let local: Vec<String> = self.suggestions.iter().map(|c| c.concat()).collect();
         let raw = local
@@ -619,6 +648,7 @@ impl Session {
             ai.profile.length,
             ai.profile.min_confidence,
             &hits,
+            local.len(),
         );
         ranked.truncate(MAX_SHOWN);
         self.last_outcome = Some(if ranked.is_empty() {
@@ -723,13 +753,25 @@ impl Session {
                 Key::Space => self.on_text(" "),
                 // 其他按鍵（Enter、Backspace、方向鍵…）可能改動 App 中的文字，建議不再可靠。
                 // Backspace 改了已送出的文字，回合內容不可靠，不寫入紀錄（統計照算）；其他按鍵結束回合。
+                // 上下文跟著 App 中的文字：Backspace 刪掉目前這段的最後一個字，其他按鍵開始新的一段。
                 Key::Backspace => {
                     self.end_episode();
                     self.clear_suggestions();
+                    self.context.backspace(&self.app, Instant::now());
+                    if let Some(text) = &mut self.text_before {
+                        text.pop();
+                    }
                 }
                 _ => {
                     self.finish_episode();
                     self.clear_suggestions();
+                    self.context
+                        .new_segment(&self.app, self.secure, Instant::now());
+                    if key == Key::Enter
+                        && let Some(text) = &mut self.text_before
+                    {
+                        text.push('\n');
+                    }
                 }
             }
         }
@@ -943,6 +985,9 @@ impl Session {
         if !commit.is_empty() {
             self.context
                 .record(&self.app, commit, self.secure, Instant::now());
+            if let Some(text) = &mut self.text_before {
+                text.push_str(commit);
+            }
         }
         let composed = self.engine.composed_text();
         if !self.suggestions.is_empty() {
@@ -1040,8 +1085,9 @@ impl Session {
             .take(MAX_HABIT_HINTS)
             .map(|(from, h)| (from, h.clone()))
             .collect();
+        let (background, current) = self.split_context();
         let req = CorrectionRequest {
-            context: self.context.recent(&self.app, Instant::now()),
+            context: join_context(&background, &current),
             composed: self.base.clone(),
             slots,
             habits: relevant,
@@ -1125,24 +1171,25 @@ impl Session {
         if !self.suggestions.is_empty() || self.context.is_excluded(&self.app, self.secure) {
             return;
         }
-        let context = self.context.recent(&self.app, Instant::now());
-        let typed = format!("{context}{}", self.base);
+        let (background, current) = self.split_context();
+        let typed = format!("{current}{}", self.base);
         let hits = self.lookup(&typed);
-        self.schedule_ai(context, &hits);
+        self.schedule_ai(background, current, &hits);
         self.show_local(&typed, &hits);
     }
 
-    fn schedule_ai(&mut self, context: String, hits: &[Hit]) {
+    fn schedule_ai(&mut self, background: String, context: String, hits: &[Hit]) {
         let Some(ai) = &mut self.ai else {
             return;
         };
-        if context.is_empty() && self.base.is_empty() {
+        if background.is_empty() && context.is_empty() && self.base.is_empty() {
             ai.scheduler.cancel();
             self.pending = None;
             self.generation += 1;
             return;
         }
         let req = CompletionRequest {
+            background,
             context,
             preedit: self.base.clone(),
             n: ai.profile.candidates,
@@ -1153,9 +1200,16 @@ impl Session {
                 Vec::new()
             } else {
                 let cloud = ai.profile.is_cloud();
+                let max = if cloud {
+                    MAX_EXAMPLES
+                } else {
+                    MAX_LOCAL_EXAMPLES
+                };
                 hits.iter()
-                    .filter(|h| h.is_positive() && (!cloud || h.cloud_ok))
-                    .take(MAX_EXAMPLES)
+                    .filter(|h| {
+                        h.is_positive() && h.common >= MIN_EXAMPLE_COMMON && (!cloud || h.cloud_ok)
+                    })
+                    .take(max)
                     .map(|h| (h.prefix.clone(), h.text.clone()))
                     .collect()
             },
@@ -1187,7 +1241,7 @@ impl Session {
             .ai
             .as_ref()
             .map_or(LengthPref::default(), |a| a.profile.length);
-        self.suggestions = rank(local, typed, length, 0.0, hits);
+        self.suggestions = rank(local, typed, length, 0.0, hits, 0);
         self.suggestions.truncate(MAX_SHOWN);
         if self.suggestions.is_empty() {
             return;
@@ -1405,13 +1459,23 @@ impl Session {
     }
 }
 
-/// 兩個請求送出的內容是否相同：prompt 用的是「上下文 + 組好的句子」串接後的文字，
-/// 所以按 Enter 把組好的句子移進快取時，不算新請求。
+/// 兩個請求送出的內容是否相同：prompt 用的是「前文」與「目前這段 + 組好的句子」串接後的文字，
+/// 所以按 Enter 把組好的句子移進快取時，不算新請求（前文因字數上限而跟著變時仍算新請求）。
 fn same_prompt(a: &CompletionRequest, b: &CompletionRequest) -> bool {
     a.n == b.n
         && a.length == b.length
         && a.examples == b.examples
+        && a.background == b.background
         && format!("{}{}", a.context, a.preedit) == format!("{}{}", b.context, b.preedit)
+}
+
+/// 前文與目前這段以換行接起來（排序比對與錯字修正用的整段上下文）。
+fn join_context(background: &str, current: &str) -> String {
+    if background.is_empty() {
+        current.to_string()
+    } else {
+        format!("{background}\n{current}")
+    }
 }
 
 fn unix_now() -> u64 {
@@ -1681,6 +1745,76 @@ mod tests {
         let r = s.handle_key(Key::Char('1'), OPT);
         assert_eq!(r.engine.commit, "火木");
         assert_eq!(s.context.recent("", Instant::now()), "日火木");
+    }
+
+    /// 最近一次請求的（前文, 目前這段）。
+    fn last_context(calls: &Arc<Mutex<Vec<CompletionRequest>>>) -> (String, String) {
+        let calls = calls.lock().unwrap();
+        let req = calls.last().unwrap();
+        (req.background.clone(), req.context.clone())
+    }
+
+    fn pair(a: &str, b: &str) -> (String, String) {
+        (a.to_string(), b.to_string())
+    }
+
+    /// 交給 App 的 Enter 開始新的一段，Backspace 從目前這段刪字；請求分成前文與目前這段。
+    #[tokio::test(start_paused = true)]
+    async fn cache_segments_follow_enter_and_backspace() {
+        let (mut s, _, calls) = mock_session(&["火"]);
+        type_keys(&mut s, "a a ");
+        s.handle_key(Key::Enter, NONE);
+        type_keys(&mut s, "a ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(last_context(&calls), pair("日日", "日"));
+        s.handle_key(Key::Backspace, NONE);
+        // 目前這段已空，再按 Backspace 不刪到前一段。
+        s.handle_key(Key::Backspace, NONE);
+        assert_eq!(s.context.recent("", Instant::now()), "日日\n");
+        type_keys(&mut s, "c ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(last_context(&calls), pair("日日", "木"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn context_chars_limits_request() {
+        let (mut s, _, calls) = mock_session(&["火"]);
+        s.ai.as_mut().unwrap().profile.context_chars = 3;
+        type_keys(&mut s, "a a ");
+        s.handle_key(Key::Enter, NONE);
+        type_keys(&mut s, "c c ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(last_context(&calls), pair("日", "木木"));
+    }
+
+    /// 游標前文優先於快取：送出的文字接在後面，Backspace 與 Enter 跟著改；不寫入快取。
+    /// 讀不到（None 或空字串）與 reset 後改用快取。
+    #[tokio::test(start_paused = true)]
+    async fn text_before_overrides_cache_and_follows_typing() {
+        let (mut s, _, calls) = mock_session(&["火"]);
+        type_keys(&mut s, "a ");
+        s.set_text_before(Some("昨天\n今天".into()));
+        type_keys(&mut s, "c ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(last_context(&calls), pair("昨天", "今天木"));
+        s.handle_key(Key::Enter, NONE);
+        assert_eq!(s.text_before.as_deref(), Some("昨天\n今天木\n"));
+        s.handle_key(Key::Backspace, NONE);
+        s.handle_key(Key::Backspace, NONE);
+        assert_eq!(s.text_before.as_deref(), Some("昨天\n今天"));
+        assert_eq!(s.context.recent("", Instant::now()), "日木\n");
+
+        s.set_text_before(Some(String::new()));
+        type_keys(&mut s, "d ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(last_context(&calls), pair("日木", "火"));
+
+        s.set_text_before(Some("其他".into()));
+        s.reset();
+        assert_eq!(s.text_before, None);
+        s.set_text_before(Some("其他".into()));
+        s.set_app("", false);
+        assert_eq!(s.text_before, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1962,7 +2096,7 @@ mod tests {
             .map(|t| crate::ai::segment::segment(t))
             .collect();
         s.suggestion_local = vec![false; texts.len()];
-        let typed = format!("{}{}", s.context.recent(&s.app, Instant::now()), s.base);
+        let typed = format!("{}{}", s.split_context().1, s.base);
         s.start_episode(&typed);
     }
 
@@ -2197,10 +2331,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn examples_go_to_cloud_only_when_enabled() {
         let (mut s, _, calls) = mock_session(&[]);
-        remember(&s, "日日", "木火", Signal::Accepted);
-        type_keys(&mut s, "a a ");
+        remember(&s, "日日日日", "木火", Signal::Accepted);
+        type_keys(&mut s, "a a a a ");
         tokio::time::sleep(Duration::from_millis(1000)).await;
-        let example = vec![("日日".to_string(), "木火".to_string())];
+        let example = vec![("日日日日".to_string(), "木火".to_string())];
         assert_eq!(calls.lock().unwrap().last().unwrap().examples, example);
 
         s.ai.as_mut().unwrap().profile.cloud = Some(true);
@@ -2212,6 +2346,62 @@ mod tests {
         type_keys(&mut s, "a ");
         tokio::time::sleep(Duration::from_millis(1000)).await;
         assert_eq!(calls.lock().unwrap().last().unwrap().examples, example);
+    }
+
+    /// 共同結尾不足 MIN_EXAMPLE_COMMON 字的紀錄不當範例（本機候選不受影響）。
+    #[tokio::test(start_paused = true)]
+    async fn examples_need_min_common_chars() {
+        assert_eq!(MIN_EXAMPLE_COMMON, 4);
+        let (mut s, _, calls) = mock_session(&[]);
+        remember(&s, "日日", "木木", Signal::Accepted); // 共同 2 字
+        remember(&s, "火日日日", "火火", Signal::Accepted); // 共同 3 字
+        remember(&s, "日日日日", "木火", Signal::Accepted); // 共同 4 字
+        type_keys(&mut s, "a a a a ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let example = vec![("日日日日".to_string(), "木火".to_string())];
+        assert_eq!(calls.lock().unwrap().last().unwrap().examples, example);
+    }
+
+    /// 先篩掉共同結尾太短的紀錄再取筆數：分數高的短結尾紀錄不會佔掉名額。
+    #[tokio::test(start_paused = true)]
+    async fn short_common_hits_do_not_take_example_slots() {
+        let (mut s, _, calls) = mock_session(&[]);
+        for _ in 0..5 {
+            remember(&s, "日日", "木木", Signal::Accepted); // 共同 2 字，分數較高
+        }
+        remember(&s, "日日日日", "木火", Signal::Accepted);
+        remember(&s, "日日日日", "火木", Signal::Accepted);
+        type_keys(&mut s, "a a a a ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let calls = calls.lock().unwrap();
+        let examples = &calls.last().unwrap().examples;
+        assert_eq!(examples.len(), 2);
+        assert!(examples.iter().all(|(p, _)| p == "日日日日"));
+    }
+
+    /// 本機 profile 最多 MAX_LOCAL_EXAMPLES 筆範例，雲端 profile 最多 MAX_EXAMPLES 筆。
+    #[tokio::test(start_paused = true)]
+    async fn example_count_depends_on_profile() {
+        let (mut s, _, calls) = mock_session(&[]);
+        for text in ["木火", "火木", "木木", "火火", "木日", "火日"] {
+            remember(&s, "日日日日", text, Signal::Accepted);
+        }
+        type_keys(&mut s, "a a a a ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap().examples.len(),
+            MAX_LOCAL_EXAMPLES
+        );
+
+        s.handle_key(Key::Esc, NONE);
+        s.ai.as_mut().unwrap().profile.cloud = Some(true);
+        s.config.privacy.learning_to_cloud = true;
+        type_keys(&mut s, "a ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap().examples.len(),
+            MAX_EXAMPLES
+        );
     }
 
     /// 在不可用雲端的 App 中學到的紀錄：本機 profile 的範例與本機候選照常使用，雲端範例不帶。

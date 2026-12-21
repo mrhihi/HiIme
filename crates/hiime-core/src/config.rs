@@ -179,6 +179,17 @@ pub enum LengthPref {
     Long,
 }
 
+impl LengthPref {
+    /// 每個續寫的目標字數區間（含兩端）；prompt 的字數要求與排序的長度分數共用。
+    pub fn range(self) -> (usize, usize) {
+        match self {
+            LengthPref::Short => (2, 6),
+            LengthPref::Balanced => (3, 10),
+            LengthPref::Long => (15, 40),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiProfile {
@@ -223,6 +234,9 @@ pub struct AiProfile {
     /// 分段信心低於此值時，從該段起截斷建議。
     #[serde(default = "default_min_confidence", serialize_with = "short_f32")]
     pub min_confidence: f32,
+    /// 送給模型的上下文最多幾個字（前文加目前這段）。
+    #[serde(default = "default_context_chars")]
+    pub context_chars: usize,
 }
 
 fn default_temperature() -> f32 {
@@ -242,6 +256,11 @@ fn default_timeout_ms() -> u64 {
 }
 fn default_min_confidence() -> f32 {
     0.3
+}
+/// [`AiProfile::context_chars`] 的預設值；沒有 AI profile 時（只有本機候選）也用它。
+pub const DEFAULT_CONTEXT_CHARS: usize = 300;
+fn default_context_chars() -> usize {
+    DEFAULT_CONTEXT_CHARS
 }
 
 /// f32 直接寫出會先轉成 f64，`0.3` 變成 `0.30000001192092896`。改用 f32 的最短十進位表示，
@@ -505,6 +524,7 @@ api_key_env = "E"
 api_key_keychain = "K"
 effort = "high"
 min_confidence = 0.55
+context_chars = 120
 [ime]
 bopomofo = "名稱 有空白"
 "cin:a" = "名稱 有空白"

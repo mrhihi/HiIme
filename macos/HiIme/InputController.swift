@@ -247,6 +247,13 @@ final class InputController: IMKInputController {
            let n = selectKeys.firstIndex(of: c) {
             key = .select(index: UInt32(page * pageSize + selectKeys.distance(from: selectKeys.startIndex, to: n)))
         }
+        // 組字區是空的（即將開始組字或直接送字）時，讀 App 中游標前的文字當 AI 的上下文；
+        // 組字中不重讀，核心沿用上次的值並接上送出的文字。安全輸入不讀。
+        if preedit.isEmpty {
+            let text = secure ? nil : textBefore(client)
+            log.debug("游標前文：\(text.map { "\(($0 as NSString).length) UTF-16" } ?? "讀不到", privacy: .public)")
+            session.setTextBefore(text: text)
+        }
         let before = suggestions.count
         let r = session.handleKey(key: key, shift: shift, option: option)
         log.debug("""
@@ -257,6 +264,28 @@ final class InputController: IMKInputController {
             """)
         apply(r, client: client)
         return r.consumed
+    }
+
+    /// 讀游標前文的上限（UTF-16 單位）。
+    private static let textBeforeLimit = 300
+
+    /// App 中游標前（有組字文字時是組字文字前）最多 `textBeforeLimit` 個 UTF-16 單位的文字；
+    /// 讀不到（終端機、部分網頁）或是空字串時回傳 nil。
+    private func textBefore(_ client: IMKTextInput) -> String? {
+        let marked = client.markedRange()
+        let end = marked.location != NSNotFound && marked.length > 0
+            ? marked.location : client.selectedRange().location
+        guard end != NSNotFound, end > 0 else { return nil }
+        let start = max(0, end - Self.textBeforeLimit)
+        guard let read = client.attributedSubstring(from: NSRange(location: start, length: end - start)) else {
+            return nil
+        }
+        var text = read.string as NSString
+        // 開頭切在 surrogate pair 中間時，丟掉落單的後半。
+        if text.length > 0, UTF16.isTrailSurrogate(text.character(at: 0)) {
+            text = text.substring(from: 1) as NSString
+        }
+        return text.length > 0 ? text as String : nil
     }
 
     /// 換到清單中目前那張的下一張（最後一張接回第一張），提示新表名稱。

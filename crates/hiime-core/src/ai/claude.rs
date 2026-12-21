@@ -280,6 +280,7 @@ effort = "low"
             effort: profile.effort.clone(),
         };
         let body = c.body(&CompletionRequest {
+            background: String::new(),
             context: "今天".into(),
             preedit: String::new(),
             n: 3,

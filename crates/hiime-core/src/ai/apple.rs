@@ -124,6 +124,7 @@ mod tests {
 
     fn request() -> CompletionRequest {
         CompletionRequest {
+            background: String::new(),
             context: "今天天氣很好，".into(),
             preedit: "我們".into(),
             n: 3,

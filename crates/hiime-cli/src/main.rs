@@ -182,6 +182,7 @@ fn suggest(
         .map_err(|e| format!("不使用 AI：{e}"))?;
     let provider = build_provider(profile).map_err(|e| e.to_string())?;
     let req = CompletionRequest {
+        background: String::new(),
         context: context.clone(),
         preedit,
         n: profile.candidates,
@@ -207,6 +208,7 @@ fn suggest(
         profile.length,
         profile.min_confidence,
         &[],
+        0,
     );
     if ranked.is_empty() {
         println!("（沒有建議）");

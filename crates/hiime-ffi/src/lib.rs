@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use hiime_core::ai::scheduler::{AiResult, OnResult};
 use hiime_core::ai::{AiError, CompletionRequest, Suggestion, build_provider};
 use hiime_core::config::{
-    AiProfile, CinTableEntry, Config, Correction, Display, LengthPref, Privacy, ProviderKind,
+    AiProfile, CinTableEntry, Config, Correction, DEFAULT_CONTEXT_CHARS, Display, LengthPref,
+    Privacy, ProviderKind,
 };
 use hiime_core::correct::PhraseSet;
 use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary, Homophones};
@@ -312,6 +313,12 @@ impl ImeSession {
         };
         let r = self.lock().handle_key(key, Modifiers { shift, option });
         r.into()
+    }
+
+    /// 組字區是空的時候，外殼讀到的 App 中游標前的文字（最多約 300 個 UTF-16 單位）；讀不到、空字串
+    /// 或安全輸入時傳 `None`，改用上下文快取。切換 App 或 [`ImeSession::reset`] 時清掉。
+    pub fn set_text_before(&self, text: Option<String>) {
+        self.lock().set_text_before(text);
     }
 
     /// 切換目前的 App（bundle id）與是否為安全輸入。
@@ -839,6 +846,14 @@ pub struct ProfileSettings {
     pub api_key_keychain: Option<String>,
     pub effort: Option<String>,
     pub min_confidence: f32,
+    /// 送給模型的上下文最多幾個字。設定 App 沒有這個欄位的 UI，存檔時照原值帶回。
+    /// 控制通道（JSON）缺這個欄位時（設定 App 與輸入法版本不同）用預設值。
+    #[serde(default = "default_context_chars")]
+    pub context_chars: u32,
+}
+
+fn default_context_chars() -> u32 {
+    DEFAULT_CONTEXT_CHARS as u32
 }
 
 /// 綁定：`key` 是輸入法 id 或 App bundle id。
@@ -971,6 +986,7 @@ impl From<Config> for Settings {
                     api_key_keychain: p.api_key_keychain,
                     effort: p.effort,
                     min_confidence: p.min_confidence,
+                    context_chars: p.context_chars as u32,
                 })
                 .collect(),
             ime: bindings(c.ime),
@@ -1130,6 +1146,7 @@ fn to_ai_profile(p: ProfileSettings) -> Result<(String, AiProfile), String> {
         api_key_keychain: non_blank(p.api_key_keychain),
         effort: non_blank(p.effort),
         min_confidence: p.min_confidence,
+        context_chars: p.context_chars as usize,
     };
     Ok((name, profile))
 }
@@ -1159,6 +1176,7 @@ pub fn test_profile(profile: ProfileSettings) -> Result<ProfileTest, HiImeError>
     hiime_core::ai::claude::clear_keychain_cache();
     let provider = build_provider(&profile).map_err(|e| HiImeError::Settings(e.to_string()))?;
     let req = CompletionRequest {
+        background: String::new(),
         context: TEST_CONTEXT.into(),
         preedit: String::new(),
         n: profile.candidates,
@@ -1651,6 +1669,33 @@ mod tests {
         assert_eq!(core, Config::load(Path::new(EXAMPLE)).unwrap());
     }
 
+    /// 設定 App 沒有 context_chars 的 UI：讀進來再存回去，手寫的值要保留。
+    #[test]
+    fn context_chars_survives_load_and_save() {
+        let dir = temp_dir("context-chars");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[profiles.p]\nprovider = \"apple\"\ncontext_chars = 800\n",
+        )
+        .unwrap();
+        let path = path.display().to_string();
+        let s = load_settings(path.clone()).unwrap();
+        assert_eq!(s.profiles[0].context_chars, 800);
+        save_settings(path.clone(), s).unwrap();
+        let core = Config::load(Path::new(&path)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(core.profiles["p"].context_chars, 800);
+    }
+
+    #[test]
+    fn profile_json_without_context_chars_uses_default() {
+        let mut v = serde_json::to_value(default_profile_settings(Provider::Apple)).unwrap();
+        v.as_object_mut().unwrap().remove("context_chars");
+        let p: ProfileSettings = serde_json::from_value(v).unwrap();
+        assert_eq!(p.context_chars, 300);
+    }
+
     #[test]
     fn learning_settings_round_trip() {
         let dir = temp_dir("learning");
@@ -2023,8 +2068,13 @@ mod tests {
             (0.3, 1024, 3, Length::Balanced)
         );
         assert_eq!(
-            (p.debounce_ms, p.timeout_ms, p.min_confidence),
-            (300, 5000, 0.3)
+            (
+                p.debounce_ms,
+                p.timeout_ms,
+                p.min_confidence,
+                p.context_chars
+            ),
+            (300, 5000, 0.3, 300)
         );
         assert_eq!((p.endpoint, p.cloud, p.effort), (None, None, None));
         assert_eq!(

@@ -25,22 +25,26 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// 一次續寫請求。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CompletionRequest {
-    /// 上下文快取中最近送出的文字。
+    /// 稍早的前文（目前這段之前的段落，以換行分隔）。
+    pub background: String,
+    /// 目前這段：游標所在這一段中、組字區之前的文字。
     pub context: String,
     /// 目前組字中的文字。
     pub preedit: String,
     /// 要幾個不同的續寫。
     pub n: usize,
     pub length: LengthPref,
-    /// 學習紀錄中類似情境的寫法 `(已輸入的結尾, 接下去的內容)`，最多 [`MAX_EXAMPLES`] 筆；
-    /// 雲端 profile 只有 `privacy.learning_to_cloud` 開啟時才帶。
+    /// 學習紀錄中類似情境的寫法 `(已輸入的結尾, 接下去的內容)`：只取和已輸入結尾至少
+    /// [`MIN_EXAMPLE_COMMON`] 字相同的紀錄，本機 profile 最多 [`MAX_LOCAL_EXAMPLES`] 筆、
+    /// 雲端 profile 最多 [`MAX_EXAMPLES`] 筆；雲端 profile 只有 `privacy.learning_to_cloud` 開啟時才帶。
     pub examples: Vec<(String, String)>,
 }
 
 /// 一次錯字修正請求。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CorrectionRequest {
-    /// 上下文快取中最近送出的文字。
+    /// 前文與目前這段以換行接起來的上下文（session 的 `join_context`）；有游標前文時取自它，
+    /// 否則取自上下文快取，合計不超過 profile 的 `context_chars`。
     pub context: String,
     /// 組字區中組好的句子。
     pub composed: String,
@@ -56,6 +60,11 @@ const MAX_HABIT_NEIGHBORS: usize = 8;
 
 /// [`CompletionRequest::examples`] 的筆數上限。
 pub const MAX_EXAMPLES: usize = 5;
+/// 本機 profile 的範例筆數上限：小模型範例一多就容易照抄。
+pub const MAX_LOCAL_EXAMPLES: usize = 2;
+/// 範例的 prefix 與已輸入結尾至少要有幾個字相同：只同「的」「好」這類短結尾的紀錄
+/// 多半是別的情境，放進 prompt 會把模型帶偏。
+pub const MIN_EXAMPLE_COMMON: usize = 4;
 
 /// 模型給的一個續寫。
 #[derive(Debug, Clone, PartialEq)]
@@ -120,21 +129,23 @@ pub fn build_provider(profile: &AiProfile) -> Result<Arc<dyn AiProvider>, AiErro
     })
 }
 
-/// 所有 provider 共用的指示（system prompt）。
+/// 所有 provider 共用的指示（system prompt）。對象包含裝置上的小模型，句子保持短而明確。
 pub(crate) fn system_prompt(n: usize, length: LengthPref) -> String {
-    let length_hint = match length {
-        LengthPref::Short => "每個續寫約 2 到 6 個字",
-        LengthPref::Balanced => "每個續寫約 5 到 15 個字",
-        LengthPref::Long => "每個續寫約 15 到 40 個字",
-    };
+    let (lo, hi) = length.range();
     format!(
-        "你是中文輸入法的續寫助手。根據使用者已輸入的文字，預測接下來最可能輸入的內容。\
-         只輸出接在最後面的續寫部分，不要重複已輸入的文字，開頭不要加省略號，使用繁體中文。\
-         {length_hint}。請只輸出一個 JSON 字串陣列，包含 {n} 個彼此不同的續寫，不要任何說明。"
+        "你是中文輸入法的續寫助手，預測使用者接下來要打的字。\n\
+         規則：\n\
+         1. 續寫接在目前這句的最後一個字之後，先補完目前的詞或句子。\n\
+         2. 不要開新話題，不要回覆或評論已輸入的內容。\n\
+         3. 不要重複已輸入的文字，開頭不要加省略號。\n\
+         4. 使用繁體中文，每個續寫約 {lo} 到 {hi} 個字。\n\
+         5. 第 1 個是最可能的接續，第 2 個以後才換說法或換方向。\n\
+         只輸出一個 JSON 字串陣列，包含 {n} 個彼此不同的續寫，不要任何說明。"
     )
 }
 
-/// 使用者訊息：有學習範例時先列範例，最後是已輸入的文字（上下文加上組字中的文字）。
+/// 使用者訊息：有學習範例時先列範例；接著是稍早的內容（沒有就省略整段），最後是目前正在寫的這句
+/// （目前這段加上組字中的文字）。分成兩段，是為了讓模型只接在目前這句後面。
 pub(crate) fn user_prompt(req: &CompletionRequest) -> String {
     let mut out = String::new();
     if !req.examples.is_empty() {
@@ -145,10 +156,19 @@ pub(crate) fn user_prompt(req: &CompletionRequest) -> String {
         }
         out.push('\n');
     }
-    out.push_str(&format!(
-        "已輸入的文字（續寫要接在最後面）：\n{}{}",
-        req.context, req.preedit
-    ));
+    if !req.background.is_empty() {
+        out.push_str("稍早的內容（只供參考主題與語氣，不要接在它後面）：\n");
+        out.push_str(&req.background);
+        out.push_str("\n\n");
+    }
+    out.push_str("目前正在寫的這句（續寫要接在最後面）：\n");
+    if req.context.is_empty() && req.preedit.is_empty() && !req.background.is_empty() {
+        // 游標在新一段的開頭：留空會和「先補完目前的詞或句子」「不要接在它後面」矛盾。
+        out.push_str("（新的一段，從頭寫，延續稍早的主題）");
+    } else {
+        out.push_str(&req.context);
+        out.push_str(&req.preedit);
+    }
     out
 }
 
@@ -545,17 +565,61 @@ mod tests {
     }
 
     #[test]
-    fn prompt_mentions_count_and_inputs() {
+    fn system_prompt_states_count_order_and_length() {
+        assert_eq!(
+            system_prompt(3, LengthPref::Balanced),
+            "你是中文輸入法的續寫助手，預測使用者接下來要打的字。\n\
+             規則：\n\
+             1. 續寫接在目前這句的最後一個字之後，先補完目前的詞或句子。\n\
+             2. 不要開新話題，不要回覆或評論已輸入的內容。\n\
+             3. 不要重複已輸入的文字，開頭不要加省略號。\n\
+             4. 使用繁體中文，每個續寫約 3 到 10 個字。\n\
+             5. 第 1 個是最可能的接續，第 2 個以後才換說法或換方向。\n\
+             只輸出一個 JSON 字串陣列，包含 3 個彼此不同的續寫，不要任何說明。"
+        );
+        assert!(system_prompt(3, LengthPref::Short).contains("每個續寫約 2 到 6 個字"));
+        assert!(system_prompt(3, LengthPref::Long).contains("每個續寫約 15 到 40 個字"));
+    }
+
+    #[test]
+    fn user_prompt_without_background_has_only_current_sentence() {
         let req = CompletionRequest {
             context: "今天天氣很好，".into(),
             preedit: "我們".into(),
-            n: 3,
-            length: LengthPref::Short,
-            examples: Vec::new(),
+            ..Default::default()
         };
-        assert!(system_prompt(3, LengthPref::Short).contains("3 個"));
-        assert!(user_prompt(&req).ends_with("今天天氣很好，我們"));
-        assert!(!user_prompt(&req).contains("類似情境"));
+        assert_eq!(
+            user_prompt(&req),
+            "目前正在寫的這句（續寫要接在最後面）：\n今天天氣很好，我們"
+        );
+    }
+
+    #[test]
+    fn user_prompt_puts_background_in_its_own_section() {
+        let req = CompletionRequest {
+            background: "昨天下雨\n路很滑".into(),
+            context: "今天".into(),
+            preedit: "天氣".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            user_prompt(&req),
+            "稍早的內容（只供參考主題與語氣，不要接在它後面）：\n昨天下雨\n路很滑\n\n\
+             目前正在寫的這句（續寫要接在最後面）：\n今天天氣"
+        );
+    }
+
+    #[test]
+    fn user_prompt_marks_new_paragraph_when_current_sentence_is_empty() {
+        let req = CompletionRequest {
+            background: "昨天下雨".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            user_prompt(&req),
+            "稍早的內容（只供參考主題與語氣，不要接在它後面）：\n昨天下雨\n\n\
+             目前正在寫的這句（續寫要接在最後面）：\n（新的一段，從頭寫，延續稍早的主題）"
+        );
     }
 
     #[test]

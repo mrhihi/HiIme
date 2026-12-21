@@ -128,6 +128,7 @@ mod tests {
             toml::from_str("provider = \"ollama\"\nmodel = \"gemma4:12b\"").unwrap();
         assert_eq!(profile.provider, ProviderKind::Ollama);
         let req = CompletionRequest {
+            background: String::new(),
             context: "今天".into(),
             preedit: String::new(),
             n: 3,

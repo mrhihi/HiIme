@@ -118,6 +118,7 @@ mod tests {
 
     fn req(preedit: &str) -> CompletionRequest {
         CompletionRequest {
+            background: String::new(),
             context: String::new(),
             preedit: preedit.into(),
             n: 3,
