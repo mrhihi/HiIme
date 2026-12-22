@@ -16,7 +16,8 @@
 //!
 //! 整段組字（[`CinEngine::buffered`]，每張表各自設定）：選到的字先插入組字區的游標處，不送出；
 //! 組字區有字時，沒在組字的按鍵也由引擎處理：
-//! - Space／↓（沒有碼）：叫出游標前那個字（游標在最前面時是第一個字）的同碼候選來改選；
+//! - Space（沒有碼）：在游標處插入空白。
+//! - ↓（沒有碼）：叫出游標前那個字（游標在最前面時是第一個字）的同碼候選來改選；
 //!   原樣插入的字元沒有碼，不動作。改選中選字鍵／`Key::Select`／Space／Enter（第一個）換掉那個字，
 //!   Esc／Backspace 只關掉候選，其他鍵忽略；改選中選字鍵一律選字（沒有碼可加）。
 //! - ← →（沒有碼）：在字之間移動游標。
@@ -24,7 +25,7 @@
 //! - Backspace：有碼時刪最後一鍵，沒有碼時刪游標前的字。Esc：有碼時清掉碼，沒有碼時清空組字區。
 //! - Enter：送出組字區；有還沒選字的碼時，碼的原始按鍵放在游標處一起送出。
 //! - preedit 是「游標前的字＋字根顯示名稱＋游標後的字」，游標在字根之後。
-//!   沒有碼而游標不在最後（或正在改選）時，[`Engine::focus`] 標出 ↓ 會改選的字，給不畫組字游標的 App 看。
+//!   改選中，[`Engine::focus`] 標出正在改選的字。
 //! - [`Engine::composed_text`] 是組字區的文字（不含字根）；失焦時 [`Engine::flush`] 只送出它。
 //!
 //! 錯字修正（只在整段組字時提供）：組字區中用 Space 或第一個選字鍵選到的字（`Auto`）是可修正的位置，
@@ -306,6 +307,17 @@ impl CinEngine {
         self.cursor += 1;
     }
 
+    /// 把表中沒有的字元（標點、英數、空白）原樣插入組字區。
+    fn insert_literal(&mut self, c: char) {
+        self.insert(Slot {
+            text: c.to_string(),
+            code: String::new(),
+            how: How::Literal,
+            alts: Vec::new(),
+            before_fix: None,
+        });
+    }
+
     /// 選第 `i` 個候選插入組字區；第一個候選算 `Auto`（萬用字元查到的除外）。
     fn choose(&mut self, i: usize) {
         let Some(text) = self.candidates.get(i).cloned() else {
@@ -398,17 +410,13 @@ impl CinEngine {
                         }
                     }
                     _ if idle => return EngineResponse::pass(),
-                    _ if self.code.is_empty() => self.insert(Slot {
-                        text: c.to_string(),
-                        code: String::new(),
-                        how: How::Literal,
-                        alts: Vec::new(),
-                        before_fix: None,
-                    }),
+                    _ if self.code.is_empty() => self.insert_literal(c),
                     _ => {}
                 }
             }
-            Key::Space | Key::Down if self.code.is_empty() => self.start_reselect(),
+            // 字根表用空白上字，沒有字根時空白就是空白，不當改選鍵。
+            Key::Space if self.code.is_empty() => self.insert_literal(' '),
+            Key::Down if self.code.is_empty() => self.start_reselect(),
             Key::Space => self.choose(0),
             Key::Enter => {
                 commit = Self::text(&self.buffer[..self.cursor])
@@ -854,23 +862,46 @@ mod tests {
     }
 
     #[test]
-    fn buffered_space_reselects_char_before_cursor() {
+    fn buffered_space_without_code_inserts_a_space() {
+        let mut e = buffered();
+        type_keys(&mut e, "a c ");
+        e.handle_key(Key::Left);
+        let r = e.handle_key(Key::Space);
+        assert_eq!((r.preedit.as_str(), r.cursor), ("日 木", 2), "插入游標處");
+        assert!(r.candidates.is_empty() && r.commit.is_empty());
+        assert_eq!(e.handle_key(Key::Space).preedit, "日  木", "可以連打");
+        assert!(
+            e.handle_key(Key::Down).candidates.is_empty(),
+            "空白不能改選"
+        );
+        assert_eq!(e.handle_key(Key::Backspace).preedit, "日 木");
+        assert_eq!(e.handle_key(Key::Enter).commit, "日 木");
+        // 改選中空白仍選第一個候選。
+        type_keys(&mut e, "ab ");
+        e.handle_key(Key::Down);
+        let r = e.handle_key(Key::Space);
+        assert_eq!(r.preedit, "果");
+        assert!(r.candidates.is_empty());
+    }
+
+    #[test]
+    fn buffered_down_reselects_char_before_cursor() {
         let mut e = buffered();
         type_keys(&mut e, "ab a ");
         e.handle_key(Key::Left);
-        let r = e.handle_key(Key::Space);
+        let r = e.handle_key(Key::Down);
         assert_eq!(r.candidates, ["果", "菓"]);
         let r = type_keys(&mut e, "2");
         assert_eq!(r.preedit, "菓日");
         assert!(r.candidates.is_empty());
-        // 改選中 Esc 只關掉候選；↓ 也能叫出候選。
+        // 改選中 Esc 只關掉候選。
         assert!(!e.handle_key(Key::Down).candidates.is_empty());
         let r = e.handle_key(Key::Esc);
         assert!(r.candidates.is_empty());
         assert_eq!(r.preedit, "菓日");
         // 游標在最前面時改選第一個字。
         e.handle_key(Key::Left);
-        e.handle_key(Key::Space);
+        e.handle_key(Key::Down);
         let r = e.handle_key(Key::Select(0));
         assert_eq!(r.preedit, "果日");
     }
@@ -890,7 +921,7 @@ mod tests {
         assert_eq!(e.focus(), None, "有碼時不標示");
         e.handle_key(Key::Esc);
         e.handle_key(Key::Right);
-        e.handle_key(Key::Space);
+        e.handle_key(Key::Down);
         assert_eq!(e.focus(), Some((1, 1)), "改選中游標在最後也標示");
         let r = e.handle_key(Key::Enter);
         assert_eq!(r.preedit, "果日", "改選中 Enter 選第一個");
@@ -928,8 +959,8 @@ mod tests {
             r.preedit, "日，1",
             "表中沒有的字元與沒有候選時的選字鍵原樣插入"
         );
-        // 原樣插入的字元沒有碼，Space 不改選。
-        let r = e.handle_key(Key::Space);
+        // 原樣插入的字元沒有碼，↓ 不改選。
+        let r = e.handle_key(Key::Down);
         assert!(r.candidates.is_empty());
         // 有碼時忽略。
         type_keys(&mut e, "a");
@@ -1030,7 +1061,7 @@ mod tests {
         e.handle_key(Key::Left);
         e.handle_key(Key::Left);
         e.handle_key(Key::Left);
-        e.handle_key(Key::Space);
+        e.handle_key(Key::Down);
         e.handle_key(Key::Select(0));
         assert!(e.fix_slots().is_empty());
     }
@@ -1103,17 +1134,17 @@ mod tests {
         assert!(e.fix_slots().iter().all(|s| s.start != 0), "復原後固定");
         // 碼也換回原本的 as：改選時列出 as 的候選。
         e.handle_key(Key::Left);
-        assert_eq!(e.handle_key(Key::Space).candidates, ["再", "載"]);
+        assert_eq!(e.handle_key(Key::Down).candidates, ["再", "載"]);
     }
 
     #[test]
     fn reselection_reports_old_and_new_char() {
         let mut e = sound_engine();
         type_keys(&mut e, "as ");
-        e.handle_key(Key::Space);
+        e.handle_key(Key::Down);
         e.handle_key(Key::Select(0));
         assert_eq!(e.take_reselection(), None, "選回同一個字不算");
-        e.handle_key(Key::Space);
+        e.handle_key(Key::Down);
         e.handle_key(Key::Select(1));
         assert_eq!(e.take_reselection(), Some(("再".into(), "載".into())));
     }
@@ -1137,6 +1168,6 @@ mod tests {
         );
         // 碼也換成「在」最短的碼 ad：改選時列出 ad 的候選。
         e.handle_key(Key::Left);
-        assert_eq!(e.handle_key(Key::Space).candidates, ["在"]);
+        assert_eq!(e.handle_key(Key::Down).candidates, ["在"]);
     }
 }

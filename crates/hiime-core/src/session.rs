@@ -3005,7 +3005,7 @@ mod tests {
         // 改選：「果」改成同碼的「菓」。
         for _ in 0..2 {
             type_keys(&mut s, "ab ");
-            s.handle_key(Key::Space, NONE);
+            s.handle_key(Key::Down, NONE);
             s.handle_key(Key::Select(1), NONE);
             assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "菓");
         }

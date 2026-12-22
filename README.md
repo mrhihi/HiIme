@@ -103,8 +103,8 @@ Table mode uses `.cin` tables that you import (none are bundled). You can import
   - the last table you chose is used the next time you enter table mode.
 - When the keystrokes reach the table's maximum code length and match nothing, they turn red and the candidate window shows "沒有這個字" (no such character) in red. In apps that ignore input method text colors, such as terminals, look at the candidate window.
 - Phrase composition ("整段組字"): toggled per table in Preferences → 字根表 (off by default). When on, chosen characters stay in the composing area and are sent with Enter, as in Bopomofo:
-  - ← → move the cursor and you insert at the cursor; Space or ↓ re-picks the character before the cursor (highlighted while re-picking); Enter picks the first candidate while re-picking;
-  - while the composing area has text, characters the table does not have (punctuation, letters, digits) go into it as they are;
+  - ← → move the cursor and you insert at the cursor; ↓ re-picks the character before the cursor (highlighted while re-picking); Enter or Space picks the first candidate while re-picking;
+  - while the composing area has text, characters the table does not have (punctuation, letters, digits) go into it as they are, and so does Space when no keystrokes are pending;
   - Backspace deletes keystrokes first, then characters; Esc clears keystrokes first, then the whole area;
   - switching windows sends the composed characters (not pending keystrokes).
 - Removing: remove the table in Preferences → 字根表 and save. Whenever settings are saved (from Preferences or a menu import), `.cin` files in `tables/` that no table uses are deleted.
@@ -144,7 +144,7 @@ Turn it on in Preferences → 錯字修正 (off by default). Characters in the c
 - When word frequency alone cannot tell which character to fix (for example 「你知到」 needs 到→道 but 「知到世界的盡頭」 needs 知→直), both ways are listed for you to choose.
 - Only the composing area is corrected; text already sent is left alone.
 - Typos you correct often (it gets better as you type): with learning on, HiIme remembers which character you changed into which, together with the characters just before and after:
-  - Sources: applying a fix (Tab, Enter), re-picking a character (↓ or Space, then another candidate), and deleting the last character and typing a different one in the same place (only changes of exactly one character count).
+  - Sources: applying a fix (Tab, Enter), re-picking a character (↓, or Space in Bopomofo, then another candidate), and deleting the last character and typing a different one in the same place (only changes of exactly one character count).
   - A pair takes effect after at least 2 accepts and more accepts than rejects; from then on its fix shows a small gray "常錯" (frequent typo) tag. Pressing Esc on a marked fix, or choosing the other way to fix the same error, counts as a reject.
   - In a remembered context (both the previous and the next character match a past fix), the threshold is relaxed. For example, after fixing 「我再家→我在家」, 「我再家裡」 also gets 再→在 marked. In other contexts the normal rule applies, so fluent sentences such as 「再見了朋友」 or 「我再說一次」 are not marked.
   - Tables: a character you often change to is offered even if it is not a homophone or same-code character (for example a neighboring-key slip), as long as the table has a code for it; applying it uses its shortest code. Bopomofo only strengthens existing homophone and near-homophone candidates.
