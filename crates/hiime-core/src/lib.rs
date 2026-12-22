@@ -1,4 +1,4 @@
-//! HiIme 共用核心：輸入法引擎、上下文快取、AI 續寫、錯字修正與設定。
+//! HiIme 共用核心：輸入法引擎、上下文快取、AI 續寫、錯字修正、詞語檔與設定。
 
 pub mod ai;
 pub mod config;
@@ -7,6 +7,7 @@ pub mod correct;
 pub mod engine;
 pub mod learn;
 pub mod session;
+pub mod words;
 
 /// 核心版本，取自 Cargo 套件版本。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

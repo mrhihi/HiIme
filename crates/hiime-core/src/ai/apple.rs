@@ -130,6 +130,7 @@ mod tests {
             n: 3,
             length: LengthPref::Short,
             examples: Vec::new(),
+            vocab: Vec::new(),
         }
     }
 

@@ -161,7 +161,7 @@ final class InputController: IMKInputController {
     private var candidates: [String] = []
     private var page = 0
     private var suggestions: [[String]] = []
-    /// 和 `suggestions` 同順序：是否為學習紀錄的本機候選。
+    /// 和 `suggestions` 同順序：是否為本機候選（學習紀錄或詞語檔的補完）。
     private var suggestionLocal: [Bool] = []
     /// 組字區中標示的錯字修正（preedit 的 UTF-16 範圍）。
     private var marks: [ImeMark] = []
@@ -516,7 +516,7 @@ final class InputController: IMKInputController {
     }
 
     /// 候選窗由上而下：自動改過的字（有時）、錯字修正（有標示時）、候選字（一頁，←→ 翻頁）、AI 建議（最多 3 個，⌥1–⌥3 帶入
-    /// 整個建議；本機候選後面以灰色小字標「記憶」）。
+    /// 整個建議；本機候選（學習紀錄或詞語檔的補完）後面以灰色小字標「本機」）。
     /// 沒有內容的行不顯示，都沒有就收起。
     private func showPanel(_ client: IMKTextInput) {
         var lines: [NSAttributedString] = []
@@ -581,7 +581,7 @@ final class InputController: IMKInputController {
                 .font: font, .foregroundColor: NSColor.labelColor,
             ]))
             if i < suggestionLocal.count, suggestionLocal[i] {
-                text.append(NSAttributedString(string: " 記憶", attributes: [
+                text.append(NSAttributedString(string: " 本機", attributes: [
                     .font: small, .foregroundColor: NSColor.secondaryLabelColor,
                 ]))
             }

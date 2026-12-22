@@ -35,6 +35,13 @@
 //! 就不等 AI 立即顯示；AI 結果回來時和本機候選一起排序合併（和本機候選同一句的算本機）。
 //! 沒有 AI profile 時本機候選照樣顯示。回應的 `local` 標出哪些建議是本機候選，給外殼標示。
 //!
+//! 詞語檔的詞（[`Session::set_words`]，見 [`crate::words`]）用在建議預測：
+//! - 本機候選：已輸入結尾（至少 2 字）是某個詞的開頭時，詞剩下的部分最多 [`WORD_COMPLETIONS_MAX`] 個，
+//!   和學習紀錄的本機候選一起排序（學習關閉時也有；統計算本機候選）。
+//! - 排序：候選含詞，或和已輸入結尾接成詞時加分（見 [`rank`]）。
+//! - prompt：可以補完的詞與上下文中出現的詞（[`CompletionRequest::vocab`]）。雲端 profile 只帶內建詞，
+//!   使用者詞和範例一樣要開啟 `learning_to_cloud`。
+//!
 //! 錯字修正（`[correction]` 開啟時，見 [`crate::correct`]）：
 //! - 組好的句子改變時：重新做本機判斷（詞語來自 [`Session::set_phrases`] 與學習紀錄），丟掉舊的
 //!   AI 修正，並排程新的 AI 修正（`use_ai` 開啟、有可用的 AI profile、句子至少 2 字、有可修正的位置）。
@@ -64,7 +71,7 @@ use tokio::runtime::Handle;
 use crate::ai::scheduler::{OnResult, Scheduler};
 use crate::ai::{
     AiError, AiProvider, CompletionRequest, CorrectionRequest, MAX_EXAMPLES, MAX_HABIT_HINTS,
-    MAX_LOCAL_EXAMPLES, MIN_EXAMPLE_COMMON, Suggestion, build_provider, rank::rank,
+    MAX_LOCAL_EXAMPLES, MAX_VOCAB, MIN_EXAMPLE_COMMON, Suggestion, build_provider, rank::rank,
 };
 use crate::config::{AiProfile, Config, DEFAULT_CONTEXT_CHARS, LengthPref, ProviderKind};
 use crate::context::{ContextCache, split_context};
@@ -77,11 +84,14 @@ use crate::learn::{
     Hit, LearnStore, MAX_PREFIX_CHARS, MAX_TEXT_CHARS, MIN_TEXT_CHARS, Signal, clip, save_later,
     tail,
 };
+use crate::words::{Source, WordIndex};
 
 /// 本機候選：prefix 與已輸入結尾至少要有幾個字相同。
 const LOCAL_MIN_COMMON: usize = 4;
 /// 本機候選最多幾個。
 const LOCAL_MAX: usize = 3;
+/// 詞語檔的補完最多幾個當本機候選。
+const WORD_COMPLETIONS_MAX: usize = 2;
 /// 最多顯示幾個建議（候選窗第二行，Option+1..3 帶入）。
 pub const MAX_SHOWN: usize = 3;
 /// 分歧前吻合候選至少幾個字才算採用（統計用）。
@@ -103,7 +113,7 @@ pub struct SessionResponse {
     pub engine: EngineResponse,
     /// 目前的建議（最多 [`MAX_SHOWN`] 個），每個建議是剩下尚未帶入的分段；空表示沒有建議。
     pub suggestions: Vec<Vec<String>>,
-    /// 和 `suggestions` 同順序：是否為學習紀錄的本機候選（不是 AI 給的）。
+    /// 和 `suggestions` 同順序：是否為本機候選（學習紀錄或詞語檔的補完，不是 AI 給的）。
     pub local: Vec<bool>,
     /// 組字區中自動改過的字（外殼加虛底線並列出「已改」，Esc 復原），依位置排序。
     pub auto: Vec<AutoMark>,
@@ -244,6 +254,8 @@ pub struct Session {
     local_for: String,
     /// 錯字修正用的已知詞語（注音詞庫），多個工作階段共用。
     phrases: Arc<PhraseSet>,
+    /// 詞語檔的詞（建議預測用），多個工作階段共用。
+    words: Arc<WordIndex>,
     /// 目前標示的錯字修正（每組是一個修正與它的另一個選擇），依位置排序。
     fixes: Vec<Choice>,
     /// Tab 選到的修正：[`Session::options`] 中的索引；`None` 表示還沒選。
@@ -296,6 +308,7 @@ impl Session {
             local_only: false,
             local_for: String::new(),
             phrases: Arc::new(PhraseSet::default()),
+            words: Arc::new(WordIndex::default()),
             fixes: Vec::new(),
             fix_selected: None,
             dismissed: String::new(),
@@ -320,6 +333,11 @@ impl Session {
     /// 換成共用的錯字修正詞語（預設是空的）。
     pub fn set_phrases(&mut self, phrases: Arc<PhraseSet>) {
         self.phrases = phrases;
+    }
+
+    /// 換成共用的詞語檔索引（預設是空的）。
+    pub fn set_words(&mut self, words: Arc<WordIndex>) {
+        self.words = words;
     }
 
     fn apply_learn_limits(&self) {
@@ -637,6 +655,7 @@ impl Session {
         let typed = format!("{current}{}", self.base);
         let hits = self.lookup(&typed);
         let local: Vec<String> = self.suggestions.iter().map(|c| c.concat()).collect();
+        let words = self.words.clone();
         let raw = local
             .iter()
             .map(|t| Suggestion::new(t.clone()))
@@ -649,6 +668,7 @@ impl Session {
             ai.profile.min_confidence,
             &hits,
             local.len(),
+            &|t| forms_known_word(&words, &typed, t),
         );
         ranked.truncate(MAX_SHOWN);
         self.last_outcome = Some(if ranked.is_empty() {
@@ -1188,6 +1208,11 @@ impl Session {
             self.generation += 1;
             return;
         }
+        let typed = format!("{context}{}", self.base);
+        let text = format!("{}{}", join_context(&background, &context), self.base);
+        // 使用者詞比照範例：雲端 profile 要開啟 learning_to_cloud。
+        let user_words = !ai.profile.is_cloud() || self.config.privacy.learning_to_cloud;
+        let vocab = vocab(&self.words, &typed, &text, user_words);
         let req = CompletionRequest {
             background,
             context,
@@ -1213,6 +1238,7 @@ impl Session {
                     .map(|h| (h.prefix.clone(), h.text.clone()))
                     .collect()
             },
+            vocab,
         };
         if self.pending.as_ref().is_some_and(|p| same_prompt(p, &req)) {
             return;
@@ -1223,13 +1249,13 @@ impl Session {
         self.requested_at = Some(tokio::time::Instant::now());
     }
 
-    /// 顯示學習紀錄中的本機候選（見模組說明的條件），並開始一個回合。暫停 AI 時不顯示。
+    /// 顯示學習紀錄與詞語檔補完的本機候選（見模組說明的條件），並開始一個回合。暫停 AI 時不顯示。
     fn show_local(&mut self, typed: &str, hits: &[Hit]) {
         if self.ai_paused || typed == self.local_for {
             return;
         }
         self.local_for = typed.to_string();
-        let local: Vec<Suggestion> = hits
+        let mut local: Vec<Suggestion> = hits
             .iter()
             .filter(|h| {
                 h.common >= LOCAL_MIN_COMMON && h.is_positive() && (h.accepted >= 1 || h.typed >= 2)
@@ -1237,11 +1263,21 @@ impl Session {
             .take(LOCAL_MAX)
             .map(|h| Suggestion::new(h.text.clone()))
             .collect();
+        local.extend(
+            self.words
+                .completions(typed)
+                .into_iter()
+                .take(WORD_COMPLETIONS_MAX)
+                .map(|(rest, _)| Suggestion::new(rest)),
+        );
         let length = self
             .ai
             .as_ref()
             .map_or(LengthPref::default(), |a| a.profile.length);
-        self.suggestions = rank(local, typed, length, 0.0, hits, 0);
+        let words = &self.words;
+        self.suggestions = rank(local, typed, length, 0.0, hits, 0, &|t| {
+            forms_known_word(words, typed, t)
+        });
         self.suggestions.truncate(MAX_SHOWN);
         if self.suggestions.is_empty() {
             return;
@@ -1465,8 +1501,52 @@ fn same_prompt(a: &CompletionRequest, b: &CompletionRequest) -> bool {
     a.n == b.n
         && a.length == b.length
         && a.examples == b.examples
+        && a.vocab == b.vocab
         && a.background == b.background
         && format!("{}{}", a.context, a.preedit) == format!("{}{}", b.context, b.preedit)
+}
+
+/// `text` 接在 `typed` 後面時，是否有詞語檔的詞不完全落在 `typed` 裡：候選本身含詞，
+/// 或和已輸入結尾接成詞（例如已輸入「台積」、候選「電」）。只出現在已輸入文字中的詞不算。
+fn forms_known_word(words: &WordIndex, typed: &str, text: &str) -> bool {
+    let joined = format!("{typed}{text}");
+    words.contains_in(&joined).iter().any(|(w, _)| {
+        joined
+            .match_indices(w)
+            .any(|(i, _)| i + w.len() > typed.len())
+    })
+}
+
+/// 給 prompt 的詞（[`CompletionRequest::vocab`]）：`typed`（目前這句加組字中的文字）結尾可以補完的詞在前，
+/// 接著是 `text`（整段上下文）中出現的詞，上下文的詞太多時取最後面的。`user` 為假時只取內建詞。
+fn vocab(words: &WordIndex, typed: &str, text: &str, user: bool) -> Vec<String> {
+    let ok = |source: Source| user || source == Source::Builtin;
+    let mut out: Vec<&str> = Vec::new();
+    for (rest, source) in words.completions(typed) {
+        if out.len() == MAX_VOCAB {
+            break;
+        }
+        // completions 只給剩下的部分：取接起來後以它結尾、跨過已輸入結尾的那個詞。
+        let joined = format!("{typed}{rest}");
+        let found = words.contains_in(&joined);
+        if let Some((word, _)) = found
+            .iter()
+            .find(|(w, _)| w.len() > rest.len() && joined.ends_with(w))
+            && ok(source)
+            && !out.contains(word)
+        {
+            out.push(word);
+        }
+    }
+    let seen: Vec<&str> = words
+        .contains_in(text)
+        .into_iter()
+        .filter(|(w, source)| ok(*source) && !out.contains(w))
+        .map(|(w, _)| w)
+        .collect();
+    let skip = seen.len().saturating_sub(MAX_VOCAB - out.len());
+    out.extend(&seen[skip..]);
+    out.into_iter().map(str::to_string).collect()
 }
 
 /// 前文與目前這段以換行接起來（排序比對與錯字修正用的整段上下文）。
@@ -2346,6 +2426,89 @@ mod tests {
         type_keys(&mut s, "a ");
         tokio::time::sleep(Duration::from_millis(1000)).await;
         assert_eq!(calls.lock().unwrap().last().unwrap().examples, example);
+    }
+
+    /// 內建詞與使用者詞各一份的詞語索引。
+    fn words(builtin: &str, user: &str) -> Arc<WordIndex> {
+        use crate::words::{WordFilter, WordList};
+        let f = WordFilter::default();
+        Arc::new(WordIndex::new(
+            &WordList::parse(builtin, &f),
+            &WordList::parse(user, &f),
+        ))
+    }
+
+    #[test]
+    fn word_completions_show_as_local_candidates() {
+        let mut s = session();
+        s.set_words(words("日日火木\n東東東\n", "日日木\n"));
+        let r = type_keys(&mut s, "a a "); // 日日
+        let mut shown: Vec<String> = r.suggestions.iter().map(|c| c.concat()).collect();
+        shown.sort();
+        assert_eq!(shown, ["木", "火木"]);
+        assert_eq!(r.local, [true, true]);
+    }
+
+    #[test]
+    fn known_word_check_needs_word_beyond_typed_text() {
+        let w = words("台積電\n", "");
+        assert!(
+            forms_known_word(&w, "我想買台積", "電"),
+            "和已輸入結尾接成詞"
+        );
+        assert!(forms_known_word(&w, "", "買台積電"), "候選本身含詞");
+        assert!(
+            forms_known_word(&w, "台積電漲", "台積電"),
+            "已輸入與候選都有"
+        );
+        assert!(!forms_known_word(&w, "台積電", "漲了"), "只在已輸入文字中");
+    }
+
+    /// prompt 帶可能用到的詞：補完的詞在前；雲端 profile 只帶內建詞，開啟 learning_to_cloud 才帶使用者詞。
+    #[tokio::test(start_paused = true)]
+    async fn vocab_sends_user_words_to_cloud_only_when_enabled() {
+        let (mut s, _, calls) = mock_session(&[]);
+        s.set_words(words("日日火木\n", "火火日\n"));
+        type_keys(&mut s, "d d a a "); // 火火日日
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap().vocab,
+            ["日日火木", "火火日"]
+        );
+
+        s.handle_key(Key::Esc, NONE);
+        s.ai.as_mut().unwrap().profile.cloud = Some(true);
+        type_keys(&mut s, "a ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(calls.lock().unwrap().last().unwrap().vocab, ["日日火木"]);
+
+        s.handle_key(Key::Esc, NONE);
+        s.config.privacy.learning_to_cloud = true;
+        type_keys(&mut s, "a ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap().vocab,
+            ["日日火木", "火火日"]
+        );
+    }
+
+    #[test]
+    fn vocab_keeps_last_context_words_within_limit() {
+        let list: String = (0..MAX_VOCAB + 2).map(|i| format!("詞{i}\n")).collect();
+        let w = words(&list, "");
+        let text: String = (0..MAX_VOCAB + 2).map(|i| format!("詞{i}，")).collect();
+        let v = vocab(&w, "", &text, true);
+        assert_eq!(v.len(), MAX_VOCAB);
+        assert_eq!(v[0], "詞2");
+        assert_eq!(v.last().unwrap(), &format!("詞{}", MAX_VOCAB + 1));
+    }
+
+    /// 使用者詞只能當補完詞時：雲端 profile 沒開啟 learning_to_cloud 不帶，開啟後才帶。
+    #[test]
+    fn vocab_completion_from_user_word_needs_cloud_consent() {
+        let w = words("", "日日木\n");
+        assert!(vocab(&w, "日日", "日日", false).is_empty());
+        assert_eq!(vocab(&w, "日日", "日日", true), ["日日木"]);
     }
 
     /// 共同結尾不足 MIN_EXAMPLE_COMMON 字的紀錄不當範例（本機候選不受影響）。

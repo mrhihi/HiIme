@@ -38,6 +38,34 @@ pub struct Config {
     /// 顯示方式；預設值不寫出。
     #[serde(default, skip_serializing_if = "Display::is_default")]
     pub display: Display,
+    /// 詞語檔；預設值不寫出。
+    #[serde(default, skip_serializing_if = "Words::is_default")]
+    pub words: Words,
+}
+
+/// 詞語檔（見 [`crate::words`]）。
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Words {
+    /// 是否使用隨 app 附的內建詞語（公司簡稱、台灣用語）。預設開啟。
+    pub include_builtin: bool,
+    /// 使用者詞語檔：相對路徑相對於設定檔所在目錄，也接受絕對路徑或 `~/` 開頭。不存在時當空的。
+    pub file: String,
+}
+
+impl Default for Words {
+    fn default() -> Self {
+        Self {
+            include_builtin: true,
+            file: "words.txt".into(),
+        }
+    }
+}
+
+impl Words {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// 顯示方式。
@@ -499,6 +527,9 @@ buffered = true
 [correction]
 enabled = true
 use_ai = false
+[words]
+include_builtin = false
+file = "~/詞語.txt"
 [privacy]
 context_ttl_secs = 60
 context_max_chars = 10
@@ -545,6 +576,7 @@ bopomofo = "名稱 有空白"
         let (back, text) = save_and_load(&c, "none");
         assert_eq!(back, c);
         for key in [
+            "include_builtin",
             "cin_tables",
             "endpoint",
             "cloud",
@@ -575,6 +607,8 @@ bopomofo = "名稱 有空白"
         assert_eq!(back, c);
         assert!(!text.contains("buffered"), "{text}");
         assert!(!text.contains("correction"), "{text}");
+        assert_eq!(c.words, Words::default());
+        assert!(!text.contains("[words]"), "{text}");
     }
 
     #[test]

@@ -134,6 +134,7 @@ mod tests {
             n: 3,
             length: LengthPref::Balanced,
             examples: Vec::new(),
+            vocab: Vec::new(),
         };
         let body = Ollama::new(&profile).request_body(&req);
         assert_eq!(body["think"], Value::Bool(false));

@@ -6,6 +6,8 @@
 //!   [`SuggestionListener::suggestions_ready`]。外殼轉回主執行緒後呼叫 [`ImeSession::on_suggestions`]
 //!   取出結果（建議與修正標示）。工作執行緒不碰核心的 `Session`，也不需要把 AI 結果型別暴露給 Swift。
 //! - 錯字修正用的詞語與同音字索引取自注音詞庫，所有 session 共用一份（見 [`lexicon_for`]）。
+//! - 詞語檔（內建詞語與使用者詞語檔）加進注音詞庫，索引給建議預測用，所有 session 共用一份
+//!   （見 [`shared_words`]）；設定視窗以 [`word_stats`]、[`import_words`] 管理。
 //! - Apple 內建模型由外殼實作 [`HostLanguageModel`]，啟動時以 [`register_host_provider`] 註冊。
 //! - 學習紀錄所有 session 共用一份（見 [`learn_store`]），外殼以 [`clear_learning`]、
 //!   [`learning_stats`] 管理。
@@ -21,11 +23,12 @@ use hiime_core::config::{
     Privacy, ProviderKind,
 };
 use hiime_core::correct::PhraseSet;
-use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary, Homophones};
+use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary, Homophones, USER_WORD_SCORE};
 use hiime_core::engine::cin::{CinEngine, CinTable};
 use hiime_core::engine::{Engine, Fix, Key};
 use hiime_core::learn::LearnStore;
 use hiime_core::session::{Modifiers, Session, SessionResponse};
+use hiime_core::words::{WordFilter, WordIndex, WordList, read_optional};
 use tokio::runtime::Runtime;
 
 mod control;
@@ -89,7 +92,7 @@ pub struct ImeResponse {
     /// 目前的建議（最多 3 個，外殼顯示在候選窗第二行，Option+N 帶入整個建議），每個建議是尚未帶入的分段。
     /// 空表示沒有建議。
     pub suggestions: Vec<Vec<String>>,
-    /// 和 `suggestions` 同順序：是否為學習紀錄的本機候選（外殼在行尾標示「記憶」）。
+    /// 和 `suggestions` 同順序：是否為本機候選（學習紀錄或詞語檔的補完；外殼在行尾標示「本機」）。
     pub suggestion_local: Vec<bool>,
     /// 組字區中要標示的錯字修正（外殼在 preedit 中加上不同的底線），依位置排序。
     pub marks: Vec<ImeMark>,
@@ -214,8 +217,10 @@ pub struct ImeSession {
     latest_fix: LatestFix,
     /// 設定檔路徑；字根表的相對路徑由它推導（見 [`table_path`]）。
     config_path: String,
-    /// 注音詞庫路徑，開啟錯字修正時用來取詞語與同音字（見 [`lexicon_for`]）。
+    /// 注音詞庫路徑，開啟錯字修正時用來取詞語與同音字（見 [`lexicon_for`]）；內建詞語在它旁邊的 `words/`。
     dict_path: String,
+    /// 目前使用的詞語檔；[`ImeSession::reload_config`] 用來判斷詞語檔有沒有改變。
+    words: Mutex<Arc<Words>>,
 }
 
 #[uniffi::export]
@@ -228,10 +233,12 @@ impl ImeSession {
         config_path: String,
         listener: Arc<dyn SuggestionListener>,
     ) -> Result<Arc<Self>, HiImeError> {
-        let dict = Dictionary::load(Path::new(&dict_path))
+        let mut dict = Dictionary::load(Path::new(&dict_path))
             .map_err(|e| HiImeError::Load(format!("無法載入詞庫 {dict_path}：{e}")))?;
         let config = load_config(&config_path);
-        let phrases = lexicon_for(&config, &dict_path, Some(&dict)).map(|l| l.phrases);
+        let words = shared_words(&config_path, &config, &dict_path);
+        words.add_to(&mut dict);
+        let phrases = lexicon_for(&config, &dict_path, Some(&dict), &words).map(|l| l.phrases);
         Ok(Self::new(
             Box::new(BopomofoEngine::new(dict)),
             "bopomofo",
@@ -239,6 +246,7 @@ impl ImeSession {
             config_path,
             dict_path,
             phrases,
+            words,
             listener,
         ))
     }
@@ -256,7 +264,8 @@ impl ImeSession {
     ) -> Result<Arc<Self>, HiImeError> {
         let config = load_config(&config_path);
         let (id, table, buffered) = load_cin_table(&config_path, &config, table_id.as_deref())?;
-        let lexicon = lexicon_for(&config, &dict_path, None);
+        let words = shared_words(&config_path, &config, &dict_path);
+        let lexicon = lexicon_for(&config, &dict_path, None, &words);
         Ok(Self::new(
             cin_engine(table, buffered, lexicon.as_ref()),
             &format!("cin:{id}"),
@@ -264,6 +273,7 @@ impl ImeSession {
             config_path,
             dict_path,
             lexicon.map(|l| l.phrases),
+            words,
             listener,
         ))
     }
@@ -283,7 +293,8 @@ impl ImeSession {
             .ok_or_else(|| HiImeError::Load(format!("找不到字根表「{id}」")))?;
         let table = read_cin_table(&table_path(&self.config_path, &entry.file))?;
         let buffered = entry.buffered;
-        let lexicon = lexicon_for(session.config(), &self.dict_path, None);
+        let words = self.words.lock().unwrap().clone();
+        let lexicon = lexicon_for(session.config(), &self.dict_path, None, &words);
         session.set_engine(cin_engine(table, buffered, lexicon.as_ref()));
         session.set_ime(&format!("cin:{id}"));
         Ok(())
@@ -360,8 +371,9 @@ impl ImeSession {
     /// 設定視窗存檔後呼叫：重新讀設定檔並立即套用（AI profile、隱私規則、學習紀錄上限），同時清掉
     /// Keychain key 快取，讓新的 API key 生效，並立即儲存學習紀錄。設定檔不存在時視同預設（AI 停用）。
     ///
-    /// - 注音：只換設定，不重載詞庫。
-    /// - 開啟錯字修正而詞語還沒建立（或之前讀不到）時，從注音詞庫建立。
+    /// - 注音：只換設定，不重載詞庫；詞語檔（含 `[words]` 設定）改變時才重載詞庫並加入新的詞語，
+    ///   組字中的內容會清掉。
+    /// - 開啟錯字修正而詞語還沒建立（或之前讀不到），或詞語檔改變時，從注音詞庫建立。
     /// - 字根表：重新載入目前使用的表（檔案可能換了）；那張表已從設定移除時改用第一張。
     ///
     /// 錯誤處理：
@@ -376,9 +388,38 @@ impl ImeSession {
             .active_table(&session)
             .map(|id| load_cin_table(&config_path, &config, Some(id)));
         hiime_core::ai::claude::clear_keychain_cache();
-        let lexicon = lexicon_for(&config, &self.dict_path, None);
+        let mut words = shared_words(&config_path, &config, &self.dict_path);
+        let mut words_changed = !Arc::ptr_eq(&self.words.lock().unwrap(), &words);
+        // 注音的詞語要加進詞庫才打得出來：詞語檔改了就重載詞庫。重載失敗時維持舊的詞語，下次重新載入再試。
+        let bopomofo_dict = if words_changed && table.is_none() {
+            match Dictionary::load(Path::new(&self.dict_path)) {
+                Ok(mut dict) => {
+                    words.add_to(&mut dict);
+                    Some(dict)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "HiIme：無法重載詞庫 {}，新的詞語檔不生效：{e}",
+                        self.dict_path
+                    );
+                    words = self.words.lock().unwrap().clone();
+                    words_changed = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let lexicon = lexicon_for(&config, &self.dict_path, bopomofo_dict.as_ref(), &words);
         if let Some(lexicon) = &lexicon {
             session.set_phrases(lexicon.phrases.clone());
+        }
+        if words_changed {
+            session.set_words(words.index.clone());
+            *self.words.lock().unwrap() = words;
+        }
+        if let Some(dict) = bopomofo_dict {
+            session.set_engine(Box::new(BopomofoEngine::new(dict)));
         }
         session.set_config(config);
         // 新的上限可能淘汰了紀錄：立即存檔，不等延遲存檔。
@@ -411,6 +452,7 @@ impl ImeSession {
 }
 
 impl ImeSession {
+    #[allow(clippy::too_many_arguments, reason = "私有建構函式，兩種輸入法共用")]
     fn new(
         engine: Box<dyn Engine>,
         ime: &str,
@@ -418,6 +460,7 @@ impl ImeSession {
         config_path: String,
         dict_path: String,
         phrases: Option<Arc<PhraseSet>>,
+        words: Arc<Words>,
         listener: Arc<dyn SuggestionListener>,
     ) -> Arc<Self> {
         let latest: Latest = Arc::default();
@@ -436,12 +479,14 @@ impl ImeSession {
         if let Some(phrases) = phrases {
             session.set_phrases(phrases);
         }
+        session.set_words(words.index.clone());
         Arc::new(Self {
             session: Mutex::new(session),
             latest,
             latest_fix,
             config_path,
             dict_path,
+            words: Mutex::new(words),
         })
     }
 
@@ -498,41 +543,245 @@ struct Lexicon {
 }
 
 /// 錯字修正用的詞語與同音字索引，所有 session 共用：開啟錯字修正後第一次需要時才從注音詞庫建立（有已載入的
-/// 詞庫就用它，否則讀 `dict_path`）；外殼只用一個詞庫，建好後之後的參數不再理會。
+/// 詞庫就用它，否則讀 `dict_path`），詞庫都加上 `words` 的詞；外殼只用一個詞庫，建好後只在 `words`
+/// 換了（詞語檔改變）時重建。`loaded` 必須已經加過 `words` 的詞。
 /// 沒開錯字修正時回傳 `None`；讀不到時也回傳 `None` 且不記住，下次需要時再試（原因印到 stderr）。
-fn lexicon_for(config: &Config, dict_path: &str, loaded: Option<&Dictionary>) -> Option<Lexicon> {
-    static LEXICON: Mutex<Option<Lexicon>> = Mutex::new(None);
-    lexicon_cached(&LEXICON, config, dict_path, loaded)
-}
-
-fn lexicon_cached(
-    cache: &Mutex<Option<Lexicon>>,
+fn lexicon_for(
     config: &Config,
     dict_path: &str,
     loaded: Option<&Dictionary>,
+    words: &Arc<Words>,
+) -> Option<Lexicon> {
+    static LEXICON: Mutex<Option<(Arc<Words>, Lexicon)>> = Mutex::new(None);
+    lexicon_cached(&LEXICON, config, dict_path, loaded, words)
+}
+
+fn lexicon_cached(
+    cache: &Mutex<Option<(Arc<Words>, Lexicon)>>,
+    config: &Config,
+    dict_path: &str,
+    loaded: Option<&Dictionary>,
+    words: &Arc<Words>,
 ) -> Option<Lexicon> {
     if !config.correction.enabled {
         return None;
     }
     let mut cached = cache.lock().unwrap();
-    if cached.is_none() {
-        let build = |dict: &Dictionary| Lexicon {
-            phrases: Arc::new(PhraseSet::from_dictionary(dict)),
-            homophones: Arc::new(Homophones::from_dictionary(dict)),
-        };
-        let lexicon = match loaded {
-            Some(dict) => build(dict),
-            None => match Dictionary::load(Path::new(dict_path)) {
-                Ok(dict) => build(&dict),
-                Err(e) => {
-                    eprintln!("HiIme：無法載入詞庫 {dict_path}，錯字修正不使用詞庫：{e}");
-                    return None;
-                }
-            },
-        };
-        *cached = Some(lexicon);
+    if let Some((built_with, lexicon)) = &*cached
+        && Arc::ptr_eq(built_with, words)
+    {
+        return Some(lexicon.clone());
     }
-    cached.clone()
+    let build = |dict: &Dictionary| Lexicon {
+        phrases: Arc::new(PhraseSet::from_dictionary(dict)),
+        homophones: Arc::new(Homophones::from_dictionary(dict)),
+    };
+    let lexicon = match loaded {
+        Some(dict) => build(dict),
+        None => match Dictionary::load(Path::new(dict_path)) {
+            Ok(mut dict) => {
+                words.add_to(&mut dict);
+                build(&dict)
+            }
+            Err(e) => {
+                eprintln!("HiIme：無法載入詞庫 {dict_path}，錯字修正不使用詞庫：{e}");
+                return None;
+            }
+        },
+    };
+    *cached = Some((words.clone(), lexicon.clone()));
+    Some(lexicon)
+}
+
+/// 讀好的詞語檔：內建詞語（設定關閉時是空的）、使用者詞語檔，與給建議預測用的索引。
+#[derive(Debug, Default, PartialEq)]
+struct Words {
+    builtin: WordList,
+    user: WordList,
+    index: Arc<WordIndex>,
+}
+
+impl Words {
+    /// 讀詞語檔；讀不到的檔案印到 stderr，當空的。
+    fn read(config_path: &str, config: &Config, dict_path: &str) -> Self {
+        let report = |what: &str, e: std::io::Error| {
+            eprintln!("HiIme：無法讀取{what}，不使用：{e}");
+        };
+        let dir = words_dir(dict_path);
+        let filter = WordFilter::load(&dir).unwrap_or_else(|e| {
+            report("拒收清單", e);
+            WordFilter::default()
+        });
+        let builtin = if config.words.include_builtin {
+            WordList::load_builtin(&dir, &filter).unwrap_or_else(|e| {
+                report("內建詞語", e);
+                WordList::default()
+            })
+        } else {
+            WordList::default()
+        };
+        let user =
+            WordList::load(&user_words_path(config_path, config), &filter).unwrap_or_else(|e| {
+                report("使用者詞語檔", e);
+                WordList::default()
+            });
+        let index = Arc::new(WordIndex::new(&builtin, &user));
+        Self {
+            builtin,
+            user,
+            index,
+        }
+    }
+
+    /// 加進注音詞庫：使用者詞參與組句，內建詞只當候選。先加使用者詞：同一個詞內建也有時以使用者詞為準。
+    fn add_to(&self, dict: &mut Dictionary) {
+        dict.add_words(&self.user, USER_WORD_SCORE);
+        dict.add_candidate_words(&self.builtin);
+    }
+}
+
+/// 所有 session 共用的詞語檔：每次都重讀檔案，內容和上次相同就沿用同一份（呼叫端用指標判斷有沒有改變）。
+fn shared_words(config_path: &str, config: &Config, dict_path: &str) -> Arc<Words> {
+    static WORDS: Mutex<Option<Arc<Words>>> = Mutex::new(None);
+    let words = Words::read(config_path, config, dict_path);
+    let mut cached = WORDS.lock().unwrap();
+    match &*cached {
+        Some(same) if **same == words => same.clone(),
+        _ => {
+            let words = Arc::new(words);
+            *cached = Some(words.clone());
+            words
+        }
+    }
+}
+
+/// 內建詞語、拒收清單與簡體字所在的目錄：注音詞庫旁的 `words/`。
+fn words_dir(dict_path: &str) -> PathBuf {
+    Path::new(dict_path)
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join("words")
+}
+
+/// 使用者詞語檔的實際路徑：`~/` 開頭展開家目錄，絕對路徑照用，其餘相對於設定檔所在目錄。
+fn user_words_path(config_path: &str, config: &Config) -> PathBuf {
+    resolve_path(config_dir(config_path), &config.words.file)
+}
+
+/// 設定視窗最多顯示幾個略過的詞。
+const SKIPPED_EXAMPLES: usize = 5;
+
+/// 略過的詞與原因（例如「大陸用語」）。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct SkippedWord {
+    pub word: String,
+    pub reason: String,
+}
+
+fn skipped_examples(list: &WordList) -> Vec<SkippedWord> {
+    list.skipped
+        .iter()
+        .take(SKIPPED_EXAMPLES)
+        .map(|(word, skip)| SkippedWord {
+            word: word.clone(),
+            reason: skip.to_string(),
+        })
+        .collect()
+}
+
+/// 詞語檔統計，給設定視窗顯示。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct WordStats {
+    /// 內建詞語數（不論設定有沒有開啟）。
+    pub builtin: u64,
+    /// 使用者詞語檔收下的詞數。
+    pub user: u64,
+    /// 使用者詞語檔略過的詞數與前幾個例子。
+    pub skipped: u64,
+    pub skipped_examples: Vec<SkippedWord>,
+    /// 使用者詞語檔的完整路徑（設定視窗「在 Finder 顯示」用），檔案不一定存在。
+    pub path: String,
+}
+
+/// 詞語檔統計。`dict_path` 是注音詞庫（內建詞語在它旁邊的 `words/`）。檔案不存在時算 0；
+/// 設定檔格式錯誤或詞語檔無法讀取時回傳錯誤。
+#[uniffi::export]
+pub fn word_stats(config_path: String, dict_path: String) -> Result<WordStats, HiImeError> {
+    let config = read_config(Path::new(&config_path))?;
+    let dir = words_dir(&dict_path);
+    let filter = WordFilter::load(&dir).map_err(|e| read_error("拒收清單", e))?;
+    let builtin = WordList::load_builtin(&dir, &filter).map_err(|e| read_error("內建詞語", e))?;
+    let path = user_words_path(&config_path, &config);
+    let user = WordList::load(&path, &filter).map_err(|e| read_error("使用者詞語檔", e))?;
+    Ok(WordStats {
+        builtin: builtin.words.len() as u64,
+        user: user.words.len() as u64,
+        skipped: user.skipped.len() as u64,
+        skipped_examples: skipped_examples(&user),
+        path: path.display().to_string(),
+    })
+}
+
+/// 匯入詞語的結果。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct WordImport {
+    /// 新加進使用者詞語檔的詞數。
+    pub added: u64,
+    /// 使用者詞語檔已經有的詞數（沒有重複加入）。
+    pub existing: u64,
+    /// 略過的詞數（大陸用語、簡體字、讀音不符）與前幾個例子。
+    pub skipped: u64,
+    pub skipped_examples: Vec<SkippedWord>,
+}
+
+/// 匯入詞語：讀 `src_path`（格式同使用者詞語檔），過濾後把使用者詞語檔還沒有的詞（連同讀音覆蓋）附加到檔尾；
+/// 使用者詞語檔不存在時建立。`dict_path` 是注音詞庫（拒收清單在它旁邊的 `words/`）。
+/// 輸入法在設定變更通知（[`ImeSession::reload_config`]）後生效。
+#[uniffi::export]
+pub fn import_words(
+    config_path: String,
+    dict_path: String,
+    src_path: String,
+) -> Result<WordImport, HiImeError> {
+    let config = read_config(Path::new(&config_path))?;
+    let filter = WordFilter::load(&words_dir(&dict_path)).map_err(|e| read_error("拒收清單", e))?;
+    let src = std::fs::read_to_string(expand_home(&src_path))
+        .map_err(|e| read_error(&format!("詞語檔 {src_path}"), e))?;
+    let list = WordList::parse(&src, &filter);
+    let path = user_words_path(&config_path, &config);
+    let mut text = read_optional(&path).map_err(|e| read_error("使用者詞語檔", e))?;
+    let have: std::collections::HashSet<String> = WordList::parse(&text, &WordFilter::default())
+        .words
+        .into_iter()
+        .map(|w| w.text)
+        .collect();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let mut added = 0;
+    for word in list.words.iter().filter(|w| !have.contains(&w.text)) {
+        added += 1;
+        text.push_str(&word.text);
+        if let Some(reading) = &word.reading {
+            text.push(' ');
+            text.push_str(reading);
+        }
+        text.push('\n');
+    }
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::write(&path, text))
+        .map_err(|e| HiImeError::Settings(format!("無法寫入詞語檔 {}：{e}", path.display())))?;
+    Ok(WordImport {
+        added,
+        existing: list.words.len() as u64 - added,
+        skipped: list.skipped.len() as u64,
+        skipped_examples: skipped_examples(&list),
+    })
+}
+
+fn read_error(what: &str, e: std::io::Error) -> HiImeError {
+    HiImeError::Load(format!("無法讀取{what}：{e}"))
 }
 
 /// 清除所有學習紀錄（所有輸入模式共用）並立即存檔。
@@ -610,21 +859,28 @@ fn read_config(path: &Path) -> Result<Config, HiImeError> {
     Ok(config)
 }
 
+/// 設定檔所在目錄。
+fn config_dir(config_path: &str) -> &Path {
+    Path::new(config_path).parent().unwrap_or(Path::new(""))
+}
+
 /// 設定檔所在目錄下的 `tables/`：匯入的字根表複製到這裡。
 fn tables_dir(config_path: &str) -> PathBuf {
-    Path::new(config_path)
-        .parent()
-        .unwrap_or(Path::new(""))
-        .join("tables")
+    config_dir(config_path).join("tables")
 }
 
 /// 設定中字根表 `file` 的實際路徑：`~/` 開頭展開家目錄，絕對路徑照用，其餘相對於 [`tables_dir`]。
 fn table_path(config_path: &str, file: &str) -> PathBuf {
+    resolve_path(&tables_dir(config_path), file)
+}
+
+/// 設定中的檔案路徑：`~/` 開頭展開家目錄，絕對路徑照用，其餘相對於 `dir`。
+fn resolve_path(dir: &Path, file: &str) -> PathBuf {
     let file = PathBuf::from(expand_home(file));
     if file.is_absolute() {
         file
     } else {
-        tables_dir(config_path).join(file)
+        dir.join(file)
     }
 }
 
@@ -790,6 +1046,16 @@ pub struct Settings {
     pub correction: CorrectionSettings,
     /// 這些 App（bundle id）在組字文字的游標處放「│」（終端機不畫組字中的游標）。
     pub inline_apps: Vec<String>,
+    pub words: WordSettings,
+}
+
+/// 詞語檔，對應核心的 [`hiime_core::config::Words`]。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct WordSettings {
+    /// 使用隨 app 附的內建詞語（公司簡稱、台灣用語）。
+    pub include_builtin: bool,
+    /// 使用者詞語檔。設定 App 沒有這個欄位的 UI，存檔時照原值帶回。
+    pub file: String,
 }
 
 /// 組字區錯字修正，對應核心的 [`Correction`]。
@@ -998,6 +1264,10 @@ impl From<Config> for Settings {
                 auto_rules: c.correction.auto_rules,
             },
             inline_apps: c.display.inline_apps,
+            words: WordSettings {
+                include_builtin: c.words.include_builtin,
+                file: c.words.file,
+            },
         }
     }
 }
@@ -1104,6 +1374,10 @@ impl TryFrom<Settings> for Config {
                     .filter(|a| !a.is_empty())
                     .collect(),
             },
+            words: hiime_core::config::Words {
+                include_builtin: s.words.include_builtin,
+                file: s.words.file,
+            },
         })
     }
 }
@@ -1182,6 +1456,7 @@ pub fn test_profile(profile: ProfileSettings) -> Result<ProfileTest, HiImeError>
         n: profile.candidates,
         length: profile.length,
         examples: Vec::new(),
+        vocab: Vec::new(),
     };
     let start = std::time::Instant::now();
     let result = runtime().block_on(async {
@@ -2212,21 +2487,186 @@ mod tests {
     #[test]
     fn phrases_load_only_when_correction_is_on_and_failures_are_retried() {
         let cache = Mutex::new(None);
+        let words = Arc::new(Words::default());
         let mut config = Config::default();
         assert!(
-            lexicon_cached(&cache, &config, DICT, None).is_none(),
+            lexicon_cached(&cache, &config, DICT, None, &words).is_none(),
             "沒開錯字修正不載入"
         );
         assert!(cache.lock().unwrap().is_none());
         config.correction.enabled = true;
         for bad in ["", "/nonexistent/dict.txt"] {
-            assert!(lexicon_cached(&cache, &config, bad, None).is_none());
+            assert!(lexicon_cached(&cache, &config, bad, None, &words).is_none());
             assert!(cache.lock().unwrap().is_none(), "讀不到不記住：{bad:?}");
         }
         assert!(
-            lexicon_cached(&cache, &config, DICT, None).is_some_and(|l| l.phrases.contains("你好"))
+            lexicon_cached(&cache, &config, DICT, None, &words)
+                .is_some_and(|l| l.phrases.contains("你好"))
         );
         assert!(cache.lock().unwrap().is_some());
+    }
+
+    /// 詞語檔測試用的目錄：`dict/dict.txt`（台、尼、泥）與 `dict/words/` 的內建詞語、拒收清單、簡體字，
+    /// 設定檔開啟錯字修正，使用者詞語檔是 `user`（`None` 表示不建立）。回傳（目錄, 設定檔, 詞庫）。
+    fn words_fixture(test: &str, user: Option<&str>) -> (PathBuf, String, String) {
+        let dir = temp_dir(test);
+        std::fs::create_dir_all(dir.join("dict/words")).unwrap();
+        std::fs::write(
+            dir.join("dict/dict.txt"),
+            "ㄊㄞˊ 台 -3.0\nㄋㄧˊ 尼 -3.5\nㄋㄧˊ 泥 -4.5\nㄏㄠˇ 好 -3.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("dict/words/tw-companies.txt"),
+            "# 公司簡稱\n台泥\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("dict/words/tw-phrases.txt"), "隨身碟\n").unwrap();
+        std::fs::write(dir.join("dict/words/mainland-terms.txt"), "短信\n").unwrap();
+        std::fs::write(dir.join("dict/words/simplified-chars.txt"), "软\n").unwrap();
+        std::fs::write(dir.join("config.toml"), "[correction]\nenabled = true\n").unwrap();
+        if let Some(user) = user {
+            std::fs::write(dir.join("words.txt"), user).unwrap();
+        }
+        let config = dir.join("config.toml").display().to_string();
+        let dict = dir.join("dict/dict.txt").display().to_string();
+        (dir, config, dict)
+    }
+
+    #[test]
+    fn lexicon_is_rebuilt_with_words() {
+        let (dir, config_path, dict) = words_fixture("lexicon-words", Some("台G\n"));
+        let config = read_config(Path::new(&config_path)).unwrap();
+        let cache = Mutex::new(None);
+        let none = Arc::new(Words::default());
+        let words = Arc::new(Words::read(&config_path, &config, &dict));
+        let before = lexicon_cached(&cache, &config, &dict, None, &none).unwrap();
+        let after = lexicon_cached(&cache, &config, &dict, None, &words).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!before.phrases.contains("台泥"));
+        assert!(after.phrases.contains("台泥"));
+        // 打不出來的使用者詞也認得。
+        assert!(after.phrases.contains("台G"));
+    }
+
+    #[test]
+    fn word_stats_counts_builtin_user_and_skipped() {
+        let (dir, config, dict) = words_fixture("word-stats", Some("台泥\n好好\n短信\n软体\n"));
+        let stats = word_stats(config, dict).unwrap();
+        let path = dir.join("words.txt").display().to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let skipped = |word: &str, reason: &str| SkippedWord {
+            word: word.into(),
+            reason: reason.into(),
+        };
+        assert_eq!(
+            stats,
+            WordStats {
+                builtin: 2,
+                user: 2,
+                skipped: 2,
+                skipped_examples: vec![
+                    skipped("短信", "大陸用語"),
+                    skipped("软体", "含簡體字「软」")
+                ],
+                path,
+            }
+        );
+    }
+
+    #[test]
+    fn word_stats_treats_missing_files_as_empty() {
+        let stats = word_stats(
+            "/nonexistent/hiime/config.toml".into(),
+            "/nonexistent/hiime/dict.txt".into(),
+        )
+        .unwrap();
+        assert_eq!((stats.builtin, stats.user, stats.skipped), (0, 0, 0));
+    }
+
+    #[test]
+    fn import_words_appends_new_words_and_creates_file() {
+        let (dir, config, dict) = words_fixture("import-words", None);
+        let src = dir.join("src.txt");
+        std::fs::write(&src, "台泥 ㄊㄞˊ-ㄋㄧˊ\n短信\n软件\n好好\n").unwrap();
+        let src = src.display().to_string();
+        let first = import_words(config.clone(), dict.clone(), src.clone()).unwrap();
+        let created = std::fs::read_to_string(dir.join("words.txt")).unwrap();
+        // 沒有換行結尾的使用者詞語檔：補上換行再附加。
+        std::fs::write(dir.join("words.txt"), "好好").unwrap();
+        let second = import_words(config.clone(), dict.clone(), src).unwrap();
+        let appended = std::fs::read_to_string(dir.join("words.txt")).unwrap();
+        let missing = import_words(config, dict, "/nonexistent/hiime/src.txt".into());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((first.added, first.existing, first.skipped), (2, 0, 2));
+        assert_eq!(first.skipped_examples[0].reason, "大陸用語");
+        assert_eq!(created, "台泥 ㄊㄞˊ-ㄋㄧˊ\n好好\n");
+        assert_eq!((second.added, second.existing), (1, 1));
+        assert_eq!(appended, "好好\n台泥 ㄊㄞˊ-ㄋㄧˊ\n");
+        assert!(matches!(missing, Err(HiImeError::Load(_))));
+    }
+
+    #[test]
+    fn save_settings_keeps_words_section() {
+        let dir = temp_dir("save-words");
+        let path = dir.join("config.toml").display().to_string();
+        std::fs::write(
+            &path,
+            "[words]\ninclude_builtin = false\nfile = \"my.txt\"\n",
+        )
+        .unwrap();
+        let mut settings = load_settings(path.clone()).unwrap();
+        assert!(!settings.words.include_builtin);
+        save_settings(path.clone(), settings.clone()).unwrap();
+        let kept = read_config(Path::new(&path)).unwrap().words;
+        // 設定視窗只改開關，詞語檔路徑照原值帶回。
+        settings.words.include_builtin = true;
+        save_settings(path.clone(), settings).unwrap();
+        let toggled = read_config(Path::new(&path)).unwrap().words;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!kept.include_builtin);
+        assert_eq!(kept.file, "my.txt");
+        assert!(toggled.include_builtin);
+        assert_eq!(toggled.file, "my.txt");
+    }
+
+    #[test]
+    fn bopomofo_uses_words_and_reload_applies_changes() {
+        let (dir, config, dict) = words_fixture("bopomofo-words", Some("尼好\n"));
+        let s =
+            ImeSession::new_bopomofo(dict.clone(), config.clone(), Arc::new(NoopListener)).unwrap();
+        // ㄊㄞˊ ㄋㄧˊ 的候選（打完再按 ↓）。
+        let candidates = || {
+            type_keys(&s, "w96su6");
+            let c = s.handle_key(ImeKey::Down, false, false).candidates;
+            s.reset();
+            c
+        };
+        // 內建詞語「台泥」只當候選，預設組句仍是「台尼」；使用者詞「尼好」參與組句。
+        let composed = type_keys(&s, "w96su6").preedit;
+        s.reset();
+        let before = candidates();
+        let ni_hao = type_keys(&s, "su6cl3").preedit;
+        s.reset();
+        // 關掉內建詞語、重新載入設定。詞庫重載失敗時維持舊的詞語，下次重新載入再試。
+        std::fs::write(
+            &config,
+            "[correction]\nenabled = true\n[words]\ninclude_builtin = false\n",
+        )
+        .unwrap();
+        let moved = format!("{dict}.moved");
+        std::fs::rename(&dict, &moved).unwrap();
+        s.reload_config(config.clone()).unwrap();
+        let failed = candidates();
+        std::fs::rename(&moved, &dict).unwrap();
+        s.reload_config(config).unwrap();
+        let after = candidates();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(composed, "台尼");
+        assert!(before.contains(&"台泥".to_string()), "{before:?}");
+        assert_eq!(ni_hao, "尼好");
+        assert!(failed.contains(&"台泥".to_string()), "{failed:?}");
+        assert!(!after.contains(&"台泥".to_string()), "{after:?}");
     }
 
     #[test]

@@ -9,6 +9,8 @@ use crate::learn::{Hit, clip};
 const HISTORY_TAIL_CHARS: usize = 100;
 /// 常見虛字：兩個字都在這裡的字對（例如「我們」「是一」）幾乎出現在任何歷史中，不計入歷史相似度。
 const COMMON_CHARS: &str = "的了是我你他她們在有就也和不這那一個";
+/// 候選含詞語檔的詞時的加分；小於一個順位（0.3），不蓋過模型順序。
+const KNOWN_WORD_BONUS: f32 = 0.2;
 
 /// 回傳排序後、已分段的候選（每個候選是一串 chunk）。
 ///
@@ -16,13 +18,15 @@ const COMMON_CHARS: &str = "的了是我你他她們在有就也和不這那一�
 /// 2. 排序分數 = 長度分數（在 [`LengthPref::range`] 區間內 1，超出依距離扣分，見 `length_score`）
 ///    + 0.3 × (與 `history` 最後 100 字（`HISTORY_TAIL_CHARS`）的相似度 − 順位)，相似度略過兩字都是常見虛字的字對
 ///    + 平均信心（有才算）
-///    + 0.8 × 與學習紀錄（`hits` 中正向的）的最大相似度；和略過次數多於正向次數的紀錄相同時 − 0.5。
+///    + 0.8 × 與學習紀錄（`hits` 中正向的）的最大相似度；和略過次數多於正向次數的紀錄相同時 − 0.5
+///    + 0.2（`known(候選)` 為真：候選含詞語檔的詞，或和已輸入結尾接成詞語檔的詞；判斷由呼叫端給）。
 /// 3. 去掉重複的候選，以及是更高排名候選前綴的候選。
 ///
 /// 順位：`suggestions` 的前 `model_start` 個是本機候選，之後是模型輸出，兩組各自從 0 起算，
 /// 模型首選不因前面有本機候選而被扣分。
 ///
-/// 順位權重和歷史權重相同，所以單靠歷史相似度不會讓候選超過排在它前一位的候選（同分時保留模型順序）。
+/// 順位權重和歷史權重相同，所以單靠歷史相似度不會讓候選超過排在它前一位的候選（同分時保留模型順序）；
+/// 詞語加分 0.2 也小於一個順位的 0.3，同樣單靠它不會超過前一位，和其他項目加起來才可能。
 pub fn rank(
     suggestions: Vec<Suggestion>,
     history: &str,
@@ -30,6 +34,7 @@ pub fn rank(
     min_confidence: f32,
     hits: &[Hit],
     model_start: usize,
+    known: &dyn Fn(&str) -> bool,
 ) -> Vec<Vec<String>> {
     let history = history
         .char_indices()
@@ -61,7 +66,8 @@ pub fn rank(
             let score = length_score(&text, pref)
                 + 0.3 * (similarity(&text, history, true) - order as f32)
                 + conf_mean
-                + learned_score(&text, hits);
+                + learned_score(&text, hits)
+                + if known(&text) { KNOWN_WORD_BONUS } else { 0.0 };
             Some((score, chunks))
         })
         .collect();
@@ -138,6 +144,42 @@ mod tests {
         r.into_iter().map(|c| c.concat()).collect()
     }
 
+    fn no_words(_: &str) -> bool {
+        false
+    }
+
+    #[test]
+    fn known_word_bonus_does_not_overtake_previous_rank() {
+        // 長度分數都是 1：第 2 個含已知詞（+ 0.2）仍不超過第 1 個（順位差 0.3）。
+        let known = |t: &str| t.contains("台積電");
+        let r = rank(
+            vec![s("去公園"), s("買台積電")],
+            "",
+            LengthPref::Short,
+            0.3,
+            &[],
+            0,
+            &known,
+        );
+        assert_eq!(joined(r), ["去公園", "買台積電"]);
+    }
+
+    #[test]
+    fn known_word_bonus_breaks_near_ties() {
+        // 「去游泳池再游泳」比 Short 區間多 1 字（長度分數 5/6），「買台積電」排第 2（− 0.3）：
+        // 沒有加分時維持模型順序，加 0.2 後超過首選。
+        let sugs = || vec![s("去游泳池再游泳"), s("買台積電")];
+        let known = |t: &str| t.contains("台積電");
+        assert_eq!(
+            joined(rank(sugs(), "", LengthPref::Short, 0.3, &[], 0, &no_words))[0],
+            "去游泳池再游泳"
+        );
+        assert_eq!(
+            joined(rank(sugs(), "", LengthPref::Short, 0.3, &[], 0, &known))[0],
+            "買台積電"
+        );
+    }
+
     #[test]
     fn removes_duplicates_and_prefixes_of_higher_ranked() {
         let r = rank(
@@ -147,6 +189,7 @@ mod tests {
             0.3,
             &[],
             0,
+            &no_words,
         );
         assert_eq!(joined(r), ["去公園散步", "吃飯"]);
     }
@@ -161,6 +204,7 @@ mod tests {
             0.3,
             &[],
             0,
+            &no_words,
         );
         assert_eq!(joined(r), ["去公園", "去公園散步再回家吃晚飯好嗎"]);
     }
@@ -176,7 +220,8 @@ mod tests {
                 LengthPref::Short,
                 0.3,
                 &[],
-                0
+                0,
+                &no_words
             ))[0],
             short
         );
@@ -187,7 +232,8 @@ mod tests {
                 LengthPref::Long,
                 0.3,
                 &[],
-                0
+                0,
+                &no_words
             ))[0],
             long
         );
@@ -205,7 +251,8 @@ mod tests {
                 LengthPref::Short,
                 0.3,
                 &[],
-                0
+                0,
+                &no_words
             ))[0],
             "去圖書館"
         );
@@ -216,7 +263,8 @@ mod tests {
                 LengthPref::Short,
                 0.3,
                 &[],
-                0
+                0,
+                &no_words
             ))[0],
             "去游泳池再游泳"
         );
@@ -232,6 +280,7 @@ mod tests {
             0.3,
             &[],
             0,
+            &no_words,
         );
         assert_eq!(joined(r)[0], "要開會討論");
     }
@@ -242,12 +291,12 @@ mod tests {
         // （保留輸入順序），排在本機第 2 個（− 0.3）之前。
         let sugs = || vec![s("好啊"), s("可以"), s("去圖書館")];
         assert_eq!(
-            joined(rank(sugs(), "", LengthPref::Short, 0.3, &[], 2)),
+            joined(rank(sugs(), "", LengthPref::Short, 0.3, &[], 2, &no_words)),
             ["好啊", "去圖書館", "可以"]
         );
         // 不分組時模型首選被扣 0.6，排到最後。
         assert_eq!(
-            joined(rank(sugs(), "", LengthPref::Short, 0.3, &[], 0)),
+            joined(rank(sugs(), "", LengthPref::Short, 0.3, &[], 0, &no_words)),
             ["好啊", "可以", "去圖書館"]
         );
     }
@@ -283,12 +332,28 @@ mod tests {
         // 「圖書館」在最後 100 字之前，不算。
         let far = format!("圖書館{pad}");
         assert_eq!(
-            joined(rank(sugs(), &far, LengthPref::Short, 0.3, &[], 0))[0],
+            joined(rank(
+                sugs(),
+                &far,
+                LengthPref::Short,
+                0.3,
+                &[],
+                0,
+                &no_words
+            ))[0],
             "去游泳池再游泳"
         );
         let near = format!("{pad}圖書館");
         assert_eq!(
-            joined(rank(sugs(), &near, LengthPref::Short, 0.3, &[], 0))[0],
+            joined(rank(
+                sugs(),
+                &near,
+                LengthPref::Short,
+                0.3,
+                &[],
+                0,
+                &no_words
+            ))[0],
             "去圖書館"
         );
     }
@@ -299,14 +364,25 @@ mod tests {
             text: "我們一起去公園散步吧".into(), // 我們一起｜去公園散｜步吧
             confidence: Some(vec![0.9, 0.2, 0.8]),
         };
-        let r = rank(vec![sug], "", LengthPref::Balanced, 0.3, &[], 0);
+        let r = rank(vec![sug], "", LengthPref::Balanced, 0.3, &[], 0, &no_words);
         assert_eq!(r, vec![vec!["我們一起".to_string()]]);
 
         let all_low = Suggestion {
             text: "好".into(),
             confidence: Some(vec![0.1]),
         };
-        assert!(rank(vec![all_low], "", LengthPref::Balanced, 0.3, &[], 0).is_empty());
+        assert!(
+            rank(
+                vec![all_low],
+                "",
+                LengthPref::Balanced,
+                0.3,
+                &[],
+                0,
+                &no_words
+            )
+            .is_empty()
+        );
     }
 
     fn hit(text: &str, accepted: u32, rejected: u32) -> Hit {
@@ -326,12 +402,20 @@ mod tests {
     fn learned_positive_moves_candidate_to_top() {
         let sugs = || vec![s("去游泳池"), s("去圖書館")];
         assert_eq!(
-            joined(rank(sugs(), "", LengthPref::Short, 0.3, &[], 0))[0],
+            joined(rank(sugs(), "", LengthPref::Short, 0.3, &[], 0, &no_words))[0],
             "去游泳池"
         );
         let hits = [hit("去圖書館", 1, 0)];
         assert_eq!(
-            joined(rank(sugs(), "", LengthPref::Short, 0.3, &hits, 0))[0],
+            joined(rank(
+                sugs(),
+                "",
+                LengthPref::Short,
+                0.3,
+                &hits,
+                0,
+                &no_words
+            ))[0],
             "去圖書館"
         );
     }
@@ -341,19 +425,46 @@ mod tests {
         let sugs = || vec![s("去游泳池"), s("去圖書館")];
         let hits = [hit("去游泳池", 0, 2)];
         assert_eq!(
-            joined(rank(sugs(), "", LengthPref::Short, 0.3, &hits, 0))[0],
+            joined(rank(
+                sugs(),
+                "",
+                LengthPref::Short,
+                0.3,
+                &hits,
+                0,
+                &no_words
+            ))[0],
             "去圖書館"
         );
         // 選取次數不少於略過次數時不扣分。
         let hits = [hit("去游泳池", 2, 2)];
         assert_eq!(
-            joined(rank(sugs(), "", LengthPref::Short, 0.3, &hits, 0))[0],
+            joined(rank(
+                sugs(),
+                "",
+                LengthPref::Short,
+                0.3,
+                &hits,
+                0,
+                &no_words
+            ))[0],
             "去游泳池"
         );
     }
 
     #[test]
     fn drops_blank_suggestions() {
-        assert!(rank(vec![s("  ")], "", LengthPref::Balanced, 0.3, &[], 0).is_empty());
+        assert!(
+            rank(
+                vec![s("  ")],
+                "",
+                LengthPref::Balanced,
+                0.3,
+                &[],
+                0,
+                &no_words
+            )
+            .is_empty()
+        );
     }
 }

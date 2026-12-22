@@ -38,6 +38,9 @@ pub struct CompletionRequest {
     /// [`MIN_EXAMPLE_COMMON`] 字相同的紀錄，本機 profile 最多 [`MAX_LOCAL_EXAMPLES`] 筆、
     /// 雲端 profile 最多 [`MAX_EXAMPLES`] 筆；雲端 profile 只有 `privacy.learning_to_cloud` 開啟時才帶。
     pub examples: Vec<(String, String)>,
+    /// 可能用到的詞（詞語檔的詞，見 [`crate::words`]）：已輸入結尾可以補完的詞在前，接著是上下文中出現的詞，
+    /// 最多 [`MAX_VOCAB`] 個；雲端 profile 只帶內建詞，使用者詞要 `privacy.learning_to_cloud` 開啟。
+    pub vocab: Vec<String>,
 }
 
 /// 一次錯字修正請求。
@@ -65,6 +68,8 @@ pub const MAX_LOCAL_EXAMPLES: usize = 2;
 /// 範例的 prefix 與已輸入結尾至少要有幾個字相同：只同「的」「好」這類短結尾的紀錄
 /// 多半是別的情境，放進 prompt 會把模型帶偏。
 pub const MIN_EXAMPLE_COMMON: usize = 4;
+/// [`CompletionRequest::vocab`] 的詞數上限。
+pub const MAX_VOCAB: usize = 8;
 
 /// 模型給的一個續寫。
 #[derive(Debug, Clone, PartialEq)]
@@ -144,7 +149,7 @@ pub(crate) fn system_prompt(n: usize, length: LengthPref) -> String {
     )
 }
 
-/// 使用者訊息：有學習範例時先列範例；接著是稍早的內容（沒有就省略整段），最後是目前正在寫的這句
+/// 使用者訊息：有學習範例時先列範例，有可能用到的詞時接著列詞；然後是稍早的內容（沒有就省略整段），最後是目前正在寫的這句
 /// （目前這段加上組字中的文字）。分成兩段，是為了讓模型只接在目前這句後面。
 pub(crate) fn user_prompt(req: &CompletionRequest) -> String {
     let mut out = String::new();
@@ -155,6 +160,11 @@ pub(crate) fn user_prompt(req: &CompletionRequest) -> String {
             out.push_str(&format!("「{prefix}」之後接「{text}」\n"));
         }
         out.push('\n');
+    }
+    if !req.vocab.is_empty() {
+        out.push_str("可能用到的詞：");
+        out.push_str(&req.vocab.join("、"));
+        out.push_str("\n\n");
     }
     if !req.background.is_empty() {
         out.push_str("稍早的內容（只供參考主題與語氣，不要接在它後面）：\n");
@@ -634,5 +644,21 @@ mod tests {
         assert!(p.contains("「天氣很好，」之後接「我們去公園」"), "{p}");
         assert!(!p.contains('…'), "{p}");
         assert!(p.ends_with("天氣很好，"), "{p}");
+    }
+
+    #[test]
+    fn prompt_lists_vocab_after_examples() {
+        let req = CompletionRequest {
+            context: "我想買台積".into(),
+            examples: vec![("我想買".into(), "股票".into())],
+            vocab: vec!["台積電".into(), "台泥".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            user_prompt(&req),
+            "使用者在類似情境的寫法（參考用詞與風格）：\n「我想買」之後接「股票」\n\n\
+             可能用到的詞：台積電、台泥\n\n\
+             目前正在寫的這句（續寫要接在最後面）：\n我想買台積"
+        );
     }
 }

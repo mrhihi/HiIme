@@ -23,7 +23,7 @@ mod composer;
 mod dict;
 pub mod fuzzy;
 
-pub use dict::Dictionary;
+pub use dict::{Dictionary, USER_WORD_SCORE};
 pub use fuzzy::Homophones;
 
 use super::{Alt, AltKind, Engine, EngineResponse, Fix, FixSlot, Key};

@@ -4,6 +4,7 @@
 //! hiime-cli bopomofo --dict data/bpmf/mcbopomofo-data.txt --keys "su3cl3 "
 //! hiime-cli cin --table tests/fixtures/toy.cin --keys "ab "
 //! hiime-cli cin --table tests/fixtures/toy.cin --buffered true --dict tests/fixtures/toy-phrases.txt --keys "a c <tab><enter><enter>"
+//! hiime-cli bopomofo --dict data/bpmf/mcbopomofo-data.txt --words-dir data/words --words my-words.txt --keys "w96su6"
 //! hiime-cli suggest --config config.example.toml --ime bopomofo --app test --context "今天天氣很好，我們"
 //! ```
 //!
@@ -15,6 +16,9 @@
 //! 有修正標示時印出 `標示=原字→修正@位置`（另一種改法接在 `／` 後，Tab 選到的加 `*`，
 //! 常修正的錯字加 `(常錯)`），自動改過的字印出 `已改=原字→改成@位置`；
 //! Tab 選修正、Enter 套用。`cin` 的 `--buffered true` 開啟整段組字。
+//!
+//! `--words-dir` 是內建詞語目錄（內建詞語、拒收清單與簡體字，見 [`hiime_core::words`]），`--words` 是
+//! 使用者詞語檔；兩者都可省略，詞語加進 `--dict` 的詞庫。
 //!
 //! `suggest` 依設定檔解析（輸入法, App）對應的 AI profile，送出一次續寫請求，印出排序後的分段建議。
 
@@ -28,14 +32,15 @@ use std::sync::Arc;
 use hiime_core::ai::{CompletionRequest, build_provider, rank::rank};
 use hiime_core::config::Config;
 use hiime_core::correct::PhraseSet;
-use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary, Homophones};
+use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary, Homophones, USER_WORD_SCORE};
 use hiime_core::engine::cin::{CinEngine, CinTable};
 use hiime_core::engine::{Engine, Key};
 use hiime_core::session::{Modifiers, Session};
+use hiime_core::words::{WordFilter, WordIndex, WordList};
 
 const USAGE: &str = "用法：
-  hiime-cli bopomofo --dict <詞庫路徑> --keys <按鍵序列>
-  hiime-cli cin --table <.cin 路徑> [--buffered true] [--dict <詞庫路徑>] --keys <按鍵序列>
+  hiime-cli bopomofo --dict <詞庫路徑> [--words-dir <內建詞語目錄>] [--words <使用者詞語檔>] --keys <按鍵序列>
+  hiime-cli cin --table <.cin 路徑> [--buffered true] [--dict <詞庫路徑>] [--words-dir <內建詞語目錄>] [--words <使用者詞語檔>] --keys <按鍵序列>
   hiime-cli suggest --config <設定檔> --ime <輸入法> --app <App 識別> --context <上下文> [--preedit <組字中文字>]
 特殊鍵：空白=Space、<enter> <bs> <esc> <tab> <left> <right> <up> <down> <sel:N>";
 
@@ -75,9 +80,33 @@ fn run(args: Vec<String>) -> Result<(), String> {
     } else {
         take("--dict").ok()
     };
-    let dict = dict_path
+    let words_dir = take("--words-dir").ok();
+    let filter = match &words_dir {
+        Some(dir) => {
+            WordFilter::load(Path::new(dir)).map_err(|e| format!("無法讀取 {dir}：{e}"))?
+        }
+        None => WordFilter::default(),
+    };
+    let builtin = match &words_dir {
+        Some(dir) => WordList::load_builtin(Path::new(dir), &filter)
+            .map_err(|e| format!("無法讀取 {dir}：{e}"))?,
+        None => WordList::default(),
+    };
+    let user = match take("--words") {
+        Ok(path) => WordList::load(Path::new(&path), &filter)
+            .map_err(|e| format!("無法讀取 {path}：{e}"))?,
+        Err(_) => WordList::default(),
+    };
+    for (word, skip) in builtin.skipped.iter().chain(&user.skipped) {
+        eprintln!("略過詞語：{word}（{skip}）");
+    }
+    let mut dict = dict_path
         .map(|p| Dictionary::load(Path::new(&p)).map_err(|e| format!("無法載入詞庫 {p}：{e}")))
         .transpose()?;
+    if let Some(dict) = &mut dict {
+        dict.add_words(&user, USER_WORD_SCORE);
+        dict.add_candidate_words(&builtin);
+    }
     let phrases = dict.as_ref().map(PhraseSet::from_dictionary);
     let homophones = dict
         .as_ref()
@@ -110,6 +139,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
     if let Some(phrases) = phrases {
         session.set_phrases(Arc::new(phrases));
     }
+    session.set_words(Arc::new(WordIndex::new(&builtin, &user)));
     let mut committed = String::new();
     let mut preedit = String::new();
     for key in keys {
@@ -188,6 +218,7 @@ fn suggest(
         n: profile.candidates,
         length: profile.length,
         examples: Vec::new(),
+        vocab: Vec::new(),
     };
     println!(
         "profile：{name}（{:?} {}）",
@@ -209,6 +240,7 @@ fn suggest(
         profile.min_confidence,
         &[],
         0,
+        &|_| false,
     );
     if ranked.is_empty() {
         println!("（沒有建議）");

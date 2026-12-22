@@ -4,13 +4,28 @@
 //! - 讀音為注音音節，多音節以 `-` 連接，例：`ㄋㄧˇ-ㄏㄠˇ 你好 -5.08871408`。
 //! - 分數是 log10 機率（unigram），越大越常用。
 //! - `#` 開頭為註解；讀音以 `_` 開頭（標點等控制項）與 `MACRO@` 詞（日期巨集）略過。
+//!
+//! 詞語檔的詞（見 [`crate::words`]）：
+//! - 使用者詞以 [`Dictionary::add_words`] 加進來，照常參與組句。
+//! - 內建詞以 [`Dictionary::add_candidate_words`] 加進來，只當候選：不參與組句，也不當錯字修正的
+//!   同音、近音候選；錯字修正經 `extra_scores`（[`Dictionary::scored_words`]）仍認得它們。
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::{fs, io};
 
+use crate::words::WordList;
+
 /// 詞庫裡找不到單一音節時的保底分數（正常輸入不會發生，見 [`Dictionary::walk`]）。
 const MISSING_SCORE: f64 = -99.0;
+
+/// 使用者詞語的分數，照常參與組句。
+pub const USER_WORD_SCORE: f64 = -4.5;
+/// 只當候選的詞（內建詞語）給錯字修正判斷用的分數；這些詞不參與組句。要夠高，打出「台尼」
+/// （台 -2.87、尼 -4.06）時錯字修正才會提示「尼→泥」（換成台泥要高出 1.0 以上）。
+const CANDIDATE_WORD_SCORE: f64 = -5.5;
+/// 推導讀音時最多列出幾種組合，超過就只取每個字最常用的讀音。
+const MAX_DERIVED_READINGS: usize = 16;
 
 /// 讀音序列上的一段：從第 `start` 個音節起、共 `len` 個音節，對應到 `phrase`。
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +47,12 @@ pub struct Dictionary {
     entries: HashMap<String, Vec<(String, f64)>>,
     /// 詞庫中最長詞的音節數，限制 lattice 的邊長。
     max_len: usize,
+    /// 只當候選的詞（內建詞語）：讀音 → 詞。組句（[`Self::walk`]）與錯字修正的同音、近音候選都不用，
+    /// 叫候選時排在同讀音的一般詞之後。
+    candidate_only: HashMap<String, Vec<String>>,
+    /// 不在 `entries` 裡、但錯字修正要認得的詞語檔詞與分數（見 [`Self::scored_words`]）：
+    /// 只當候選的詞，以及推導不出讀音（有字不在詞庫裡）的詞。
+    extra_scores: HashMap<String, f64>,
 }
 
 impl Dictionary {
@@ -67,16 +88,93 @@ impl Dictionary {
         dict
     }
 
+    /// 把使用者詞語加進詞庫，分數是 `score`（[`USER_WORD_SCORE`]），照常參與組句。
+    /// 同一讀音下已有同一個詞時不覆蓋分數。
+    ///
+    /// 讀音：有讀音覆蓋就用它；否則用各字的單字讀音做組合（破音字列出所有組合，最多
+    /// [`MAX_DERIVED_READINGS`] 組，超過只取每字最常用的讀音）。有字查不到讀音時不進注音候選，
+    /// 只記在 [`Self::scored_words`] 給錯字修正用。
+    pub fn add_words(&mut self, list: &WordList, score: f64) {
+        self.add(list, Some(score));
+    }
+
+    /// 把內建詞語加進詞庫，只當候選：不參與組句，也不當錯字修正的同音、近音候選（避免把一般文字
+    /// 組成或標向公司名），錯字修正仍認得它們。讀音規則同 [`Self::add_words`]；同一讀音下已有同一個詞
+    /// （例如使用者詞）時不加，所以要先加使用者詞。
+    pub fn add_candidate_words(&mut self, list: &WordList) {
+        self.add(list, None);
+    }
+
+    /// `score` 是 `None` 時只當候選。
+    fn add(&mut self, list: &WordList, score: Option<f64>) {
+        let chars = self.char_readings();
+        for word in &list.words {
+            let readings = match &word.reading {
+                Some(r) => vec![r.clone()],
+                None => derive_readings(&word.text, &chars),
+            };
+            if readings.is_empty() || score.is_none() {
+                self.extra_scores
+                    .entry(word.text.clone())
+                    .or_insert(score.unwrap_or(CANDIDATE_WORD_SCORE));
+            }
+            for reading in readings {
+                if self
+                    .entries
+                    .get(&reading)
+                    .is_some_and(|l| l.iter().any(|(p, _)| *p == word.text))
+                {
+                    continue;
+                }
+                self.max_len = self.max_len.max(reading.split('-').count());
+                match score {
+                    Some(score) => {
+                        let list = self.entries.entry(reading).or_default();
+                        let at = list.partition_point(|(_, s)| *s >= score);
+                        list.insert(at, (word.text.clone(), score));
+                    }
+                    None => {
+                        let list = self.candidate_only.entry(reading).or_default();
+                        if !list.contains(&word.text) {
+                            list.push(word.text.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 每個單字的讀音，依該字在各讀音下的分數由高到低（第一個是最常用的讀音）。
+    fn char_readings(&self) -> HashMap<char, Vec<String>> {
+        let mut scored: HashMap<char, Vec<(&str, f64)>> = HashMap::new();
+        for (reading, list) in self.single_syllables() {
+            for (phrase, score) in list {
+                let mut it = phrase.chars();
+                if let (Some(c), None) = (it.next(), it.next()) {
+                    scored.entry(c).or_default().push((reading, *score));
+                }
+            }
+        }
+        scored
+            .into_iter()
+            .map(|(c, mut list)| {
+                list.sort_by(|a, b| b.1.total_cmp(&a.1));
+                (c, list.into_iter().map(|(r, _)| r.to_string()).collect())
+            })
+            .collect()
+    }
+
     /// 這個單一音節讀音是否在詞庫中。
     pub fn has_reading(&self, reading: &str) -> bool {
         self.entries.contains_key(reading)
     }
 
-    /// 所有詞與分數（不含讀音），同一個詞可能因多種讀音出現多次。
+    /// 所有詞與分數（不含讀音），同一個詞可能因多種讀音出現多次；也包含只當候選與推導不出讀音的詞語檔詞。
     pub fn scored_words(&self) -> impl Iterator<Item = (&str, f64)> {
         self.entries
             .values()
             .flat_map(|list| list.iter().map(|(phrase, score)| (phrase.as_str(), *score)))
+            .chain(self.extra_scores.iter().map(|(w, s)| (w.as_str(), *s)))
     }
 
     /// 單一音節的讀音與它的詞（依分數由高到低）。
@@ -143,7 +241,7 @@ impl Dictionary {
     }
 
     /// 游標處的候選：結束於游標的各長度詞（游標在最前面時改用從頭開始的詞），
-    /// 長的在前，同長度依分數排序。
+    /// 長的在前，同長度依分數排序，只當候選的詞排在同讀音的一般詞之後。
     pub fn candidates(&self, readings: &[String], cursor: usize) -> Vec<Node> {
         let mut out = Vec::new();
         for len in (1..=self.max_len.min(readings.len())).rev() {
@@ -154,7 +252,10 @@ impl Dictionary {
             } else {
                 continue;
             };
-            for (phrase, _) in self.phrases(&readings[start..start + len]) {
+            let span = &readings[start..start + len];
+            let only = self.candidate_only.get(&span.join("-"));
+            let phrases = self.phrases(span).iter().map(|(p, _)| p);
+            for phrase in phrases.chain(only.into_iter().flatten()) {
                 out.push(Node {
                     start,
                     len,
@@ -166,9 +267,41 @@ impl Dictionary {
     }
 }
 
+/// 用各字的讀音（最常用的在前）組出詞的讀音；有字查不到時回傳空的。
+fn derive_readings(word: &str, chars: &HashMap<char, Vec<String>>) -> Vec<String> {
+    let Some(per_char) = word
+        .chars()
+        .map(|c| chars.get(&c))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Vec::new();
+    };
+    let combos = per_char
+        .iter()
+        .try_fold(1usize, |n, r| n.checked_mul(r.len()));
+    if combos.is_none_or(|n| n > MAX_DERIVED_READINGS) {
+        let first: Vec<&str> = per_char.iter().map(|r| r[0].as_str()).collect();
+        return vec![first.join("-")];
+    }
+    let mut out = vec![String::new()];
+    for readings in per_char {
+        out = out
+            .iter()
+            .flat_map(|prefix| {
+                readings.iter().map(move |r| match prefix.is_empty() {
+                    true => r.clone(),
+                    false => format!("{prefix}-{r}"),
+                })
+            })
+            .collect();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::words::{WordFilter, WordList};
 
     const FIXTURE: &str = "\
 # 測試用小詞庫
@@ -225,5 +358,140 @@ _punctuation_list ， 0.0
         assert_eq!(at_end, ["你好", "妳好", "好"]);
         let at_start: Vec<_> = d.candidates(&r, 0).into_iter().map(|n| n.phrase).collect();
         assert_eq!(at_start, ["你好", "妳好", "你", "妳"]);
+    }
+
+    fn words(text: &str) -> WordList {
+        WordList::parse(text, &WordFilter::default())
+    }
+
+    /// 台有 2 個讀音（ㄊㄞˊ 較常用），泥有 2 個。
+    const TAI_NI: &str = "\
+ㄊㄞˊ 台 -3.0
+ㄊㄞ 台 -6.0
+ㄊㄞˊ 抬 -4.0
+ㄋㄧˊ 泥 -4.5
+ㄋㄧˋ 泥 -6.0
+ㄋㄧˇ 你 -3.0
+";
+
+    fn phrases_of(d: &Dictionary, r: &str) -> Vec<(String, f64)> {
+        d.phrases(&readings(r)).to_vec()
+    }
+
+    #[test]
+    fn add_words_lists_all_reading_combinations() {
+        let mut d = Dictionary::parse(TAI_NI);
+        d.add_words(&words("台泥\n"), USER_WORD_SCORE);
+        for r in ["ㄊㄞˊ-ㄋㄧˊ", "ㄊㄞˊ-ㄋㄧˋ", "ㄊㄞ-ㄋㄧˊ", "ㄊㄞ-ㄋㄧˋ"] {
+            assert_eq!(
+                phrases_of(&d, r),
+                [("台泥".to_string(), USER_WORD_SCORE)],
+                "{r}"
+            );
+        }
+        // 打 ㄊㄞˊ-ㄋㄧˊ 有「台泥」候選，組句也選它。
+        let r = readings("ㄊㄞˊ-ㄋㄧˊ");
+        assert_eq!(d.candidates(&r, 2)[0].phrase, "台泥");
+        assert_eq!(text(&d.walk(&r, &[])), "台泥");
+    }
+
+    #[test]
+    fn add_words_uses_reading_override() {
+        let mut d = Dictionary::parse(TAI_NI);
+        d.add_words(&words("台泥 ㄊㄞˊ-ㄋㄧˊ\n"), USER_WORD_SCORE);
+        assert_eq!(phrases_of(&d, "ㄊㄞˊ-ㄋㄧˊ").len(), 1);
+        assert!(phrases_of(&d, "ㄊㄞ-ㄋㄧˋ").is_empty());
+    }
+
+    #[test]
+    fn add_words_takes_most_common_reading_over_limit() {
+        // 5 個字各 2 個讀音 = 32 組，超過上限，只取每字最常用的讀音。
+        let mut d = Dictionary::parse(TAI_NI);
+        d.add_words(&words("台泥台泥台\n"), USER_WORD_SCORE);
+        let all: Vec<_> = d
+            .entries
+            .iter()
+            .filter(|(_, l)| l.iter().any(|(p, _)| p == "台泥台泥台"))
+            .collect();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, "ㄊㄞˊ-ㄋㄧˊ-ㄊㄞˊ-ㄋㄧˊ-ㄊㄞˊ");
+        assert_eq!(d.max_len, 5);
+    }
+
+    #[test]
+    fn add_words_keeps_unreadable_words_for_correction_only() {
+        let mut d = Dictionary::parse(TAI_NI);
+        d.add_words(&words("台G\n"), USER_WORD_SCORE);
+        assert!(
+            d.entries
+                .values()
+                .all(|l| l.iter().all(|(p, _)| p != "台G"))
+        );
+        assert_eq!(d.max_len, 1, "打不出來的詞不改 lattice 長度");
+        assert!(
+            d.scored_words()
+                .any(|(w, s)| w == "台G" && s == USER_WORD_SCORE)
+        );
+    }
+
+    #[test]
+    fn add_words_does_not_override_existing_score() {
+        let mut d = Dictionary::parse(&format!("{TAI_NI}ㄊㄞˊ-ㄋㄧˊ 台泥 -5.5\n"));
+        d.add_words(&words("台泥\n"), USER_WORD_SCORE);
+        d.add_candidate_words(&words("台泥\n"));
+        assert_eq!(phrases_of(&d, "ㄊㄞˊ-ㄋㄧˊ"), [("台泥".to_string(), -5.5)]);
+        // 其他讀音原本沒有，照加；之後加的內建詞不覆蓋使用者詞，也不重複出現在候選。
+        assert_eq!(
+            phrases_of(&d, "ㄊㄞ-ㄋㄧˋ"),
+            [("台泥".to_string(), USER_WORD_SCORE)]
+        );
+        assert!(d.candidate_only.is_empty());
+    }
+
+    #[test]
+    fn add_words_keeps_lists_sorted() {
+        let mut d = Dictionary::parse(&format!(
+            "{TAI_NI}ㄊㄞˊ-ㄋㄧˊ 抬泥 -5.0\nㄊㄞˊ-ㄋㄧˊ 抬你 -7.0\n"
+        ));
+        d.add_words(&words("台泥\n"), -6.0);
+        let order: Vec<String> = phrases_of(&d, "ㄊㄞˊ-ㄋㄧˊ")
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(order, ["抬泥", "台泥", "抬你"]);
+    }
+
+    #[test]
+    fn candidate_words_are_listed_but_not_composed() {
+        // 九 + 元（-5.5）勝過內建詞「久元」；只當候選的詞不參與組句。
+        let mut d = Dictionary::parse(
+            "ㄐㄧㄡˇ 九 -3.0\nㄐㄧㄡˇ 久 -3.5\nㄩㄢˊ 元 -2.5\nㄐㄧㄡˇ-ㄩㄢˊ 九元 -7.0\n",
+        );
+        d.add_candidate_words(&words("久元\n"));
+        let r = readings("ㄐㄧㄡˇ-ㄩㄢˊ");
+        assert_eq!(text(&d.walk(&r, &[])), "九元");
+        // 候選排在同讀音的一般詞之後。
+        let at_end: Vec<_> = d.candidates(&r, 2).into_iter().map(|n| n.phrase).collect();
+        assert_eq!(at_end, ["九元", "久元", "元"]);
+        // 不當錯字修正的同音、近音候選（那些取自 phrases），但錯字修正認得它。
+        assert!(d.phrases(&r).iter().all(|(p, _)| p != "久元"));
+        assert!(d.scored_words().any(|(w, _)| w == "久元"));
+        // 選了之後照 pin 固定。
+        let pin = d
+            .candidates(&r, 2)
+            .into_iter()
+            .find(|n| n.phrase == "久元")
+            .unwrap();
+        assert_eq!(text(&d.walk(&r, &[pin])), "久元");
+    }
+
+    #[test]
+    fn candidate_words_offer_tai_ni() {
+        let mut d = Dictionary::parse(TAI_NI);
+        d.add_candidate_words(&words("台泥\n"));
+        let r = readings("ㄊㄞˊ-ㄋㄧˊ");
+        assert_eq!(d.candidates(&r, 2)[0].phrase, "台泥");
+        // 組句仍是兩個單字，不是詞。
+        assert_eq!(d.walk(&r, &[]).len(), 2);
     }
 }

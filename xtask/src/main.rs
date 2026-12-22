@@ -3,6 +3,7 @@
 //! 版本號存在根目錄 Cargo.toml 的 `[workspace.package]`、Cargo.lock 的 workspace 成員，以及
 //! macos/HiIme/Info.plist 的 CFBundleShortVersionString／CFBundleVersion；release 會一起改。
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
 use std::fs;
@@ -39,6 +40,7 @@ const USAGE: &str = "\
   clean                                       清除 build/ 與 Cargo 輸出目錄
   push     [-m <訊息>]                        推送到 GitHub；帶 -m 會先 commit 所有變更
   version                                     顯示目前與建議的下個版本
+  fetch-words                                 （開發用，會連網）重新產生 data/words/ 的內建詞語檔
   release  <X.Y.Z|patch|minor|major>          檢查 → 升版 → pkg → commit → push → tag → GitHub Release
            [--install] [-y | --yes]
 
@@ -117,6 +119,10 @@ fn dispatch(args: &[String]) -> Result {
         "version" => {
             opts.finish()?;
             version()
+        }
+        "fetch-words" => {
+            opts.finish()?;
+            fetch_words()
         }
         "release" => {
             let install = opts.flag("--install");
@@ -231,6 +237,12 @@ fn build(debug: bool) -> Result<PathBuf> {
         &root.join("data/bpmf/mcbopomofo-data.txt"),
         &resources.join("mcbopomofo-data.txt"),
     )?;
+    // 內建詞語檔（cargo xtask fetch-words 產生）放在詞庫旁的 words/。
+    let words = resources.join("words");
+    create_dir(&words)?;
+    for file in files_with_ext(&root.join("data/words"), "txt")? {
+        copy(&file, &words.join(file.file_name().unwrap()))?;
+    }
     // 隨附授權與第三方聲明（McBopomofo 詞庫為 MIT、UniFFI 為 MPL-2.0）。
     copy(&root.join("LICENSE"), &resources.join("LICENSE"))?;
     copy(&root.join("NOTICE"), &resources.join("NOTICE"))?;
@@ -1086,6 +1098,339 @@ fn current_version() -> Result<Version> {
     Version::parse(&cargo)
 }
 
+// ---------------------------------------------------------------- fetch-words
+
+/// OpenCC 固定在這個 commit，重新產生時資料才不會無聲改變。要更新就改這裡再執行 fetch-words。
+const OPENCC_COMMIT: &str = "f1b731286914cacc4cd0c3ce636feaa8f186929a";
+/// 上市、上櫃、興櫃公司基本資料的 OpenAPI 網址與公司簡稱欄位。
+const COMPANY_SOURCES: [(&str, &str); 3] = [
+    (
+        "https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
+        "公司簡稱",
+    ),
+    (
+        "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O",
+        "CompanyAbbreviation",
+    ),
+    (
+        "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_R",
+        "CompanyAbbreviation",
+    ),
+];
+/// 台灣常用的異體字（秘書、恒耀國際、晒衣服），OpenCC 列為簡體，但不當成簡體字擋掉。人工維護。
+const TW_COMMON_VARIANTS: [char; 14] = [
+    '秘', '恒', '晒', '霉', '洒', '虱', '肴', '痒', '凄', '栖', '炖', '昵', '咤', '庄',
+];
+/// TWPhrases 的鍵裡台灣也常用的詞（設備、項目、發送），不放進大陸用語拒收清單。人工維護；
+/// 拿不準的不放，避免大陸用語混進來。
+const TW_ALSO_USED: [&str; 43] = [
+    "保存",
+    "像素",
+    "公元",
+    "函數",
+    "分區",
+    "刷新",
+    "前列腺",
+    "卸載",
+    "參數",
+    "呼出",
+    "圖像",
+    "奔馳",
+    "字體",
+    "局部",
+    "局部性",
+    "屏蔽",
+    "性能",
+    "截取",
+    "拋出",
+    "持久性",
+    "掛斷",
+    "擴展",
+    "映射",
+    "查看",
+    "添加",
+    "溢出",
+    "登錄",
+    "發佈",
+    "發送",
+    "禁用",
+    "聯繫",
+    "聲明",
+    "自行車",
+    "萬象",
+    "觸摸",
+    "設備",
+    "註銷",
+    "調度",
+    "調製",
+    "通信",
+    "連接",
+    "項目",
+    "類型",
+];
+const OGDL: &str = "政府資料開放授權條款第 1 版 https://data.gov.tw/license";
+const APACHE: &str = "Apache-2.0（OpenCC，全文見 NOTICE）";
+
+/// 抓公司簡稱與 OpenCC 字典，產生 data/words/ 的四個檔，最後印出疑似污染的詞供人工檢查。
+fn fetch_words() -> Result {
+    let date = output(Command::new("date").arg("+%Y-%m-%d"))?;
+    let generated = "產生方式：cargo run -p xtask -- fetch-words（請勿手動編輯）";
+
+    let mut names = Vec::new();
+    for (url, key) in COMPANY_SOURCES {
+        names.extend(json_string_field(&curl(url)?, key)?);
+    }
+    let companies = company_names(names);
+
+    let tw_url = opencc_url("TWPhrases.txt");
+    let st_url = opencc_url("STCharacters.txt");
+    let variants_url = opencc_url("TWVariants.txt");
+    let tw_text = curl(&tw_url)?;
+    let tw = opencc_entries(&tw_text);
+    let simplified = simplified_chars(
+        &opencc_entries(&curl(&st_url)?),
+        &opencc_entries(&curl(&variants_url)?),
+    );
+    let mut phrases = tw_phrases(&tw);
+    let dropped: Vec<String> = phrases
+        .iter()
+        .filter(|w| has_any_char(w, &simplified))
+        .cloned()
+        .collect();
+    phrases.retain(|w| !dropped.contains(w));
+    let mainland = mainland_terms(&tw, &phrases);
+
+    let dir = root().join("data/words");
+    create_dir(&dir)?;
+    let company_urls: Vec<&str> = COMPANY_SOURCES.iter().map(|(url, _)| *url).collect();
+    let outputs = [
+        (
+            "tw-companies.txt",
+            vec![
+                "上市、上櫃、興櫃公司簡稱".to_string(),
+                format!("來源：{}", company_urls.join(" ")),
+                "提供機關：金融監督管理委員會證券期貨局（資料由臺灣證券交易所、證券櫃檯買賣中心提供）"
+                    .to_string(),
+                format!("授權：{OGDL}"),
+            ],
+            &companies,
+        ),
+        (
+            "tw-phrases.txt",
+            vec![
+                "台灣用語：擷取自 OpenCC TWPhrases.txt 每行的第一個值，已修改（去重排序、排除含簡體字的詞）".to_string(),
+                format!("來源：{tw_url}"),
+                format!("授權：{APACHE}"),
+            ],
+            &phrases,
+        ),
+        (
+            "mainland-terms.txt",
+            vec![
+                "大陸用語拒收清單：擷取自 OpenCC TWPhrases.txt 的鍵，已修改（排除列在同一行值裡、屬於台灣用語或 xtask 人工放行清單 TW_ALSO_USED 的詞）".to_string(),
+                format!("來源：{tw_url}"),
+                format!("授權：{APACHE}"),
+            ],
+            &mainland,
+        ),
+        (
+            "simplified-chars.txt",
+            vec![
+                "簡體專用字：擷取自 OpenCC STCharacters.txt 的鍵，已修改（排除出現在 STCharacters.txt 或 TWVariants.txt 值裡的字）"
+                    .to_string(),
+                format!(
+                    "已扣除台灣常用異體字：{}",
+                    TW_COMMON_VARIANTS.iter().collect::<String>()
+                ),
+                format!("來源：{st_url} {variants_url}"),
+                format!("授權：{APACHE}"),
+            ],
+            &simplified,
+        ),
+    ];
+    for (name, mut header, items) in outputs {
+        header.push(format!("抓取日期：{date}"));
+        header.push(generated.to_string());
+        write(&dir.join(name), &words_file(&header, items))?;
+        println!("✓ data/words/{name}：{} 筆", items.len());
+    }
+
+    println!("\n防污染檢查（請人工確認）：");
+    println!("- tw-phrases 含簡體字而排除：{dropped:?}");
+    println!(
+        "- tw-companies 落在拒收清單或含簡體字（保留）：{:?}",
+        suspicious(&companies, &mainland, &simplified)
+    );
+    Ok(())
+}
+
+fn curl(url: &str) -> Result<String> {
+    output(Command::new("curl").args(["-fsSL", url]))
+}
+
+fn opencc_url(file: &str) -> String {
+    format!(
+        "https://raw.githubusercontent.com/BYVoid/OpenCC/{OPENCC_COMMIT}/data/dictionary/{file}"
+    )
+}
+
+/// 一行一筆，檔頭每行加 `# `。
+fn words_file(header: &[String], items: &BTreeSet<String>) -> String {
+    let mut text = String::new();
+    for line in header {
+        text += &format!("# {line}\n");
+    }
+    for item in items {
+        text += &format!("{item}\n");
+    }
+    text
+}
+
+/// 取出 JSON 裡所有 `"key": "字串"` 的值。OpenAPI 回傳的是扁平物件陣列，不需要完整的 JSON 解析器。
+fn json_string_field(json: &str, key: &str) -> Result<Vec<String>> {
+    let needle = format!("\"{key}\"");
+    let mut values = Vec::new();
+    let mut rest = json;
+    while let Some(at) = rest.find(&needle) {
+        rest = rest[at + needle.len()..].trim_start();
+        let Some(after_colon) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let Some(body) = after_colon.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let mut value = String::new();
+        let mut chars = body.char_indices();
+        let end = loop {
+            match chars.next() {
+                None => return Err(format!("JSON 字串沒有結尾：{key}")),
+                Some((i, '"')) => break i,
+                Some((_, '\\')) => match chars.next().map(|(_, c)| c) {
+                    Some('n') => value.push('\n'),
+                    Some('t') => value.push('\t'),
+                    Some('r') => value.push('\r'),
+                    Some('b') => value.push('\u{8}'),
+                    Some('f') => value.push('\u{c}'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                        let code = u32::from_str_radix(&hex, 16)
+                            .map_err(|_| format!("JSON 的 \\u 跳脫錯誤：{hex}"))?;
+                        // 非 BMP 字以 surrogate pair 表示，後半段是緊接的另一個 \uXXXX。
+                        let code = if (0xD800..0xDC00).contains(&code) {
+                            let low: String = chars.by_ref().take(6).map(|(_, c)| c).collect();
+                            let low = low
+                                .strip_prefix("\\u")
+                                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                .ok_or("JSON 的 surrogate pair 不完整")?;
+                            0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                        } else {
+                            code
+                        };
+                        value.push(char::from_u32(code).ok_or("JSON 的 \\u 跳脫不是合法字元")?);
+                    }
+                    Some(c) => value.push(c),
+                    None => return Err(format!("JSON 字串沒有結尾：{key}")),
+                },
+                Some((_, c)) => value.push(c),
+            }
+        };
+        values.push(value);
+        rest = &body[end + 1..];
+    }
+    if values.is_empty() {
+        return Err(format!("JSON 裡找不到欄位 {key}"));
+    }
+    Ok(values)
+}
+
+/// 只取開頭連續的漢字，去掉市場標記（中租-KY、世紀*、倚天酷碁-創、大鵬科CLMX）；
+/// 剩不到 2 字的（純英數簡稱、F-再生）對輸入法沒用，略過。
+fn company_names(names: Vec<String>) -> BTreeSet<String> {
+    names
+        .iter()
+        .map(|n| {
+            n.trim()
+                .chars()
+                .take_while(|&c| is_han(c))
+                .collect::<String>()
+        })
+        .filter(|n| n.chars().count() >= 2)
+        .collect()
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// OpenCC 字典檔：`鍵<TAB>值 [值…]`，略過註解與空行。
+fn opencc_entries(text: &str) -> Vec<(&str, Vec<&str>)> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let (key, values) = l.split_once('\t')?;
+            Some((key.trim(), values.split_whitespace().collect()))
+        })
+        .collect()
+}
+
+/// TWPhrases 每行的第一個值是台灣用語；鍵等於值的保護性自對應（大數據）也一樣收。
+fn tw_phrases(entries: &[(&str, Vec<&str>)]) -> BTreeSet<String> {
+    entries
+        .iter()
+        .filter_map(|(_, values)| values.first().map(|v| v.to_string()))
+        .collect()
+}
+
+/// TWPhrases 的鍵是大陸用語。鍵若也列在該行的值裡（消息、打開、信號），表示台灣也用，不拒收；
+/// 屬於台灣用語或人工放行清單（`TW_ALSO_USED`）的同樣不拒收。
+fn mainland_terms(entries: &[(&str, Vec<&str>)], phrases: &BTreeSet<String>) -> BTreeSet<String> {
+    entries
+        .iter()
+        .filter(|(key, values)| {
+            !values.contains(key) && !phrases.contains(*key) && !TW_ALSO_USED.contains(key)
+        })
+        .map(|(key, _)| key.to_string())
+        .collect()
+}
+
+/// STCharacters 的鍵是簡體、值是繁體；鍵不曾出現在任何一行的值裡，才是簡體專用字。
+/// OpenCC 的繁體是舊字形（群→羣、床→牀），台灣標準字形要另外從 TWVariants 的值補進繁體集合；
+/// 台灣常用的異體字（`TW_COMMON_VARIANTS`）也扣除。
+fn simplified_chars(
+    st: &[(&str, Vec<&str>)],
+    tw_variants: &[(&str, Vec<&str>)],
+) -> BTreeSet<String> {
+    let traditional: BTreeSet<&str> = st
+        .iter()
+        .chain(tw_variants)
+        .flat_map(|(_, v)| v.iter().copied())
+        .collect();
+    st.iter()
+        .map(|(key, _)| *key)
+        .filter(|key| !traditional.contains(key))
+        .filter(|key| !key.chars().all(|c| TW_COMMON_VARIANTS.contains(&c)))
+        .map(str::to_string)
+        .collect()
+}
+
+fn has_any_char(word: &str, chars: &BTreeSet<String>) -> bool {
+    word.chars()
+        .any(|c| chars.contains(c.encode_utf8(&mut [0; 4]) as &str))
+}
+
+/// 落在拒收清單或含簡體字的詞。
+fn suspicious<'a>(
+    words: &'a BTreeSet<String>,
+    mainland: &BTreeSet<String>,
+    simplified: &BTreeSet<String>,
+) -> Vec<&'a str> {
+    words
+        .iter()
+        .filter(|w| mainland.contains(*w) || has_any_char(w, simplified))
+        .map(String::as_str)
+        .collect()
+}
+
 // ---------------------------------------------------------------- helpers
 
 /// 簡單的參數解析：旗標、`-m <值>` 與一個位置參數；結束時拒絕未使用的參數。
@@ -1422,5 +1767,94 @@ keychain: \"/k\"\nclass: \"genp\"\nattributes:\n    \"acct\"<blob>=\"hiime\"\n  
         assert!(out.contains("<string>0.1.0</string>"));
         assert!(plist_string(plist, "Missing").is_err());
         assert!(plist_string(plist, "LSBackgroundOnly").is_err());
+    }
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn json_string_field_reads_values_and_escapes() {
+        let json = r#"[
+{"公司代號":"1101","公司簡稱":"台泥","x":"y"},
+{"公司簡稱" : "A\"B\\\u53f0\ud842\udfb7"},
+{"公司名稱":"公司簡稱","公司簡稱":"亞泥"}
+]"#;
+        assert_eq!(
+            json_string_field(json, "公司簡稱").unwrap(),
+            ["台泥", "A\"B\\台𠮷", "亞泥"]
+        );
+        assert!(json_string_field(json, "沒有").is_err());
+    }
+
+    #[test]
+    fn company_names_keep_leading_han_only() {
+        let names = [
+            " 台泥 ",
+            "亞泥",
+            "台泥",
+            "",
+            "TSMC",
+            "F-再生",
+            "中租-KY",
+            "世紀*",
+            "倚天酷碁-創",
+            "大鵬科CLMX",
+            "宏-KY",
+        ];
+        let names = names.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            company_names(names),
+            set(&["中租", "世紀", "亞泥", "倚天酷碁", "台泥", "大鵬科"])
+        );
+    }
+
+    #[test]
+    fn mainland_terms_skip_manually_released_words() {
+        let entries = opencc_entries("設備\t裝置\n信息\t資訊\n短信\t簡訊\n");
+        assert_eq!(
+            mainland_terms(&entries, &BTreeSet::new()),
+            set(&["信息", "短信"])
+        );
+    }
+
+    #[test]
+    fn opencc_phrases_split_into_taiwan_and_mainland() {
+        let text =
+            "# header\n\n短信\t簡訊\n大數據\t大數據\n消息\t訊息 消息\n字段\t欄位\n簡訊\t訊息\n";
+        let entries = opencc_entries(text);
+        let phrases = tw_phrases(&entries);
+        assert_eq!(phrases, set(&["大數據", "欄位", "簡訊", "訊息"]));
+        // 大數據、消息列在自己那行的值裡；簡訊是另一行的台灣用語：都不拒收。
+        assert_eq!(mainland_terms(&entries, &phrases), set(&["字段", "短信"]));
+    }
+
+    #[test]
+    fn simplified_chars_are_keys_never_used_as_values() {
+        let st = opencc_entries("软\t軟\n干\t幹 乾 干\n发\t發 髮\n台\t臺 檯 台 颱\n群\t羣\n");
+        let tw_variants = opencc_entries("羣\t群\n");
+        assert_eq!(simplified_chars(&st, &tw_variants), set(&["发", "软"]));
+    }
+
+    #[test]
+    fn simplified_chars_skip_common_taiwan_variants() {
+        let st = opencc_entries("秘\t祕\n恒\t恆\n咤\t吒\n庄\t莊\n软\t軟\n");
+        assert_eq!(simplified_chars(&st, &[]), set(&["软"]));
+    }
+
+    #[test]
+    fn suspicious_words_hit_mainland_or_simplified() {
+        let words = set(&["台泥", "软體", "短信", "簡訊"]);
+        let hits = suspicious(&words, &set(&["短信"]), &set(&["软"]));
+        assert_eq!(hits, ["短信", "软體"]);
+    }
+
+    #[test]
+    fn words_file_writes_header_then_one_item_per_line() {
+        let header = ["來源：x".to_string(), "授權：y".to_string()];
+        assert_eq!(
+            words_file(&header, &set(&["乙", "甲"])),
+            "# 來源：x\n# 授權：y\n乙\n甲\n"
+        );
     }
 }

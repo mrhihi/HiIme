@@ -42,7 +42,8 @@ final class SettingsModel: ObservableObject {
                                 profiles: [], ime: [], apps: [],
                                 correction: CorrectionSettings(enabled: false, useAi: true,
                                                                autoLearned: false, autoRules: []),
-                                inlineApps: [])
+                                inlineApps: [],
+                                words: WordSettings(includeBuiltin: true, file: ""))
             loadError = "設定檔無法讀取，請先修正 \(hiimeConfigPath)：\n\(errorMessage(error))"
         }
         let drafts = settings.profiles.map { ProfileDraft(profile: $0) }
@@ -189,7 +190,7 @@ private func trimmedLines(_ lines: [String]) -> [String] {
 
 /// 左側欄的頁面。
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, correction, ai, bindings, privacy, learning, display
+    case general, correction, words, ai, bindings, privacy, learning, display
 
     var id: String { rawValue }
 
@@ -197,6 +198,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .general: return "字根表"
         case .correction: return "錯字修正"
+        case .words: return "詞語"
         case .ai: return "AI Profile"
         case .bindings: return "AI 綁定"
         case .privacy: return "隱私"
@@ -209,6 +211,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .general: return "character.book.closed"
         case .correction: return "text.badge.checkmark"
+        case .words: return "text.book.closed"
         case .ai: return "sparkles"
         case .bindings: return "link"
         case .privacy: return "hand.raised"
@@ -262,6 +265,7 @@ struct SettingsView: View {
         switch page {
         case .general: GeneralPage(model: model)
         case .correction: CorrectionPage(model: model)
+        case .words: WordsPage(model: model)
         case .ai: AiPage(model: model)
         case .bindings: BindingsPage(model: model)
         case .privacy: PrivacyPage(model: model)
@@ -588,6 +592,133 @@ private struct RuleRow: View {
     /// 兩邊都空時存成空字串（儲存時略過），否則存成「錯的→對的」。
     private func compose(_ from: String, _ to: String) -> String {
         from.isEmpty && to.isEmpty ? "" : "\(from)→\(to)"
+    }
+}
+
+// MARK: 詞語
+
+/// 注音詞庫路徑：設定 App 在 HiIme.app/Contents/Applications/ 裡，詞庫在 HiIme.app/Contents/Resources/，
+/// 內建詞語與拒收清單在它旁邊的 words/。
+private let dictPath = Bundle.main.bundleURL
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .appendingPathComponent("Resources/mcbopomofo-data.txt").path
+
+/// 略過的詞：「略過 3 個：短信（大陸用語）、软件（含簡體字「软」）…」。
+private func skippedText(_ count: UInt64, _ examples: [SkippedWord]) -> String {
+    let list = examples.map { "\($0.word)（\($0.reason)）" }.joined(separator: "、")
+    return "略過 \(count) 個：\(list)\(UInt64(examples.count) < count ? "…" : "")"
+}
+
+private struct WordsPage: View {
+    @ObservedObject var model: SettingsModel
+    /// 詞數統計：打開頁面、匯入與重新載入後重讀。
+    @State private var stats: WordStats?
+    @State private var status = ""
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("使用內建詞語", isOn: $model.settings.words.includeBuiltin)
+                if let s = stats {
+                    LabeledContent("詞數", value: "\(s.builtin) 個")
+                }
+            } header: {
+                Text("內建詞語")
+            } footer: {
+                Note("上市、上櫃、興櫃公司簡稱（證交所、櫃買中心開放資料）與 OpenCC 的台灣用語。內建詞只出現在注音候選中，不改變預設組字；錯字修正把它們當成認得的詞，建議預測也會用到。按「儲存」後生效。")
+            }
+            Section {
+                if let s = stats {
+                    LabeledContent("詞數", value: "\(s.user) 個")
+                    if s.skipped > 0 {
+                        Note(skippedText(s.skipped, s.skippedExamples))
+                    }
+                    LabeledContent("位置") {
+                        Text(s.path)
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                HStack {
+                    Button {
+                        importFile()
+                    } label: {
+                        Label("匯入檔案…", systemImage: "square.and.arrow.down")
+                    }
+                    Button("在 Finder 中顯示") { reveal() }
+                        .disabled(stats == nil)
+                    Button("重新載入") {
+                        status = reload() ?? "已通知輸入法重新載入詞語檔。"
+                        refresh()
+                    }
+                }
+                if !status.isEmpty {
+                    Note(status)
+                }
+            } header: {
+                Text("使用者詞語")
+            } footer: {
+                Note("文字檔（UTF-8），一行一個詞，# 開頭是註解。詞後面可以空一格接讀音，音節以 - 連接，例如「台泥 ㄊㄞˊ-ㄋㄧˊ」；沒寫讀音時由單字讀音推導。大陸用語與含簡體字的詞會略過。自己的詞會參與注音組字，也用在錯字修正與建議預測。直接編輯檔案後按「重新載入」；匯入會自動重新載入。重新載入只套用已儲存的設定。")
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { refresh() }
+    }
+
+    private func refresh() {
+        do {
+            stats = try wordStats(configPath: hiimeConfigPath, dictPath: dictPath)
+        } catch {
+            stats = nil
+            status = errorMessage(error)
+        }
+    }
+
+    /// 請輸入法重新載入；回傳錯誤訊息，成功（或輸入法沒在執行）時是 nil。
+    private func reload() -> String? {
+        do {
+            return try remoteReload(configPath: hiimeConfigPath).map { "重新載入時發生錯誤：\($0)" }
+        } catch {
+            return "沒辦法通知輸入法重新載入：\(errorMessage(error))"
+        }
+    }
+
+    /// 選一個文字檔，過濾後把還沒有的詞加進使用者詞語檔，再請輸入法重新載入。立即生效，不等「儲存」。
+    private func importFile() {
+        let panel = NSOpenPanel()
+        panel.title = "匯入詞語檔"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.text]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let r = try importWords(configPath: hiimeConfigPath, dictPath: dictPath, srcPath: url.path)
+            var lines = ["新增 \(r.added) 個、已有 \(r.existing) 個。"]
+            if r.skipped > 0 {
+                lines.append(skippedText(r.skipped, r.skippedExamples))
+            }
+            if let error = reload() {
+                lines.append(error)
+            }
+            status = lines.joined(separator: "\n")
+        } catch {
+            status = errorMessage(error)
+        }
+        refresh()
+    }
+
+    /// 檔案還不存在時先建立空檔，Finder 才選得到。
+    private func reveal() {
+        guard let path = stats?.path else { return }
+        let url = URL(fileURLWithPath: path)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: path) {
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            fm.createFile(atPath: path, contents: nil)
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 }
 
