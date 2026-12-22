@@ -73,7 +73,7 @@ impl Words {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Display {
-    /// 這些 App（bundle id）在游標不在最後時，於組字文字的游標處放「│」：
+    /// 這些 App（bundle id）在游標不在最後時，於組字文字的游標處放「|」：
     /// 終端機不畫組字文字的樣式，也不畫組字中的游標。
     pub inline_apps: Vec<String>,
 }

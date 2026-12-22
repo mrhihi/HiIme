@@ -101,8 +101,9 @@ Table mode uses `.cin` tables that you import (none are bundled). You can import
   - in table mode, Control+Shift+Space switches to the next table in list order;
   - when you switch tables or enter table mode, the first character of the table's name briefly appears next to the cursor (the menu bar icon is always "碼", because macOS does not allow changing it at runtime);
   - the last table you chose is used the next time you enter table mode.
+- When the keystrokes reach the table's maximum code length and match nothing, they turn red and the candidate window shows "沒有這個字" (no such character) in red. In apps that ignore input method text colors, such as terminals, look at the candidate window.
 - Phrase composition ("整段組字"): toggled per table in Preferences → 字根表 (off by default). When on, chosen characters stay in the composing area and are sent with Enter, as in Bopomofo:
-  - ← → move the cursor and you insert at the cursor; Space or ↓ re-picks the character before the cursor (it is highlighted); Enter picks the first candidate while re-picking;
+  - ← → move the cursor and you insert at the cursor; Space or ↓ re-picks the character before the cursor (highlighted while re-picking); Enter picks the first candidate while re-picking;
   - while the composing area has text, characters the table does not have (punctuation, letters, digits) go into it as they are;
   - Backspace deletes keystrokes first, then characters; Esc clears keystrokes first, then the whole area;
   - switching windows sends the composed characters (not pending keystrokes).

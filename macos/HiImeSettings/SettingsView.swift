@@ -1079,7 +1079,7 @@ private struct DisplayPage: View {
             } header: {
                 Text("在組字文字中標示游標的 App")
             } footer: {
-                Note("終端機不畫組字中的游標；這些 App 在游標不在最後時，於組字文字的游標處放「│」（只顯示，不會送出）。")
+                Note("終端機不畫組字中的游標；這些 App 在游標不在最後時，於組字文字的游標處放「|」（只顯示，不會送出）。")
             }
         }
         .formStyle(.grouped)

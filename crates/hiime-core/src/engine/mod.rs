@@ -141,9 +141,13 @@ pub trait Engine: Send {
         "123456789".to_string()
     }
 
-    /// preedit 中要特別標示的字（字元位置與長度）：例如游標不在最後時 ↓ 會改選的字。
-    /// 有些 App（終端機）不在組字文字中畫游標，靠這個讓使用者知道游標在哪。
+    /// preedit 中要特別標示的字（字元位置與長度）：例如正在改選的字。
     fn focus(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// preedit 中已達最長碼長卻查不到字的字根（字元位置與長度）；外殼用紅色提示打錯了。
+    fn dead_code(&self) -> Option<(usize, usize)> {
         None
     }
 

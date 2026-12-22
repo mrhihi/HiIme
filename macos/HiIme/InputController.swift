@@ -152,6 +152,10 @@ final class InputController: IMKInputController {
     /// 短暫提示：模式無法使用的原因（例如字根表沒設定）、循環切換後的字根表名稱。
     private static let hintPanel = FloatingPanel()
     private static var hintHide: DispatchWorkItem?
+    /// 一般 App 組字中的垂直游標。
+    private static let caretOverlay = CaretOverlay()
+    /// 稍後重查垂直游標位置的工作。
+    private static var caretRecheck: DispatchWorkItem?
     /// 候選窗的選字鍵（字根表是 `%selkey`，注音是 1–9），每頁的數量跟著它。
     private var selectKeys = "123456789"
     private var pageSize: Int { max(selectKeys.count, 1) }
@@ -168,13 +172,15 @@ final class InputController: IMKInputController {
     private var fixSelected = -1
     /// 自動改過的字（Esc 復原）。
     private var autoMarks: [ImeAutoMark] = []
-    /// preedit 中要特別標示的字（↓ 會改選的字），長度 0 表示沒有。
+    /// preedit 中要特別標示的字（正在改選的字），長度 0 表示沒有。
     private var focus = NSRange(location: 0, length: 0)
+    /// preedit 中打滿了卻查不到字的字根，長度 0 表示沒有。
+    private var deadCode = NSRange(location: 0, length: 0)
     /// preedit 中的游標（UTF-16）。
     private var cursor = 0
-    /// 目前的 App 在組字文字的游標處放「│」（終端機，見設定的 inline_apps）。
+    /// 目前的 App 在組字文字的游標處放「|」（終端機，見設定的 inline_apps）。
     private var inline = false
-    /// 目前交給 App 的組字文字（含游標標示「│」）；空表示沒有。
+    /// 目前交給 App 的組字文字（含游標標示「|」）；空表示沒有。
     private var shownMarked = ""
     /// 上次告訴核心的安全輸入狀態。
     private var secure = false
@@ -363,6 +369,7 @@ final class InputController: IMKInputController {
             // 送出的文字取代組字文字。
             client.insertText(r.commit, replacementRange: Self.notFound)
             shownMarked = ""
+            hideCaret()
         }
         inline = r.inline
         suggestions = r.suggestions
@@ -373,6 +380,7 @@ final class InputController: IMKInputController {
         // 沒被吃的鍵不改組字狀態（例如組字中按 Tab）。
         if r.consumed {
             focus = NSRange(location: Int(r.focusStartUtf16), length: Int(r.focusLenUtf16))
+            deadCode = NSRange(location: Int(r.deadStartUtf16), length: Int(r.deadLenUtf16))
             preedit = r.preedit
             cursor = Int(r.cursorUtf16)
             if r.candidates != candidates {
@@ -389,6 +397,7 @@ final class InputController: IMKInputController {
     /// 依目前狀態把組字文字交給 App。標示游標（`inline`）時，用 `inlineText` 的文字；
     /// 否則用 `preedit` 加上樣式。兩者都是空的而 App 也沒有組字文字時不呼叫。
     private func render(_ client: IMKTextInput) {
+        defer { updateCaret(client) }
         if inline {
             let (text, at) = inlineText()
             if text.isEmpty, shownMarked.isEmpty { return }
@@ -403,27 +412,32 @@ final class InputController: IMKInputController {
         shownMarked = preedit
     }
 
-    /// 終端機不畫組字中的游標：游標不在最後（移動、改字中）時，在游標處放「│」。
+    /// 終端機不畫組字中的游標：游標不在最後（移動、改字中）時，在游標處放「|」。
+    /// 不用製表符號「│」：HiGhostty 的組字文字會把它畫成空白。
     /// 回傳文字與游標位置（UTF-16）；送出的文字不受影響。
     private func inlineText() -> (String, Int) {
         let base = preedit as NSString
         if cursor < base.length {
-            return (base.substring(to: cursor) + "│" + base.substring(from: cursor), cursor)
+            return (base.substring(to: cursor) + "|" + base.substring(from: cursor), cursor)
         }
         return (preedit, cursor)
     }
 
-    /// 組字用細底線；↓ 會改選的字（`focus`）加上選取色背景；錯字修正標示的範圍改用紅色粗底線。
+    /// 組字用粗底線，才看得出還沒送出；正在改選的字（`focus`）加上選取色背景，底線用強調色；錯字修正標示的範圍底線用紅色；
+    /// 打滿了卻查不到字的字根用紅字（App 不一定採用字色，候選窗另有一行提示）。
     private func setMarkedText(_ text: String, cursor: Int, marks: [ImeMark] = [], client: IMKTextInput) {
         let marked = NSMutableAttributedString(string: text, attributes: [
-            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .underlineStyle: NSUnderlineStyle.thick.rawValue,
         ])
         let length = (text as NSString).length
         if focus.length > 0, focus.location + focus.length <= length {
             marked.addAttributes([
                 .backgroundColor: NSColor.selectedTextBackgroundColor,
-                .underlineStyle: NSUnderlineStyle.thick.rawValue,
+                .underlineColor: NSColor.controlAccentColor,
             ], range: focus)
+        }
+        if deadCode.length > 0, deadCode.location + deadCode.length <= length {
+            marked.addAttribute(.foregroundColor, value: NSColor.systemRed, range: deadCode)
         }
         let ranges = marks.flatMap { m -> [(UInt32, UInt32)] in
             m.altTo.isEmpty ? [(m.startUtf16, m.lenUtf16)]
@@ -517,16 +531,56 @@ final class InputController: IMKInputController {
         return out
     }
 
+    /// 打滿了卻查不到字的字根：「ＩＸＪＪ　沒有這個字」。
+    private func deadCodeLine() -> NSAttributedString {
+        let text = preedit as NSString
+        let keys = deadCode.location + deadCode.length <= text.length ? text.substring(with: deadCode) : ""
+        return NSAttributedString(string: "\(keys)　沒有這個字", attributes: [
+            .font: NSFont.systemFont(ofSize: 15), .foregroundColor: NSColor.systemRed,
+        ])
+    }
+
     // MARK: 面板
 
-    private func caretRect(_ client: IMKTextInput) -> NSRect {
+    /// 組字文字第 `index` 個字（UTF-16）的行高矩形（螢幕座標）。
+    private func caretRect(_ client: IMKTextInput, at index: Int = 0) -> NSRect {
         var rect = NSRect.zero
-        client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+        client.attributes(forCharacterIndex: index, lineHeightRectangle: &rect)
         return rect
     }
 
-    /// 候選窗由上而下：自動改過的字（有時）、錯字修正（有標示時）、候選字（一頁，←→ 翻頁）、
-    /// 關聯字詞的下拉清單（⌥N 或滑鼠帶入）。沒有內容的部分不顯示，都沒有就收起。
+    /// 一般 App 的游標不在組字文字最後時，在游標處畫垂直游標；其他情況收起。
+    private func updateCaret(_ client: IMKTextInput) {
+        Self.caretRecheck?.cancel()
+        guard !inline, cursor < (preedit as NSString).length else {
+            hideCaret()
+            return
+        }
+        placeCaret(client)
+        // 有些 App 晚一點才排好版，剛交出組字文字時查到的是舊位置，稍後再查一次。
+        let recheck = DispatchWorkItem { [weak self] in self?.placeCaret(client) }
+        Self.caretRecheck = recheck
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: recheck)
+    }
+
+    /// App 不回報位置，或每個字都回報同一個位置時不畫，避免畫在錯的地方。
+    private func placeCaret(_ client: IMKTextInput) {
+        let rect = caretRect(client, at: cursor)
+        guard rect.height > 0, cursor == 0 || rect.origin != caretRect(client).origin else {
+            log.debug("垂直游標不畫：App 沒有回報逐字位置")
+            Self.caretOverlay.hide()
+            return
+        }
+        Self.caretOverlay.show(at: rect)
+    }
+
+    private func hideCaret() {
+        Self.caretRecheck?.cancel()
+        Self.caretOverlay.hide()
+    }
+
+    /// 候選窗由上而下：自動改過的字（有時）、錯字修正（有標示時）、候選字（一頁，←→ 翻頁）
+    /// 或查不到字的提示、關聯字詞的下拉清單（⌥N 或滑鼠帶入）。沒有內容的部分不顯示，都沒有就收起。
     private func showPanel(_ client: IMKTextInput) {
         var lines: [NSAttributedString] = []
         if !autoMarks.isEmpty {
@@ -537,6 +591,8 @@ final class InputController: IMKInputController {
         }
         if !candidates.isEmpty {
             lines.append(candidateLine())
+        } else if deadCode.length > 0 {
+            lines.append(deadCodeLine())
         }
         guard !lines.isEmpty || !suggestions.isEmpty else {
             Self.candidatePanel.hide()
@@ -590,6 +646,7 @@ final class InputController: IMKInputController {
     private func hidePanels() {
         Self.candidatePanel.hide()
         Self.hintPanel.hide()
+        hideCaret()
     }
 
     private func showUnavailableHint(_ client: IMKTextInput) {
@@ -739,6 +796,7 @@ final class InputController: IMKInputController {
         fixSelected = -1
         autoMarks = []
         focus = NSRange(location: 0, length: 0)
+        deadCode = NSRange(location: 0, length: 0)
         hidePanels()
     }
 

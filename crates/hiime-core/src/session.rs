@@ -122,9 +122,11 @@ pub struct SessionResponse {
     pub fix_selected: Option<usize>,
     /// preedit 中要特別標示的字（字元位置、長度），見 [`Engine::focus`]。
     pub focus: Option<(usize, usize)>,
+    /// 打滿了卻查不到字的字根（字元位置、長度），見 [`Engine::dead_code`]。
+    pub dead_code: Option<(usize, usize)>,
     /// 候選窗的選字鍵，見 [`Engine::select_keys`]。
     pub select_keys: String,
-    /// 目前的 App 在 `[display] inline_apps` 中：游標不在最後時，外殼在組字文字的游標處放「│」。
+    /// 目前的 App 在 `[display] inline_apps` 中：游標不在最後時，外殼在組字文字的游標處放「|」。
     pub inline: bool,
 }
 
@@ -1371,6 +1373,7 @@ impl Session {
             marks: self.marks(),
             fix_selected: self.fix_selected,
             focus: self.engine.focus(),
+            dead_code: self.engine.dead_code(),
             select_keys: self.engine.select_keys(),
             inline: self.config.display.inline_apps.contains(&self.app),
         }
@@ -2704,12 +2707,24 @@ mod tests {
         let r = type_keys(&mut s, "a c ");
         assert_eq!(r.select_keys, "123");
         assert_eq!(r.focus, None);
-        let r = s.handle_key(Key::Left, NONE);
+        assert_eq!(s.handle_key(Key::Left, NONE).focus, None);
+        let r = s.handle_key(Key::Down, NONE);
         assert_eq!(r.focus, Some((0, 1)));
         assert_eq!(session().handle_key(Key::Tab, NONE).focus, None);
         assert!(!r.inline);
         s.set_app("com.apple.Terminal", false);
         assert!(s.handle_key(Key::Left, NONE).inline, "預設名單中的終端機");
+    }
+
+    #[test]
+    fn response_carries_dead_code() {
+        let engine = CinEngine::new(CinTable::parse(TOY).unwrap()).buffered(true);
+        let mut s = Session::new(Box::new(engine), "cin", Config::default(), None);
+        // 打到最長碼長為止（多的鍵忽略）。
+        let r = type_keys(&mut s, "a dddddd");
+        let len = r.engine.preedit.chars().count() - 1;
+        assert_eq!(r.dead_code, Some((1, len)));
+        assert_eq!(s.handle_key(Key::Backspace, NONE).dead_code, None);
     }
 
     // ---- 錯字修正 ----

@@ -98,13 +98,15 @@ pub struct ImeResponse {
     pub auto: Vec<ImeAutoMark>,
     /// Tab 選到的修正：依序攤開 `marks` 的每個修正與它的另一個選擇（有的話）後的索引；-1 表示還沒選。
     pub fix_selected: i32,
-    /// preedit 中要特別標示的字（UTF-16 範圍，長度 0 表示沒有）：游標不在最後時 ↓ 會改選的字，
-    /// 給不在組字文字中畫游標的 App（例如終端機）看。
+    /// preedit 中要特別標示的字（UTF-16 範圍，長度 0 表示沒有）：正在改選的字。
     pub focus_start_utf16: u32,
     pub focus_len_utf16: u32,
+    /// preedit 中打滿了卻查不到字的字根（UTF-16 範圍，長度 0 表示沒有）；外殼用紅色提示。
+    pub dead_start_utf16: u32,
+    pub dead_len_utf16: u32,
     /// 候選窗的選字鍵，依序對應候選清單開頭（字根表是 `%selkey`，注音是 1–9）。
     pub select_keys: String,
-    /// 目前的 App 在 `[display] inline_apps` 中：游標不在最後時，在組字文字的游標處放「│」。
+    /// 目前的 App 在 `[display] inline_apps` 中：游標不在最後時，在組字文字的游標處放「|」。
     pub inline: bool,
 }
 
@@ -1086,7 +1088,7 @@ pub struct Settings {
     /// App bundle id → profile 名稱，優先於輸入法綁定。
     pub apps: Vec<AppBinding>,
     pub correction: CorrectionSettings,
-    /// 這些 App（bundle id）在組字文字的游標處放「│」（終端機不畫組字中的游標）。
+    /// 這些 App（bundle id）在組字文字的游標處放「|」（終端機不畫組字中的游標）。
     pub inline_apps: Vec<String>,
     pub words: WordSettings,
 }
@@ -1564,19 +1566,23 @@ impl From<SessionResponse> for ImeResponse {
                 }
             })
             .collect();
-        let (focus_start_utf16, focus_len_utf16) = match r.focus {
+        let optional_range = |range: Option<(usize, usize)>| match range {
             Some((start, len)) => {
                 let s = utf16_cursor(&r.engine.preedit, start);
                 (s, utf16_cursor(&r.engine.preedit, start + len) - s)
             }
             None => (0, 0),
         };
+        let (focus_start_utf16, focus_len_utf16) = optional_range(r.focus);
+        let (dead_start_utf16, dead_len_utf16) = optional_range(r.dead_code);
         Self {
             marks,
             auto,
             fix_selected: r.fix_selected.map_or(-1, |i| i as i32),
             focus_start_utf16,
             focus_len_utf16,
+            dead_start_utf16,
+            dead_len_utf16,
             select_keys: r.select_keys,
             inline: r.inline,
             consumed: r.engine.consumed,
@@ -2065,17 +2071,19 @@ mod tests {
     }
 
     #[test]
-    fn focus_is_converted_to_utf16() {
+    fn focus_and_dead_code_are_converted_to_utf16() {
         let r = ImeResponse::from(SessionResponse {
             engine: hiime_core::engine::EngineResponse {
                 preedit: "😀日木".into(),
                 ..Default::default()
             },
             focus: Some((1, 1)),
+            dead_code: Some((1, 2)),
             select_keys: "0123".into(),
             ..Default::default()
         });
         assert_eq!((r.focus_start_utf16, r.focus_len_utf16), (2, 1));
+        assert_eq!((r.dead_start_utf16, r.dead_len_utf16), (2, 2));
         assert_eq!(r.select_keys, "0123");
         assert_eq!(
             ImeResponse::from(SessionResponse::default()).focus_len_utf16,

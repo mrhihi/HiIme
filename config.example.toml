@@ -34,7 +34,7 @@ auto_learned = false         # 學到的常修正錯字在情境吻合、套用 
 #                            # 內建詞只出現在注音候選，不改變預設組字，使用者詞語則會直接組出來
 # file = "words.txt"         # 使用者詞語檔，相對路徑相對於設定檔所在目錄；也可用絕對路徑或 ~/ 開頭（預設 words.txt，不存在時當空的）
 
-# 這些 App 在組字文字的游標處放「│」（終端機不畫組字中的游標，移動游標改字時才看得到位置）。
+# 這些 App 在組字文字的游標處放「|」（終端機不畫組字中的游標，移動游標改字時才看得到位置）。
 # 不寫時用內建的常見終端機清單。
 # [display]
 # inline_apps = ["com.apple.Terminal", "com.mitchellh.ghostty", "net.mrhihi.highostty"]

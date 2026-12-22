@@ -536,17 +536,26 @@ impl Engine for CinEngine {
         }
     }
 
-    /// 整段組字、沒有碼時，游標不在最後或正在改選：標示 ↓ 會改選（或正在改選）的字。
+    /// 整段組字改選中：標示正在改選的字。
     fn focus(&self) -> Option<(usize, usize)> {
-        if !self.code.is_empty() || self.buffer.is_empty() {
-            return None;
-        }
-        if self.cursor == self.buffer.len() && !self.reselect {
+        if !self.reselect {
             return None;
         }
         let target = self.reselect_target();
         let start = Self::text(&self.buffer[..target]).chars().count();
         Some((start, self.buffer[target].text.chars().count()))
+    }
+
+    /// 還沒打滿時查不到字不算，可能只是還沒打完。
+    fn dead_code(&self) -> Option<(usize, usize)> {
+        if self.code.is_empty()
+            || !self.candidates.is_empty()
+            || self.code.chars().count() < self.table.max_code_len
+        {
+            return None;
+        }
+        let start = Self::text(&self.buffer[..self.cursor]).chars().count();
+        Some((start, self.code_display().chars().count()))
     }
 
     fn fix_slots(&self) -> Vec<FixSlot> {
@@ -735,6 +744,35 @@ mod tests {
     }
 
     #[test]
+    fn dead_code_needs_full_length_and_no_candidates() {
+        let mut e = CinEngine::new(toy());
+        assert_eq!(e.dead_code(), None);
+        type_keys(&mut e, "dd");
+        assert_eq!(e.dead_code(), None, "還沒打滿");
+        type_keys(&mut e, "d");
+        assert_eq!(e.dead_code(), Some((0, 3)));
+        type_keys(&mut e, "a");
+        assert_eq!(e.dead_code(), Some((0, 3)), "多打的鍵忽略，仍要提示");
+        e.handle_key(Key::Backspace);
+        assert_eq!(e.dead_code(), None);
+        type_keys(&mut e, "d");
+        e.handle_key(Key::Esc);
+        assert_eq!(e.dead_code(), None);
+        type_keys(&mut e, "abc");
+        assert_eq!(e.dead_code(), None, "滿碼但有字");
+    }
+
+    #[test]
+    fn dead_code_range_uses_displayed_names() {
+        let mut table = toy();
+        table.keynames.insert('d', "丁丁".into());
+        let mut e = CinEngine::new(table);
+        let r = type_keys(&mut e, "abd");
+        assert_eq!(r.preedit, "甲乙丁丁");
+        assert_eq!(e.dead_code(), Some((0, 4)));
+    }
+
+    #[test]
     fn unconsumed_keys_are_reported() {
         let mut e = CinEngine::new(toy());
         for key in [
@@ -843,7 +881,11 @@ mod tests {
         type_keys(&mut e, "ab a ");
         assert_eq!(e.focus(), None, "游標在最後時不標示");
         e.handle_key(Key::Left);
-        assert_eq!(e.focus(), Some((0, 1)), "標示 ↓ 會改選的字（游標前）");
+        assert_eq!(e.focus(), None, "只移動游標不標示");
+        e.handle_key(Key::Down);
+        assert_eq!(e.focus(), Some((0, 1)), "標示正在改選的字（游標前）");
+        e.handle_key(Key::Esc);
+        assert_eq!(e.focus(), None, "取消改選後不標示");
         type_keys(&mut e, "c");
         assert_eq!(e.focus(), None, "有碼時不標示");
         e.handle_key(Key::Esc);
@@ -854,6 +896,18 @@ mod tests {
         assert_eq!(r.preedit, "果日", "改選中 Enter 選第一個");
         assert!(r.commit.is_empty());
         assert_eq!(e.focus(), None);
+    }
+
+    #[test]
+    fn buffered_dead_code_covers_only_the_code() {
+        let mut e = buffered();
+        type_keys(&mut e, "a c ");
+        e.handle_key(Key::Left);
+        let r = type_keys(&mut e, "abd");
+        assert_eq!(r.preedit, "日甲乙丁木");
+        assert_eq!(e.dead_code(), Some((1, 3)));
+        e.handle_key(Key::Esc);
+        assert_eq!(e.dead_code(), None);
     }
 
     #[test]
