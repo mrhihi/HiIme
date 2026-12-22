@@ -1,4 +1,4 @@
-// IMK controller：把按鍵轉給 Rust 核心（hiime_ffi），依回應更新組字與候選窗（含 AI 建議行）。
+// IMK controller：把按鍵轉給 Rust 核心（hiime_ffi），依回應更新組字與候選窗（含關聯字詞的下拉清單）。
 // IMK 一律在主執行緒呼叫這裡；ImeSession 也只在主執行緒使用。
 
 import Carbon
@@ -72,7 +72,7 @@ enum Sessions {
         }
     }
 
-    /// 注音詞庫；字根表也用它取錯字修正的詞語。
+    /// 注音詞庫；字根表也用它取關聯字詞與錯字修正的詞語。
     private static let dictPath = Bundle.main.path(forResource: "mcbopomofo-data", ofType: "txt")
 
     private static func create(_ mode: Mode) throws -> ImeSession {
@@ -84,7 +84,7 @@ enum Sessions {
             }
             return try ImeSession.newBopomofo(dictPath: dict, configPath: configPath, listener: listener)
         case .cin:
-            // 沒有詞庫時核心只是不用詞庫的詞語修正，打字照常。
+            // 沒有詞庫時核心只是沒有詞庫的關聯字詞與詞語修正，打字照常。
             return try ImeSession.newCin(configPath: configPath,
                                          dictPath: dictPath ?? "",
                                          tableId: UserDefaults.standard.string(forKey: activeTableKey),
@@ -147,7 +147,7 @@ final class InputController: IMKInputController {
     static weak var active: InputController?
 
     // 同一時間只有一個 client 在打字，面板全行程共用。
-    /// 候選窗：錯字修正、候選字、AI 建議各一行，有內容的行才顯示。
+    /// 候選窗：上面是錯字修正與候選字，下面是關聯字詞的下拉清單，有內容的部分才顯示。
     private static let candidatePanel = FloatingPanel()
     /// 短暫提示：模式無法使用的原因（例如字根表沒設定）、循環切換後的字根表名稱。
     private static let hintPanel = FloatingPanel()
@@ -160,9 +160,8 @@ final class InputController: IMKInputController {
     private var preedit = ""
     private var candidates: [String] = []
     private var page = 0
-    private var suggestions: [[String]] = []
-    /// 和 `suggestions` 同順序：是否為本機候選（學習紀錄或詞語檔的補完）。
-    private var suggestionLocal: [Bool] = []
+    /// 關聯字詞清單，第 N 個用 ⌥N 或滑鼠帶入。
+    private var suggestions: [ImeSuggestion] = []
     /// 組字區中標示的錯字修正（preedit 的 UTF-16 範圍）。
     private var marks: [ImeMark] = []
     /// Tab 選到的修正（攤開每個修正與它的另一個選擇後的索引），-1 表示還沒選。
@@ -247,8 +246,20 @@ final class InputController: IMKInputController {
            let n = selectKeys.firstIndex(of: c) {
             key = .select(index: UInt32(page * pageSize + selectKeys.distance(from: selectKeys.startIndex, to: n)))
         }
-        // 組字區是空的（即將開始組字或直接送字）時，讀 App 中游標前的文字當 AI 的上下文；
-        // 組字中不重讀，核心沿用上次的值並接上送出的文字。安全輸入不讀。
+        return send(key, shift: shift, option: option, session: session, client: client)
+    }
+
+    /// 用滑鼠點了清單的第 `index` 列：等同按 ⌥N。
+    private func pickSuggestion(_ index: Int) {
+        guard let session, let client = client() else { return }
+        ensureAppOwner(client)
+        _ = send(.char(text: String(index + 1)), shift: false, option: true, session: session, client: client)
+    }
+
+    /// 把按鍵交給核心並套用回應，回傳核心是否處理了這個鍵。呼叫前要先 `ensureAppOwner`。
+    private func send(_ key: ImeKey, shift: Bool, option: Bool, session: ImeSession, client: IMKTextInput) -> Bool {
+        // 組字區是空的（即將開始組字或直接送字）時，讀 App 中游標前的文字當上下文，核心也靠它判斷
+        // 游標有沒有移走；組字中不重讀，核心沿用上次的值並接上送出的文字。安全輸入不讀。
         if preedit.isEmpty {
             let text = secure ? nil : textBefore(client)
             log.debug("游標前文：\(text.map { "\(($0 as NSString).length) UTF-16" } ?? "讀不到", privacy: .public)")
@@ -258,7 +269,7 @@ final class InputController: IMKInputController {
         let r = session.handleKey(key: key, shift: shift, option: option)
         log.debug("""
             key \(Self.kind(key), privacy: .public) shift=\(shift, privacy: .public) option=\(option, privacy: .public) \
-            建議 \(before, privacy: .public)→\(r.suggestions.count, privacy: .public) \
+            關聯字詞 \(before, privacy: .public)→\(r.suggestions.count, privacy: .public) \
             consumed=\(r.consumed, privacy: .public) commit=\(r.commit.count, privacy: .public) 字 \
             preedit=\(r.preedit.count, privacy: .public) 字 候選=\(r.candidates.count, privacy: .public)
             """)
@@ -355,7 +366,6 @@ final class InputController: IMKInputController {
         }
         inline = r.inline
         suggestions = r.suggestions
-        suggestionLocal = r.suggestionLocal
         marks = r.marks
         fixSelected = Int(r.fixSelected)
         autoMarks = r.auto
@@ -515,9 +525,8 @@ final class InputController: IMKInputController {
         return rect
     }
 
-    /// 候選窗由上而下：自動改過的字（有時）、錯字修正（有標示時）、候選字（一頁，←→ 翻頁）、AI 建議（最多 3 個，⌥1–⌥3 帶入
-    /// 整個建議；本機候選（學習紀錄或詞語檔的補完）後面以灰色小字標「本機」）。
-    /// 沒有內容的行不顯示，都沒有就收起。
+    /// 候選窗由上而下：自動改過的字（有時）、錯字修正（有標示時）、候選字（一頁，←→ 翻頁）、
+    /// 關聯字詞的下拉清單（⌥N 或滑鼠帶入）。沒有內容的部分不顯示，都沒有就收起。
     private func showPanel(_ client: IMKTextInput) {
         var lines: [NSAttributedString] = []
         if !autoMarks.isEmpty {
@@ -529,10 +538,7 @@ final class InputController: IMKInputController {
         if !candidates.isEmpty {
             lines.append(candidateLine())
         }
-        if !suggestions.isEmpty {
-            lines.append(suggestionLine())
-        }
-        guard !lines.isEmpty else {
+        guard !lines.isEmpty || !suggestions.isEmpty else {
             Self.candidatePanel.hide()
             return
         }
@@ -543,7 +549,10 @@ final class InputController: IMKInputController {
             }
             text.append(line)
         }
-        Self.candidatePanel.show(text, caret: caretRect(client))
+        // 面板全行程共用，每次都改由目前顯示它的 controller 處理點選。
+        Self.candidatePanel.show(text, suggestions: suggestions, caret: caretRect(client)) { [weak self] index in
+            self?.pickSuggestion(index)
+        }
     }
 
     private func candidateLine() -> NSAttributedString {
@@ -569,31 +578,7 @@ final class InputController: IMKInputController {
         return text
     }
 
-    private func suggestionLine() -> NSAttributedString {
-        let font = NSFont.systemFont(ofSize: 15)
-        let small = NSFont.systemFont(ofSize: 11)
-        let text = NSMutableAttributedString()
-        for (i, chunks) in suggestions.enumerated() {
-            text.append(NSAttributedString(string: "⌥\(i + 1) ", attributes: [
-                .font: font, .foregroundColor: NSColor.secondaryLabelColor,
-            ]))
-            text.append(NSAttributedString(string: chunks.joined(), attributes: [
-                .font: font, .foregroundColor: NSColor.labelColor,
-            ]))
-            if i < suggestionLocal.count, suggestionLocal[i] {
-                text.append(NSAttributedString(string: " 本機", attributes: [
-                    .font: small, .foregroundColor: NSColor.secondaryLabelColor,
-                ]))
-            }
-            text.append(NSAttributedString(string: "   "))
-        }
-        text.append(NSAttributedString(string: "⌥數字 帶入", attributes: [
-            .font: small, .foregroundColor: NSColor.secondaryLabelColor,
-        ]))
-        return text
-    }
-
-    /// 核心的建議狀態被外部改掉（清除快取、暫停 AI…）後重畫候選窗。
+    /// 核心的清單被外部收掉（清除快取、暫停 AI…）後重畫候選窗。
     private func refreshPanel() {
         if let client = client() {
             showPanel(client)
@@ -635,24 +620,23 @@ final class InputController: IMKInputController {
         showHint(String(first), client: client, size: 24, seconds: 1)
     }
 
-    /// AI 結果（主執行緒）：更新候選窗的建議行與組字區的修正標示，不動組字內容。
+    /// AI 結果（主執行緒）：更新關聯字詞清單與組字區的修正標示，不動組字內容。
     func showAiResult(from resultMode: Mode) {
         guard !NSApp.isActive, resultMode == mode, let session else {
             log.debug("AI 結果略過：HiIme 在前景、模式不同或沒有 session")
             return
         }
         guard let r = session.onSuggestions() else {
-            log.debug("AI 結果沒有可顯示的建議：\(session.aiStatus(), privacy: .public)")
+            log.debug("AI 結果沒有可顯示的內容：\(session.aiStatus(), privacy: .public)")
             return
         }
         guard let client = client() else {
             log.debug("AI 結果略過：取不到 client")
             return
         }
-        log.debug("AI 結果顯示 \(r.suggestions.count, privacy: .public) 個建議、\(r.marks.count, privacy: .public) 個修正，候選窗 \(self.candidates.count, privacy: .public)")
+        log.debug("AI 結果顯示 \(r.suggestions.count, privacy: .public) 個關聯字詞、\(r.marks.count, privacy: .public) 個修正，候選窗 \(self.candidates.count, privacy: .public)")
         let marksChanged = r.marks != marks
         suggestions = r.suggestions
-        suggestionLocal = r.suggestionLocal
         marks = r.marks
         fixSelected = Int(r.fixSelected)
         autoMarks = r.auto
@@ -712,7 +696,7 @@ final class InputController: IMKInputController {
         let client: IMKTextInput? = (sender as? IMKTextInput) ?? self.client()
         let app = client?.bundleIdentifier() ?? ""
         secure = IsSecureEventInputEnabled()
-        log.debug("setApp（會清掉建議）app=\(app, privacy: .public) secure=\(self.secure, privacy: .public)")
+        log.debug("setApp（會收起清單）app=\(app, privacy: .public) secure=\(self.secure, privacy: .public)")
         Sessions.appOwner[mode] = ObjectIdentifier(self)
         session?.setApp(app: app, secure: secure)
     }
@@ -751,7 +735,6 @@ final class InputController: IMKInputController {
         candidates = []
         page = 0
         suggestions = []
-        suggestionLocal = []
         marks = []
         fixSelected = -1
         autoMarks = []
@@ -855,7 +838,6 @@ final class InputController: IMKInputController {
     @objc func clearContext(_ sender: Any?) {
         Sessions.all.forEach { $0.clearContext() }
         suggestions = []
-        suggestionLocal = []
         refreshPanel()
     }
 
@@ -863,10 +845,9 @@ final class InputController: IMKInputController {
         confirmClearLearning()
     }
 
-    /// 核心已清掉建議（例如清除學習紀錄後）：外殼跟著收掉建議行。
+    /// 核心已收起清單（例如清除學習紀錄後）：外殼跟著收掉。
     func hideSuggestions() {
         suggestions = []
-        suggestionLocal = []
         refreshPanel()
     }
 
@@ -874,7 +855,6 @@ final class InputController: IMKInputController {
         Sessions.aiPaused.toggle()
         Sessions.all.forEach { $0.setAiPaused(paused: Sessions.aiPaused) }
         suggestions = []
-        suggestionLocal = []
         refreshPanel()
     }
 }

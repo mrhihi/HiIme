@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize, Serializer};
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -162,7 +163,7 @@ pub struct Privacy {
     pub allow_cloud: bool,
     /// 即使允許雲端，這些 App 仍不可用雲端 profile。
     pub cloud_disabled_apps: Vec<String>,
-    /// 是否從選取的建議與自行輸入的內容學習。關閉時不刪資料，只停止記錄與使用。
+    /// 是否從點選的關聯詞與自行輸入的內容學習。關閉時不刪資料，只停止記錄與使用。
     pub learning: bool,
     /// 雲端 profile 的 prompt 是否也附上學習紀錄當範例。預設關閉，要明確開啟。
     pub learning_to_cloud: bool,
@@ -197,27 +198,6 @@ pub enum ProviderKind {
     Apple,
 }
 
-/// 候選的長度偏好，影響排序。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LengthPref {
-    Short,
-    #[default]
-    Balanced,
-    Long,
-}
-
-impl LengthPref {
-    /// 每個續寫的目標字數區間（含兩端）；prompt 的字數要求與排序的長度分數共用。
-    pub fn range(self) -> (usize, usize) {
-        match self {
-            LengthPref::Short => (2, 6),
-            LengthPref::Balanced => (3, 10),
-            LengthPref::Long => (15, 40),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiProfile {
@@ -234,11 +214,9 @@ pub struct AiProfile {
     /// 模型輸出上限（token）。
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
-    /// 一次要求幾個不同的續寫。
+    /// AI 最多補充幾個關聯詞（接在本機的關聯詞後面）。
     #[serde(default = "default_candidates")]
     pub candidates: usize,
-    #[serde(default)]
-    pub length: LengthPref,
     /// 停止打字多久後才送出請求。
     #[serde(default = "default_debounce_ms")]
     pub debounce_ms: u64,
@@ -259,12 +237,15 @@ pub struct AiProfile {
     /// Claude 的 `output_config.effort`（例如 `low` 以降低延遲）；省略則不送。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// 分段信心低於此值時，從該段起截斷建議。
-    #[serde(default = "default_min_confidence", serialize_with = "short_f32")]
-    pub min_confidence: f32,
     /// 送給模型的上下文最多幾個字（前文加目前這段）。
     #[serde(default = "default_context_chars")]
     pub context_chars: usize,
+    /// 舊版整句續寫的設定：仍可讀入（`deny_unknown_fields` 下不收會讓舊設定檔讀不進來），但值忽略、
+    /// 不再寫出。
+    #[serde(default, skip_serializing)]
+    pub length: IgnoredAny,
+    #[serde(default, skip_serializing)]
+    pub min_confidence: IgnoredAny,
 }
 
 fn default_temperature() -> f32 {
@@ -282,10 +263,7 @@ fn default_debounce_ms() -> u64 {
 fn default_timeout_ms() -> u64 {
     5000
 }
-fn default_min_confidence() -> f32 {
-    0.3
-}
-/// [`AiProfile::context_chars`] 的預設值；沒有 AI profile 時（只有本機候選）也用它。
+/// [`AiProfile::context_chars`] 的預設值；沒有 AI profile 時（只有本機關聯詞）也用它。
 pub const DEFAULT_CONTEXT_CHARS: usize = 300;
 fn default_context_chars() -> usize {
     DEFAULT_CONTEXT_CHARS
@@ -401,7 +379,6 @@ provider = "claude"
 model = "claude-opus-5-5"
 api_key_env = "ANTHROPIC_API_KEY"
 candidates = 5
-length = "short"
 
 [ime]
 bopomofo = "local"
@@ -421,12 +398,10 @@ cin = "missing"
         assert_eq!(local.provider, ProviderKind::Ollama);
         assert_eq!(local.candidates, 3);
         assert_eq!(local.debounce_ms, 300);
-        assert_eq!(local.length, LengthPref::Balanced);
         assert!(!local.is_cloud());
         let cloud = &c.profiles["cloud"];
         assert!(cloud.is_cloud());
         assert_eq!(cloud.candidates, 5);
-        assert_eq!(cloud.length, LengthPref::Short);
     }
 
     #[test]
@@ -462,6 +437,22 @@ cin = "missing"
         let (back, text) = save_and_load(&c, "legacy");
         assert!(!text.contains("cin_table"), "{text}");
         assert_eq!(back.cin_table, None);
+    }
+
+    /// 舊版整句續寫的 `length`、`min_confidence`：什麼值都讀得進來，忽略而且不再寫出。
+    #[test]
+    fn legacy_length_and_min_confidence_are_read_but_not_written() {
+        let profile = "[profiles.p]\nprovider = \"apple\"\ncandidates = 4\n";
+        let old = format!("{profile}length = \"long\"\nmin_confidence = 0.55\n");
+        let c = Config::parse(&old).unwrap();
+        assert_eq!(c, Config::parse(profile).unwrap());
+        assert_eq!(c.profiles["p"].candidates, 4);
+        let (back, text) = save_and_load(&c, "legacy-length");
+        assert_eq!(back, c);
+        assert!(
+            !text.contains("length") && !text.contains("min_confidence"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -547,14 +538,12 @@ model = "m"
 temperature = 0.7
 max_tokens = 5
 candidates = 2
-length = "long"
 debounce_ms = 1
 timeout_ms = 2
 cloud = false
 api_key_env = "E"
 api_key_keychain = "K"
 effort = "high"
-min_confidence = 0.55
 context_chars = 120
 [ime]
 bopomofo = "名稱 有空白"

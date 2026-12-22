@@ -1,7 +1,7 @@
 //! 輸入引擎共用介面。外殼（macOS／Windows／CLI）用同一套方式驅動各種輸入法：
 //! 每個按鍵呼叫一次 [`Engine::handle_key`]，依回傳的 [`EngineResponse`] 更新畫面。
 //!
-//! 引擎全部同步執行，不依賴 AI。Tab 一律不吃（AI 續寫帶入與錯字修正在引擎外的 session 處理）。
+//! 引擎全部同步執行，不依賴 AI。Tab 一律不吃（關聯字詞與錯字修正在引擎外的 session 處理）。
 //!
 //! 錯字修正：引擎以 [`Engine::fix_slots`] 列出組好句子中可修正的位置與候選，判斷由
 //! [`crate::correct`] 與 AI 負責，選定的修正再交回 [`Engine::apply_fixes`] 套用。
@@ -101,7 +101,7 @@ pub trait Engine: Send {
     fn reset(&mut self);
 
     /// 組字中已組成的文字（不含未完成的符號），供 AI 當作上下文的最後一段。
-    /// preedit 不是可續寫文字的引擎（例如字根表的字根）回傳空字串。
+    /// preedit 不是組好文字的引擎（例如字根表的字根）回傳空字串。
     fn composed_text(&self) -> String {
         String::new()
     }

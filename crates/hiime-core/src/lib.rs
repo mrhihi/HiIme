@@ -1,6 +1,7 @@
-//! HiIme 共用核心：輸入法引擎、上下文快取、AI 續寫、錯字修正、詞語檔與設定。
+//! HiIme 共用核心：輸入法引擎、上下文快取、關聯字詞、錯字修正、詞語檔與設定。
 
 pub mod ai;
+pub mod assoc;
 pub mod config;
 pub mod context;
 pub mod correct;

@@ -102,3 +102,30 @@ fn candidate_words_do_not_change_default_composition() {
     );
     assert!(fixes.is_empty(), "{fixes:?}");
 }
+
+/// 關聯字詞：只從詞的邊界開始比對，虛字與片段不列。
+#[test]
+fn associations_from_real_dictionary() {
+    use hiime_core::assoc::AssocIndex;
+    use hiime_core::words::{WordFilter, WordList};
+
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let mut dict = Dictionary::load(&data.join("bpmf/mcbopomofo-data.txt")).expect("載入注音詞庫");
+    let words = data.join("words");
+    let filter = WordFilter::load(&words).expect("載入拒收清單");
+    dict.add_candidate_words(&WordList::load_builtin(&words, &filter).expect("載入內建詞語"));
+    let index = AssocIndex::from_dictionary(&dict);
+    let rests = |typed: &str| -> Vec<String> {
+        let found = index.completions(typed, 5);
+        found.into_iter().map(|(_, r)| r.to_string()).collect()
+    };
+    assert_eq!(rests("今天下午的會議"), ["室", "廳", "記錄", "桌"]);
+    assert_eq!(rests("我們明天要開會"), ["地點", "時間"]);
+    assert_eq!(rests("我想買台積"), ["電", "公司"]);
+    assert!(rests("今天下午的").is_empty());
+    let single = rests("會");
+    assert!(single.contains(&"議".to_string()), "{single:?}");
+    for fragment in ["的", "出", "在", "是"] {
+        assert!(!single.contains(&fragment.to_string()), "{single:?}");
+    }
+}

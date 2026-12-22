@@ -1,14 +1,14 @@
-//! 學習紀錄：記住使用者在什麼情境下接了什麼內容（選取的建議或自己打的），用來排序建議、
-//! 放進 prompt 當範例，以及直接當本機候選。
+//! 學習紀錄：記住使用者在什麼情境下接了什麼內容（點選的關聯詞或自己打的），用來當本機的關聯詞、
+//! 放進 prompt 當範例。
 //!
-//! - 一筆紀錄是 `(prefix, text)`：`prefix` 是出建議時已輸入文字的結尾（最多 [`MAX_PREFIX_CHARS`] 字），
-//!   `text` 是實際接下去的內容（[`MIN_TEXT_CHARS`]..=[`MAX_TEXT_CHARS`] 字），另記選取、自行輸入、
-//!   略過的次數與最後使用時間。
+//! - 一筆紀錄是 `(prefix, text)`：`prefix` 是當時已輸入文字的結尾（最多 [`MAX_PREFIX_CHARS`] 字），
+//!   `text` 是接下去的內容（最多 [`MAX_TEXT_CHARS`] 字；自行輸入的至少 [`MIN_TEXT_CHARS`] 字，點選的
+//!   1 個字也算），另記點選、自行輸入的次數與最後使用時間。舊版還記了略過的次數，現在只讀不加。
 //! - 查詢用 prefix 與目前已輸入結尾的最長共同後綴打分。
 //! - 超過筆數上限或保留天數就淘汰。
 //! - 另有統計（[`LearnStats`]），從上次清除起累計，和紀錄一起存檔。
 //! - 錯字修正用的已知詞語（[`LearnStore::phrases`]）：讀檔時由被選取過或自己打過的紀錄建立，之後每次記錄
-//!   選取／自行輸入只加入該筆的片段（不隨紀錄筆數變慢）；淘汰紀錄時不移除，清除時才清空。
+//!   點選／自行輸入只加入該筆的片段（不隨紀錄筆數變慢）；淘汰紀錄時不移除，清除時才清空。
 //! - 常修正的錯字（[`LearnStore::record_fix`]）：一對字「原字→改成的字」與套用、拒絕的次數，
 //!   以及套用時的情境（前一字、後一字，最近 [`MAX_FIX_CONTEXTS`] 個）。
 //!   套用至少 [`MIN_FIX_ACCEPTS`] 次、套用多於拒絕，而且反方向那一對沒有更多淨次數時才生效
@@ -35,7 +35,7 @@ pub const MAX_PREFIX_CHARS: usize = 12;
 pub const MIN_TEXT_CHARS: usize = 2;
 pub const MAX_TEXT_CHARS: usize = 30;
 /// 查詢時 prefix 與已輸入結尾至少要有幾個字相同。
-const MIN_COMMON_CHARS: usize = 2;
+pub const MIN_COMMON_CHARS: usize = 2;
 const FILE_VERSION: u8 = 1;
 const NONCE_LEN: usize = 24;
 /// 有異動後多久寫檔：存檔不走按鍵路徑，累積一段時間再寫。
@@ -48,15 +48,13 @@ pub const MIN_FIX_ACCEPTS: u32 = 2;
 /// 每對常修正的錯字最多記幾個情境。
 pub const MAX_FIX_CONTEXTS: usize = 16;
 
-/// 一次回合結束時寫入的訊號。
+/// 一筆紀錄的來源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
-    /// 選取的建議（Tab 帶入或打字吻合）。
+    /// 點選的關聯詞。
     Accepted,
-    /// 沒選建議、自己打的內容。
+    /// 自己打的內容。
     Typed,
-    /// 顯示了但被略過的建議。
-    Rejected,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,6 +63,7 @@ struct Entry {
     text: String,
     accepted: u32,
     typed: u32,
+    /// 舊版記錄的略過次數；現在不再增加，讀寫時保留，略過多於選用的紀錄仍不使用。
     rejected: u32,
     last_used: u64,
     /// 能否當雲端 profile 的範例：只要有一次在不可用雲端的 App 中記錄就是 `false`。
@@ -118,7 +117,7 @@ pub struct Hit {
 }
 
 impl Hit {
-    /// 正向次數多於略過次數：可以當範例與加分。
+    /// 正向次數多於略過次數：可以當範例與本機的關聯詞。
     pub fn is_positive(&self) -> bool {
         self.accepted + self.typed > self.rejected
     }
@@ -128,14 +127,13 @@ impl Hit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LearnStats {
-    /// 寫入紀錄的選取、自行輸入、略過次數（累計數，紀錄淘汰後不會減少）。
+    /// 寫入紀錄的點選、自行輸入次數（累計數，紀錄淘汰後不會減少）。
     pub recorded_accepted: u64,
     pub recorded_typed: u64,
-    pub recorded_rejected: u64,
-    /// 顯示過本機候選的回合數，與其中最後採用本機候選的回合數。
+    /// 顯示過本機關聯詞的回合數，與其中點選了本機關聯詞的回合數（一回合點選多次算一次，以最後一次為準）。
     pub local_shown: u64,
     pub local_adopted: u64,
-    /// 顯示過 AI 建議的回合數，與其中最後採用 AI 建議的回合數。
+    /// 顯示過 AI 關聯詞的回合數，與其中點選了 AI 關聯詞的回合數。
     pub ai_shown: u64,
     pub ai_adopted: u64,
 }
@@ -365,8 +363,8 @@ impl LearnStore {
         self.habits = habits;
     }
 
-    /// 記一個建議回合的統計：回合中顯示過本機候選／AI 建議，以及最後採用的來源
-    /// （`Some(true)` 本機候選、`Some(false)` AI 建議、`None` 沒有採用）。
+    /// 記一個回合的統計：回合中顯示過本機／AI 的關聯詞，以及最後點選的來源
+    /// （`Some(true)` 本機、`Some(false)` AI、`None` 沒有點選）。
     pub fn count_round(&mut self, local_shown: bool, ai_shown: bool, adopted_local: Option<bool>) {
         let s = &mut self.stats;
         s.local_shown += u64::from(local_shown);
@@ -381,12 +379,17 @@ impl LearnStore {
 
     /// 記錄一筆訊號。`prefix` 取結尾 [`MAX_PREFIX_CHARS`] 字、`text` 去掉開頭的省略號後取開頭
     /// [`MAX_TEXT_CHARS`] 字；
-    /// prefix 不足 [`MIN_COMMON_CHARS`] 字（查不到）或 text 不足 [`MIN_TEXT_CHARS`] 字時忽略。
+    /// prefix 不足 [`MIN_COMMON_CHARS`] 字（查不到）或 text 太短（自行輸入的不足 [`MIN_TEXT_CHARS`] 字、
+    /// 點選的是空的）時忽略。
     /// `cloud_ok` 為 `false`（在不可用雲端的 App 中記錄）時，這筆之後一直不能當雲端範例。
     pub fn record(&mut self, prefix: &str, text: &str, signal: Signal, cloud_ok: bool, now: u64) {
         let prefix = tail(prefix, MAX_PREFIX_CHARS);
         let text = clip(trim_ellipsis(text));
-        if prefix.chars().count() < MIN_COMMON_CHARS || text.chars().count() < MIN_TEXT_CHARS {
+        let min = match signal {
+            Signal::Accepted => 1,
+            Signal::Typed => MIN_TEXT_CHARS,
+        };
+        if prefix.chars().count() < MIN_COMMON_CHARS || text.chars().count() < min {
             return;
         }
         let i = match self
@@ -413,18 +416,13 @@ impl LearnStore {
             Signal::Accepted => {
                 e.accepted += 1;
                 self.stats.recorded_accepted += 1;
-                self.phrases.add(text);
             }
             Signal::Typed => {
                 e.typed += 1;
                 self.stats.recorded_typed += 1;
-                self.phrases.add(text);
-            }
-            Signal::Rejected => {
-                e.rejected += 1;
-                self.stats.recorded_rejected += 1;
             }
         }
+        self.phrases.add(text);
         e.last_used = now;
         e.cloud_ok &= cloud_ok;
         self.dirty = true;
@@ -701,7 +699,7 @@ mod tests {
         s.set_limits(2, 90, NOW);
         s.record("甲乙", "常用的", Signal::Accepted, true, NOW);
         s.record("甲乙", "常用的", Signal::Accepted, true, NOW);
-        s.record("丙丁", "略過的", Signal::Rejected, true, NOW + 1);
+        s.record("丙丁", "舊的", Signal::Typed, true, NOW + 1);
         s.record("戊己", "新的", Signal::Typed, true, NOW + 2);
         let texts: Vec<_> = s.entries.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, ["常用的", "新的"]);
@@ -824,18 +822,13 @@ mod tests {
         s.record("今天天氣", "很好", Signal::Accepted, true, NOW);
         s.record("今天天氣", "很好", Signal::Accepted, true, NOW);
         s.record("今天天氣", "不錯", Signal::Typed, true, NOW);
-        s.record("今天天氣", "下雨", Signal::Rejected, true, NOW);
-        // 太短而沒寫入的不算。
+        // 自行輸入的太短，沒有寫入，不算；點選的 1 個字也算。
         s.record("今天天氣", "好", Signal::Typed, true, NOW);
+        assert_eq!(s.len(), 2);
+        s.record("今天天氣", "好", Signal::Accepted, true, NOW);
+        assert_eq!(s.len(), 3);
         let st = s.stats();
-        assert_eq!(
-            (
-                st.recorded_accepted,
-                st.recorded_typed,
-                st.recorded_rejected
-            ),
-            (2, 1, 1)
-        );
+        assert_eq!((st.recorded_accepted, st.recorded_typed), (3, 1));
         s.count_round(true, true, Some(true));
         s.count_round(false, true, Some(false));
         s.count_round(true, false, None);
@@ -883,13 +876,52 @@ mod tests {
         }
     }
 
+    /// 舊版檔案中略過的次數（紀錄與統計）照樣讀得進來：紀錄留著，但略過多於選用的不使用，
+    /// 只略過的內容不當已知詞語；存檔再讀回仍保留。
     #[test]
-    fn phrases_follow_positive_records() {
+    fn old_rejected_counts_are_kept_but_not_used() {
+        let entry = |text: &str, accepted: u32, rejected: u32| {
+            format!(
+                r#"{{"prefix":"天氣很好","text":"{text}","accepted":{accepted},"typed":0,"rejected":{rejected},"last_used":{NOW},"cloud_ok":true}}"#
+            )
+        };
+        let path = temp_path("old-rejected");
+        write_encrypted(
+            &path,
+            &format!(
+                r#"{{"entries":[{},{}],"stats":{{"recorded_accepted":3,"recorded_rejected":9}}}}"#,
+                entry("出去玩", 3, 1),
+                entry("去公園", 0, 8)
+            ),
+        );
+        let mut s = LearnStore::open_with_key(path.clone(), Some(KEY));
+        assert_eq!(s.stats().recorded_accepted, 3);
+        assert!(s.phrases().contains("出去") && !s.phrases().contains("公園"));
+        s.record("天氣很好", "爬山", Signal::Accepted, true, NOW);
+        s.save().unwrap();
+        let back = LearnStore::open_with_key(path.clone(), Some(KEY));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let mut hits: Vec<_> = back
+            .lookup("天氣很好", NOW)
+            .into_iter()
+            .map(|h| (h.text.clone(), h.rejected, h.is_positive()))
+            .collect();
+        hits.sort();
+        assert_eq!(
+            hits,
+            [
+                ("出去玩".to_string(), 1, true),
+                ("去公園".to_string(), 8, false),
+                ("爬山".to_string(), 0, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn phrases_follow_records() {
         let mut s = LearnStore::in_memory();
         s.record("今天天氣", "很好", Signal::Typed, true, 1_000);
-        s.record("今天天氣", "不好", Signal::Rejected, true, 1_000);
         assert!(s.phrases().contains("很好"));
-        assert!(!s.phrases().contains("不好"), "只略過的不算");
         s.clear().unwrap();
         assert!(!s.phrases().contains("很好"));
 

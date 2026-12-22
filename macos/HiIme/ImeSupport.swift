@@ -35,7 +35,7 @@ func showAlert(_ message: String) {
     returnToPreviousApp()
 }
 
-/// 問過使用者後清除學習紀錄（所有輸入模式共用，立即存檔），再丟掉進行中的回合與建議。
+/// 問過使用者後清除學習紀錄（所有輸入模式共用，立即存檔），再丟掉進行中的回合並收起清單。
 func confirmClearLearning() {
     bringHiImeToFront()
     let alert = NSAlert()
@@ -55,7 +55,7 @@ func confirmClearLearning() {
     discardLearning()
 }
 
-/// 學習紀錄清除後丟掉各 session 進行中的回合與建議（可能是清除前學到的本機候選），
+/// 學習紀錄清除後丟掉各 session 進行中的回合並收起清單（可能有清除前學到的詞），
 /// 否則回合結束時會把清除前的內容寫回去。
 func discardLearning() {
     Sessions.all.forEach { $0.discardLearning() }

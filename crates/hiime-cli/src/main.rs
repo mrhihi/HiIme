@@ -5,14 +5,15 @@
 //! hiime-cli cin --table tests/fixtures/toy.cin --keys "ab "
 //! hiime-cli cin --table tests/fixtures/toy.cin --buffered true --dict tests/fixtures/toy-phrases.txt --keys "a c <tab><enter><enter>"
 //! hiime-cli bopomofo --dict data/bpmf/mcbopomofo-data.txt --words-dir data/words --words my-words.txt --keys "w96su6"
-//! hiime-cli suggest --config config.example.toml --ime bopomofo --app test --context "今天天氣很好，我們"
+//! hiime-cli suggest --config config.example.toml --ime bopomofo --app test --context "我們明天去"
 //! ```
 //!
 //! `--keys` 中的一般字元照字送出，空白是 Space；特殊鍵寫成 `<enter>`、`<bs>`、`<esc>`、
 //! `<tab>`、`<left>`、`<right>`、`<up>`、`<down>`，依索引（從 0 起）選候選寫成 `<sel:N>`。
 //! 每個按鍵印一行回應，最後印出已送出與仍在組字中的文字。
 //!
-//! 打字經過工作階段（不接 AI），開啟本機錯字修正：詞語取自 `--dict` 的詞庫（`cin` 可省略，省略時沒有詞語），
+//! 打字經過工作階段（不接 AI）。有 `--dict` 時每個按鍵印出關聯字詞清單 `關聯=會議[室] 會議[記錄]`
+//! （方括號內是要補上的部分）。開啟本機錯字修正：詞語取自 `--dict` 的詞庫（`cin` 可省略，省略時沒有詞語），
 //! 有修正標示時印出 `標示=原字→修正@位置`（另一種改法接在 `／` 後，Tab 選到的加 `*`，
 //! 常修正的錯字加 `(常錯)`），自動改過的字印出 `已改=原字→改成@位置`；
 //! Tab 選修正、Enter 套用。`cin` 的 `--buffered true` 開啟整段組字。
@@ -20,7 +21,9 @@
 //! `--words-dir` 是內建詞語目錄（內建詞語、拒收清單與簡體字，見 [`hiime_core::words`]），`--words` 是
 //! 使用者詞語檔；兩者都可省略，詞語加進 `--dict` 的詞庫。
 //!
-//! `suggest` 依設定檔解析（輸入法, App）對應的 AI profile，送出一次續寫請求，印出排序後的分段建議。
+//! `suggest` 依設定檔解析（輸入法, App）對應的 AI profile，送出一次關聯字詞請求，印出過濾後的詞。
+//! `--dict`、`--words-dir`、`--words` 可省略，和打字時一樣：有詞庫就判斷 1 個字的回聲，
+//! 有內建詞語目錄就濾掉簡體字與大陸用語。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -29,19 +32,20 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
-use hiime_core::ai::{CompletionRequest, build_provider, rank::rank};
+use hiime_core::ai::{CompletionRequest, build_provider, clean_candidates};
+use hiime_core::assoc::AssocIndex;
 use hiime_core::config::Config;
 use hiime_core::correct::PhraseSet;
 use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary, Homophones, USER_WORD_SCORE};
 use hiime_core::engine::cin::{CinEngine, CinTable};
 use hiime_core::engine::{Engine, Key};
 use hiime_core::session::{Modifiers, Session};
-use hiime_core::words::{WordFilter, WordIndex, WordList};
+use hiime_core::words::{WordFilter, WordList};
 
 const USAGE: &str = "用法：
   hiime-cli bopomofo --dict <詞庫路徑> [--words-dir <內建詞語目錄>] [--words <使用者詞語檔>] --keys <按鍵序列>
   hiime-cli cin --table <.cin 路徑> [--buffered true] [--dict <詞庫路徑>] [--words-dir <內建詞語目錄>] [--words <使用者詞語檔>] --keys <按鍵序列>
-  hiime-cli suggest --config <設定檔> --ime <輸入法> --app <App 識別> --context <上下文> [--preedit <組字中文字>]
+  hiime-cli suggest --config <設定檔> --ime <輸入法> --app <App 識別> --context <上下文> [--preedit <組字中文字>] [--dict <詞庫路徑>] [--words-dir <內建詞語目錄>] [--words <使用者詞語檔>]
 特殊鍵：空白=Space、<enter> <bs> <esc> <tab> <left> <right> <up> <down> <sel:N>";
 
 fn main() -> ExitCode {
@@ -63,16 +67,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         flags.insert(flag.as_str(), value.clone());
     }
     let mut take = |name: &str| flags.remove(name).ok_or(format!("缺少 {name}"));
-    if mode == "suggest" {
-        let config_path = take("--config")?;
-        let ime = take("--ime")?;
-        let app = take("--app")?;
-        let context = take("--context")?;
-        let preedit = take("--preedit").unwrap_or_default();
-        check_no_extra(&flags)?;
-        return suggest(&config_path, &ime, &app, context, preedit);
-    }
-    if !matches!(mode.as_str(), "bopomofo" | "cin") {
+    if !matches!(mode.as_str(), "bopomofo" | "cin" | "suggest") {
         return Err(format!("不認得的子命令：{mode}"));
     }
     let dict_path = if mode == "bopomofo" {
@@ -80,32 +75,17 @@ fn run(args: Vec<String>) -> Result<(), String> {
     } else {
         take("--dict").ok()
     };
-    let words_dir = take("--words-dir").ok();
-    let filter = match &words_dir {
-        Some(dir) => {
-            WordFilter::load(Path::new(dir)).map_err(|e| format!("無法讀取 {dir}：{e}"))?
-        }
-        None => WordFilter::default(),
-    };
-    let builtin = match &words_dir {
-        Some(dir) => WordList::load_builtin(Path::new(dir), &filter)
-            .map_err(|e| format!("無法讀取 {dir}：{e}"))?,
-        None => WordList::default(),
-    };
-    let user = match take("--words") {
-        Ok(path) => WordList::load(Path::new(&path), &filter)
-            .map_err(|e| format!("無法讀取 {path}：{e}"))?,
-        Err(_) => WordList::default(),
-    };
-    for (word, skip) in builtin.skipped.iter().chain(&user.skipped) {
-        eprintln!("略過詞語：{word}（{skip}）");
-    }
-    let mut dict = dict_path
-        .map(|p| Dictionary::load(Path::new(&p)).map_err(|e| format!("無法載入詞庫 {p}：{e}")))
-        .transpose()?;
-    if let Some(dict) = &mut dict {
-        dict.add_words(&user, USER_WORD_SCORE);
-        dict.add_candidate_words(&builtin);
+    let (dict, filter) = load_dict(dict_path, take("--words-dir").ok(), take("--words").ok())?;
+    let assoc = dict.as_ref().map(AssocIndex::from_dictionary);
+    if mode == "suggest" {
+        let config_path = take("--config")?;
+        let ime = take("--ime")?;
+        let app = take("--app")?;
+        let context = take("--context")?;
+        let preedit = take("--preedit").unwrap_or_default();
+        check_no_extra(&flags)?;
+        let assoc = assoc.unwrap_or_default();
+        return suggest(&config_path, &ime, &app, context, preedit, &assoc, &filter);
     }
     let phrases = dict.as_ref().map(PhraseSet::from_dictionary);
     let homophones = dict
@@ -139,7 +119,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
     if let Some(phrases) = phrases {
         session.set_phrases(Arc::new(phrases));
     }
-    session.set_words(Arc::new(WordIndex::new(&builtin, &user)));
+    if let Some(assoc) = assoc {
+        session.set_assoc(Arc::new(assoc));
+    }
     let mut committed = String::new();
     let mut preedit = String::new();
     for key in keys {
@@ -184,10 +166,52 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 }
             }
         }
+        if !s.suggestions.is_empty() {
+            line.push_str(" 關聯=");
+            let list: Vec<String> = s
+                .suggestions
+                .iter()
+                .map(|i| format!("{}[{}]", i.typed, i.text))
+                .collect();
+            line.push_str(&list.join(" "));
+        }
         println!("{line}");
     }
     println!("已送出：「{committed}」 組字中：「{preedit}」");
     Ok(())
+}
+
+/// 載入注音詞庫並加進詞語檔的詞（沒給詞庫時是 `None`），以及詞語過濾（沒給內建詞語目錄時是空的）。略過的詞語印到 stderr。
+fn load_dict(
+    dict_path: Option<String>,
+    words_dir: Option<String>,
+    user_path: Option<String>,
+) -> Result<(Option<Dictionary>, WordFilter), String> {
+    let read_error = |path: &str, e: std::io::Error| format!("無法讀取 {path}：{e}");
+    let (filter, builtin) = match &words_dir {
+        Some(dir) => {
+            let filter = WordFilter::load(Path::new(dir)).map_err(|e| read_error(dir, e))?;
+            let builtin =
+                WordList::load_builtin(Path::new(dir), &filter).map_err(|e| read_error(dir, e))?;
+            (filter, builtin)
+        }
+        None => Default::default(),
+    };
+    let user = match &user_path {
+        Some(path) => WordList::load(Path::new(path), &filter).map_err(|e| read_error(path, e))?,
+        None => WordList::default(),
+    };
+    for (word, skip) in builtin.skipped.iter().chain(&user.skipped) {
+        eprintln!("略過詞語：{word}（{skip}）");
+    }
+    let Some(path) = dict_path else {
+        return Ok((None, filter));
+    };
+    let mut dict =
+        Dictionary::load(Path::new(&path)).map_err(|e| format!("無法載入詞庫 {path}：{e}"))?;
+    dict.add_words(&user, USER_WORD_SCORE);
+    dict.add_candidate_words(&builtin);
+    Ok((Some(dict), filter))
 }
 
 fn check_no_extra(flags: &HashMap<&str, String>) -> Result<(), String> {
@@ -197,13 +221,15 @@ fn check_no_extra(flags: &HashMap<&str, String>) -> Result<(), String> {
     }
 }
 
-/// 依設定送出一次續寫請求，印出排序後的建議（分段以「｜」分隔）。
+/// 依設定送出一次關聯字詞請求，印出過濾後的詞。
 fn suggest(
     config_path: &str,
     ime: &str,
     app: &str,
     context: String,
     preedit: String,
+    assoc: &AssocIndex,
+    filter: &WordFilter,
 ) -> Result<(), String> {
     let config = Config::load(Path::new(config_path))
         .map_err(|e| format!("無法載入設定檔 {config_path}：{e}"))?;
@@ -211,14 +237,13 @@ fn suggest(
         .resolve(ime, app)
         .map_err(|e| format!("不使用 AI：{e}"))?;
     let provider = build_provider(profile).map_err(|e| e.to_string())?;
+    let typed = format!("{context}{preedit}");
     let req = CompletionRequest {
         background: String::new(),
-        context: context.clone(),
+        context,
         preedit,
         n: profile.candidates,
-        length: profile.length,
         examples: Vec::new(),
-        vocab: Vec::new(),
     };
     println!(
         "profile：{name}（{:?} {}）",
@@ -233,20 +258,12 @@ fn suggest(
         .block_on(async { tokio::time::timeout(timeout, provider.complete(req)).await })
         .map_err(|_| format!("AI 請求逾時（{} ms）", profile.timeout_ms))?
         .map_err(|e| e.to_string())?;
-    let ranked = rank(
-        result,
-        &context,
-        profile.length,
-        profile.min_confidence,
-        &[],
-        0,
-        &|_| false,
-    );
-    if ranked.is_empty() {
-        println!("（沒有建議）");
+    let words = clean_candidates(result, &typed, assoc, filter);
+    if words.is_empty() {
+        println!("（沒有關聯詞）");
     }
-    for (i, chunks) in ranked.iter().enumerate() {
-        println!("{}. {}", i + 1, chunks.join("｜"));
+    for (i, word) in words.iter().take(profile.candidates).enumerate() {
+        println!("{}. {word}", i + 1);
     }
     Ok(())
 }

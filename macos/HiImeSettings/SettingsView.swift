@@ -626,7 +626,7 @@ private struct WordsPage: View {
             } header: {
                 Text("內建詞語")
             } footer: {
-                Note("上市、上櫃、興櫃公司簡稱（證交所、櫃買中心開放資料）與 OpenCC 的台灣用語。內建詞只出現在注音候選中，不改變預設組字；錯字修正把它們當成認得的詞，建議預測也會用到。按「儲存」後生效。")
+                Note("上市、上櫃、興櫃公司簡稱（證交所、櫃買中心開放資料）與 OpenCC 的台灣用語。內建詞只出現在注音候選中，不改變預設組字；錯字修正把它們當成認得的詞，關聯字詞也會列出。按「儲存」後生效。")
             }
             Section {
                 if let s = stats {
@@ -660,7 +660,7 @@ private struct WordsPage: View {
             } header: {
                 Text("使用者詞語")
             } footer: {
-                Note("文字檔（UTF-8），一行一個詞，# 開頭是註解。詞後面可以空一格接讀音，音節以 - 連接，例如「台泥 ㄊㄞˊ-ㄋㄧˊ」；沒寫讀音時由單字讀音推導。大陸用語與含簡體字的詞會略過。自己的詞會參與注音組字，也用在錯字修正與建議預測。直接編輯檔案後按「重新載入」；匯入會自動重新載入。重新載入只套用已儲存的設定。")
+                Note("文字檔（UTF-8），一行一個詞，# 開頭是註解。詞後面可以空一格接讀音，音節以 - 連接，例如「台泥 ㄊㄞˊ-ㄋㄧˊ」；沒寫讀音時由單字讀音推導。大陸用語與含簡體字的詞會略過。自己的詞會參與注音組字，也用在錯字修正與關聯字詞。直接編輯檔案後按「重新載入」；匯入會自動重新載入。重新載入只套用已儲存的設定。")
             }
         }
         .formStyle(.grouped)
@@ -833,13 +833,7 @@ private struct ProfileForm: View {
                     TextField("Temperature", value: p.temperature, format: .number)
                 }
                 TextField("Max tokens", value: p.maxTokens, format: .number)
-                TextField("候選數", value: p.candidates, format: .number)
-                Picker("長度", selection: p.length) {
-                    Text("短").tag(Length.short)
-                    Text("適中").tag(Length.balanced)
-                    Text("長").tag(Length.long)
-                }
-                .pickerStyle(.segmented)
+                TextField("AI 補充數", value: p.candidates, format: .number)
             }
             Section("時間") {
                 TextField("Debounce（毫秒）", value: p.debounceMs, format: .number)
@@ -861,13 +855,13 @@ private struct ProfileForm: View {
             } header: {
                 Text("測試")
             } footer: {
-                Note("送出範例句子「今天天氣很好，我們」，顯示模型給的建議與耗時。")
+                Note("送出範例句子「我們明天去」，顯示 AI 可以接在後面的短詞與耗時。")
             }
         }
         .formStyle(.grouped)
     }
 
-    /// 用畫面上目前的內容（可以還沒儲存）送一次範例請求，顯示建議與耗時。
+    /// 用畫面上目前的內容（可以還沒儲存）送一次範例請求，顯示 AI 給的詞與耗時。
     /// 由輸入法執行，會阻塞到有結果（最多約 70 秒），放到背景執行緒。
     private func runTest(_ draft: ProfileDraft) {
         NSApp.keyWindow?.makeFirstResponder(nil) // 先結束欄位編輯，數字欄位才會寫回
@@ -880,7 +874,7 @@ private struct ProfileForm: View {
             do {
                 let r = try remoteTestProfile(configPath: hiimeConfigPath, profile: profile)
                 text = String(format: "✓ %.1f 秒：", Double(r.millis) / 1000)
-                text += r.suggestions.isEmpty ? "模型有回應，但沒有解析出建議" : r.suggestions.joined(separator: "／")
+                text += r.suggestions.isEmpty ? "模型有回應，但沒有可以接在後面的短詞" : r.suggestions.joined(separator: "／")
                 if r.millis > r.timeoutMs {
                     text += String(format: "\n⚠ 超過逾時設定（%.1f 秒），打字時這個結果會被丟棄；請調高逾時或換較小的模型。",
                                    Double(r.timeoutMs) / 1000)
@@ -996,7 +990,7 @@ private struct PrivacyPage: View {
             Section {
                 AppList(items: privacy.appBlocklist)
             } header: {
-                Text("不記錄上下文、不觸發 AI 的 App")
+                Text("不記錄上下文、不觸發 AI，也不顯示關聯字詞的 App")
             }
             Section {
                 Toggle("允許雲端 profile", isOn: privacy.allowCloud)
@@ -1033,9 +1027,9 @@ private struct LearningPage: View {
             Section {
                 if let s = stats {
                     LabeledContent("學習紀錄", value: "\(s.entries) 筆")
-                    LabeledContent("來源", value: "選取 \(s.recordedAccepted) 次、自行輸入 \(s.recordedTyped) 次、略過 \(s.recordedRejected) 次")
-                    LabeledContent("本機候選", value: "出現 \(s.localShown) 次、採用 \(s.localAdopted) 次（\(rate(s.localAdopted, s.localShown))）")
-                    LabeledContent("AI 建議", value: "出現 \(s.aiShown) 次、採用 \(s.aiAdopted) 次（\(rate(s.aiAdopted, s.aiShown))）")
+                    LabeledContent("來源", value: "選取 \(s.recordedAccepted) 次、自行輸入 \(s.recordedTyped) 次")
+                    LabeledContent("本機的詞", value: "出現 \(s.localShown) 次、採用 \(s.localAdopted) 次（\(rate(s.localAdopted, s.localShown))）")
+                    LabeledContent("AI 的詞", value: "出現 \(s.aiShown) 次、採用 \(s.aiAdopted) 次（\(rate(s.aiAdopted, s.aiShown))）")
                 }
                 if !statsNote.isEmpty {
                     Note(statsNote)
@@ -1049,7 +1043,7 @@ private struct LearningPage: View {
             } header: {
                 Text("統計（從上次清除起累計）")
             } footer: {
-                Note("清除立即生效，不必按儲存。")
+                Note("出現與採用以回合計：從清單出現到打完一句（句末標點、Enter 或滿 30 字等）。用 ⌥數字或滑鼠選了詞才算採用，一回合只算一次。清除立即生效，不必按儲存。")
             }
         }
         .formStyle(.grouped)

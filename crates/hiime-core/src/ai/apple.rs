@@ -1,12 +1,12 @@
 //! Apple 內建模型（Foundation Models，裝置上的 `SystemLanguageModel`）。
 //!
 //! 模型只有 Swift API，所以由 macOS 外殼實作 [`HostModel`]，啟動時以 [`register`] 註冊進來
-//! （macOS 26 以上才註冊）。prompt 組法與回應解析（續寫、錯字修正）和其他 provider 共用，外殼只回傳原始文字。
+//! （macOS 26 以上才註冊）。prompt 組法與回應解析（關聯字詞、錯字修正）和其他 provider 共用，外殼只回傳原始文字。
 
 use std::sync::{Arc, OnceLock};
 
 use super::{
-    AiError, AiProvider, BoxFuture, CompletionRequest, CorrectionRequest, Suggestion,
+    AiError, AiProvider, BoxFuture, CORRECTION_TEMPERATURE, CompletionRequest, CorrectionRequest,
     correction_prompt, parse_candidates, parse_fixes, system_prompt, user_prompt,
 };
 use crate::config::AiProfile;
@@ -57,36 +57,35 @@ impl Apple {
 }
 
 impl AiProvider for Apple {
-    fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<Suggestion>, AiError>> {
+    fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<String>, AiError>> {
         let response = self.model.respond(
-            system_prompt(req.n, req.length),
+            system_prompt(req.n),
             user_prompt(&req),
             self.temperature,
             self.max_tokens,
         );
         Box::pin(async move {
             let text = response.await?;
-            Ok(parse_candidates(
-                &text,
-                &format!("{}{}", req.context, req.preedit),
-                &req.preedit,
-            ))
+            Ok(parse_candidates(&text))
         })
     }
 
     fn correct(&self, req: CorrectionRequest) -> BoxFuture<Result<Vec<Fix>, AiError>> {
         let (instructions, prompt) = correction_prompt(&req);
-        let response = self
-            .model
-            .respond(instructions, prompt, self.temperature, self.max_tokens);
-        Box::pin(async move { Ok(parse_fixes(&response.await?, &req.slots)) })
+        let response = self.model.respond(
+            instructions,
+            prompt,
+            CORRECTION_TEMPERATURE,
+            self.max_tokens,
+        );
+        Box::pin(async move { Ok(parse_fixes(&response.await?, &req.composed, &req.slots)) })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{LengthPref, ProviderKind};
+    use crate::config::ProviderKind;
     use std::sync::Mutex;
 
     /// 收到的（指示, 使用者訊息, temperature, max_tokens）。
@@ -128,9 +127,7 @@ mod tests {
             context: "今天天氣很好，".into(),
             preedit: "我們".into(),
             n: 3,
-            length: LengthPref::Short,
             examples: Vec::new(),
-            vocab: Vec::new(),
         }
     }
 
@@ -138,18 +135,15 @@ mod tests {
     async fn sends_shared_prompts_and_parses_reply() {
         let calls = Calls::default();
         let host = MockHost {
-            reply: Ok("```json\n[\"我們去公園\", \"出去玩\"]\n```".into()),
+            reply: Ok("```json\n[\"去公園\", \"出去玩\"]\n```".into()),
             calls: Arc::clone(&calls),
         };
         let apple = Apple::with_model(&profile(), Arc::new(host));
         let r = apple.complete(request()).await.unwrap();
-        assert_eq!(
-            r,
-            vec![Suggestion::new("去公園"), Suggestion::new("出去玩")]
-        );
+        assert_eq!(r, ["去公園", "出去玩"]);
         let calls = calls.lock().unwrap();
         let (instructions, prompt, temperature, max_tokens) = &calls[0];
-        assert_eq!(instructions, &system_prompt(3, LengthPref::Short));
+        assert_eq!(instructions, &system_prompt(3));
         assert_eq!(prompt, &user_prompt(&request()));
         assert_eq!((*temperature, *max_tokens), (0.5, 64));
     }

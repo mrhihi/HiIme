@@ -20,13 +20,13 @@
 # 找同音字與近音字（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ）；字根表另外找同碼字，字根表要開啟 buffered。
 [correction]
 enabled = false              # 預設 false
-use_ai = true                # 也用 AI 判斷（預設 true）；用該輸入法綁定的 profile，隱私規則與續寫相同，沒有就只用本機規則
+use_ai = true                # 也用 AI 判斷（預設 true）；用該輸入法綁定的 profile，隱私規則與關聯字詞相同，沒有就只用本機規則
 auto_learned = false         # 學到的常修正錯字在情境吻合、套用 3 次以上又沒被拒絕過時直接改（預設 false）
 # 自己定義的自動改字：組字區出現左邊這一段就直接換成右邊（兩邊字數要一樣；Esc 復原）。
 # 寫得越長越不會誤改，例如「我再家→我在家」只改這個情境；寫「再→在」則每個「再」都改。
 # auto_rules = ["我再家→我在家", "不在說→不再說"]
 
-# 詞語檔：注音打得出這些詞、錯字修正認得它們，也用在建議預測。格式是一行一個詞，# 開頭是註解；
+# 詞語檔：注音打得出這些詞、錯字修正認得它們，也列在關聯字詞清單。格式是一行一個詞，# 開頭是註解；
 # 詞後面可以空白接讀音（音節以 - 連接，例如「台泥 ㄊㄞˊ-ㄋㄧˊ」），沒寫就由單字讀音推導。
 # 大陸用語與含簡體字的詞會略過。
 # [words]
@@ -44,13 +44,13 @@ auto_learned = false         # 學到的常修正錯字在情境吻合、套用 
 context_ttl_secs = 1800
 # 每個 App 最多保留幾個字元（預設 2000）；實際送給模型的字數看 profile 的 context_chars。
 context_max_chars = 2000
-# 這些 App 不記錄上下文也不觸發 AI（安全輸入／密碼欄位一律排除，不必列在這裡）。
+# 這些 App 不記錄上下文、不觸發 AI，也不顯示關聯字詞（安全輸入／密碼欄位一律排除，不必列在這裡）。
 app_blocklist = ["com.agilebits.onepassword7", "com.apple.keychainaccess"]
 # 雲端 profile 預設不可用，要明確開啟（預設 false）。
 allow_cloud = false
 # 即使開啟雲端，這些 App 仍不可用雲端 profile。
 cloud_disabled_apps = []
-# 從選取的建議與自行輸入的內容學習（預設 true），用於排序、prompt 範例與本機候選。
+# 從選取的關聯字詞與自行輸入的內容學習（預設 true），用在關聯字詞清單、prompt 範例與常修正的錯字。
 # 紀錄加密存在設定檔旁的 learning.bin（金鑰在 Keychain）。關閉時不刪資料，只停止記錄與使用。
 learning = true
 # 雲端 profile 的 prompt 是否也附上學習紀錄當範例（預設 false）。
@@ -68,13 +68,11 @@ endpoint = "http://localhost:11434"  # 省略時用 provider 預設位址
 model = "qwen2.5:3b"
 temperature = 0.3                    # Ollama 與 Apple 使用（預設 0.3）
 max_tokens = 128                     # 模型輸出上限（預設 1024）
-candidates = 3                       # 一次要幾個續寫（預設 3）
-length = "balanced"                  # short、balanced、long（預設 balanced）
+candidates = 3                       # AI 最多補充幾個關聯字詞，接在本機的詞後面（預設 3；清單最多 7 個，本機的最多佔 5 個）
 debounce_ms = 300                    # 停止打字多久後送出（預設 300）
 timeout_ms = 3000                    # 逾時就丟棄（預設 5000）
 # cloud = true                       # Ollama 指向遠端主機時要設 true，才會受 allow_cloud 管制；
 #                                    # Claude 一律視為雲端，設 false 也無效
-# min_confidence = 0.3               # 分段信心低於此值時截斷（provider 有回傳信心時才有作用）
 # context_chars = 300                # 送給模型的上下文最多幾個字（游標前文或最近送出的文字，預設 300）。
 #                                    # 游標前文最多只讀約 300 字，調高只對讀不到前文時的快取有效
 
@@ -89,7 +87,7 @@ max_tokens = 1024
 timeout_ms = 8000
 
 # Apple 內建模型（裝置上，不連網路）：需要 macOS 26 以上、支援並已開啟 Apple Intelligence 的 Mac。
-# 不需要 model、endpoint 與 API key；不支援時這個 profile 不會產生建議，打字照常。
+# 不需要 model、endpoint 與 API key；不支援時這個 profile 不會補充字詞，打字照常。
 [profiles.mac]
 provider = "apple"
 max_tokens = 256

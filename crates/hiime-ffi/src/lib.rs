@@ -2,12 +2,12 @@
 //!
 //! - 外殼每個輸入模式建立一個 [`ImeSession`]，所有 IMK controller 共用（詞庫只載入一次），
 //!   每個按鍵呼叫 [`ImeSession::handle_key`]。
-//! - AI 結果（續寫與錯字修正）在 tokio 工作執行緒產生：先存進 session 內各自的暫存格，再呼叫外殼的
+//! - AI 結果（關聯字詞與錯字修正）在 tokio 工作執行緒產生：先存進 session 內各自的暫存格，再呼叫外殼的
 //!   [`SuggestionListener::suggestions_ready`]。外殼轉回主執行緒後呼叫 [`ImeSession::on_suggestions`]
-//!   取出結果（建議與修正標示）。工作執行緒不碰核心的 `Session`，也不需要把 AI 結果型別暴露給 Swift。
-//! - 錯字修正用的詞語與同音字索引取自注音詞庫，所有 session 共用一份（見 [`lexicon_for`]）。
-//! - 詞語檔（內建詞語與使用者詞語檔）加進注音詞庫，索引給建議預測用，所有 session 共用一份
-//!   （見 [`shared_words`]）；設定視窗以 [`word_stats`]、[`import_words`] 管理。
+//!   取出結果（關聯字詞清單與修正標示）。工作執行緒不碰核心的 `Session`，也不需要把 AI 結果型別暴露給 Swift。
+//! - 關聯字詞索引，與錯字修正用的詞語、同音字索引都取自注音詞庫，所有 session 共用一份
+//!   （見 [`lexicon_for`]）。
+//! - 詞語檔（內建詞語與使用者詞語檔）加進注音詞庫，所有 session 共用一份（見 [`shared_words`]）；設定視窗以 [`word_stats`]、[`import_words`] 管理。
 //! - Apple 內建模型由外殼實作 [`HostLanguageModel`]，啟動時以 [`register_host_provider`] 註冊。
 //! - 學習紀錄所有 session 共用一份（見 [`learn_store`]），外殼以 [`clear_learning`]、
 //!   [`learning_stats`] 管理。
@@ -17,10 +17,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hiime_core::ai::scheduler::{AiResult, OnResult};
-use hiime_core::ai::{AiError, CompletionRequest, Suggestion, build_provider};
+use hiime_core::ai::{AiError, CompletionRequest, build_provider, clean_candidates};
+use hiime_core::assoc::AssocIndex;
 use hiime_core::config::{
-    AiProfile, CinTableEntry, Config, Correction, DEFAULT_CONTEXT_CHARS, Display, LengthPref,
-    Privacy, ProviderKind,
+    AiProfile, CinTableEntry, Config, Correction, DEFAULT_CONTEXT_CHARS, Display, Privacy,
+    ProviderKind,
 };
 use hiime_core::correct::PhraseSet;
 use hiime_core::engine::bopomofo::{BopomofoEngine, Dictionary, Homophones, USER_WORD_SCORE};
@@ -28,7 +29,7 @@ use hiime_core::engine::cin::{CinEngine, CinTable};
 use hiime_core::engine::{Engine, Fix, Key};
 use hiime_core::learn::LearnStore;
 use hiime_core::session::{Modifiers, Session, SessionResponse};
-use hiime_core::words::{WordFilter, WordIndex, WordList, read_optional};
+use hiime_core::words::{WordFilter, WordList, read_optional};
 use tokio::runtime::Runtime;
 
 mod control;
@@ -89,11 +90,8 @@ pub struct ImeResponse {
     pub cursor_utf16: u32,
     /// 候選清單；空表示隱藏候選窗。
     pub candidates: Vec<String>,
-    /// 目前的建議（最多 3 個，外殼顯示在候選窗第二行，Option+N 帶入整個建議），每個建議是尚未帶入的分段。
-    /// 空表示沒有建議。
-    pub suggestions: Vec<Vec<String>>,
-    /// 和 `suggestions` 同順序：是否為本機候選（學習紀錄或詞語檔的補完；外殼在行尾標示「本機」）。
-    pub suggestion_local: Vec<bool>,
+    /// 目前的關聯字詞（最多 7 個，外殼顯示成下拉清單，第 N 個用 Option+N 帶入）；空表示不顯示清單。
+    pub suggestions: Vec<ImeSuggestion>,
     /// 組字區中要標示的錯字修正（外殼在 preedit 中加上不同的底線），依位置排序。
     pub marks: Vec<ImeMark>,
     /// 組字區中自動改過的字（外殼加虛底線，候選窗列「已改：原→新」，Esc 復原），依位置排序。
@@ -108,6 +106,17 @@ pub struct ImeResponse {
     pub select_keys: String,
     /// 目前的 App 在 `[display] inline_apps` 中：游標不在最後時，在組字文字的游標處放「│」。
     pub inline: bool,
+}
+
+/// 關聯字詞清單的一項，顯示成「已輸入的部分＋要補上的部分」（例如「會議」＋「室」）。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ImeSuggestion {
+    /// 已輸入的部分，只供顯示；沒有適合的詞時是空字串。
+    pub typed: String,
+    /// 要補上的部分，帶入時送出。
+    pub text: String,
+    /// 來自本機（學習紀錄或詞庫）；`false` 是 AI 補充的。
+    pub local: bool,
 }
 
 /// 一個自動改過的字：preedit 中的 UTF-16 範圍與原本的字。
@@ -204,8 +213,8 @@ impl hiime_core::ai::apple::HostModel for HostAdapter {
     }
 }
 
-/// 最新一次 AI 續寫結果：`(generation, 結果)`。
-type Latest = Arc<Mutex<Option<(u64, Result<Vec<Suggestion>, AiError>)>>>;
+/// 最新一次 AI 關聯字詞結果：`(generation, 結果)`。
+type Latest = Arc<Mutex<Option<(u64, Result<Vec<String>, AiError>)>>>;
 /// 最新一次 AI 錯字修正結果：`(generation, 結果)`。
 type LatestFix = Arc<Mutex<Option<(u64, Result<Vec<Fix>, AiError>)>>>;
 
@@ -217,7 +226,7 @@ pub struct ImeSession {
     latest_fix: LatestFix,
     /// 設定檔路徑；字根表的相對路徑由它推導（見 [`table_path`]）。
     config_path: String,
-    /// 注音詞庫路徑，開啟錯字修正時用來取詞語與同音字（見 [`lexicon_for`]）；內建詞語在它旁邊的 `words/`。
+    /// 注音詞庫路徑，用來取關聯字詞、錯字修正的詞語與同音字（見 [`lexicon_for`]）；內建詞語在它旁邊的 `words/`。
     dict_path: String,
     /// 目前使用的詞語檔；[`ImeSession::reload_config`] 用來判斷詞語檔有沒有改變。
     words: Mutex<Arc<Words>>,
@@ -238,14 +247,14 @@ impl ImeSession {
         let config = load_config(&config_path);
         let words = shared_words(&config_path, &config, &dict_path);
         words.add_to(&mut dict);
-        let phrases = lexicon_for(&config, &dict_path, Some(&dict), &words).map(|l| l.phrases);
+        let lexicon = lexicon_for(&config, &dict_path, Some(&dict), &words);
         Ok(Self::new(
             Box::new(BopomofoEngine::new(dict)),
             "bopomofo",
             config,
             config_path,
             dict_path,
-            phrases,
+            lexicon.as_ref(),
             words,
             listener,
         ))
@@ -253,7 +262,7 @@ impl ImeSession {
 
     /// 字根表輸入法：載入設定檔 `cin_tables` 中 id 為 `table_id` 的表；沒給 id 或 id 不存在時用
     /// 第一張。一張表都沒有或無法載入時回傳錯誤，外殼此時讓該模式不處理按鍵。
-    /// `dict_path` 是注音詞庫（和注音 session 相同），只在開啟錯字修正時用來取詞語；讀不到時不用詞庫的
+    /// `dict_path` 是注音詞庫（和注音 session 相同），用來取關聯字詞與錯字修正的詞語；讀不到時不用詞庫的
     /// 詞語，打字照常。
     #[uniffi::constructor]
     pub fn new_cin(
@@ -272,7 +281,7 @@ impl ImeSession {
             config,
             config_path,
             dict_path,
-            lexicon.map(|l| l.phrases),
+            lexicon.as_ref(),
             words,
             listener,
         ))
@@ -295,6 +304,9 @@ impl ImeSession {
         let buffered = entry.buffered;
         let words = self.words.lock().unwrap().clone();
         let lexicon = lexicon_for(session.config(), &self.dict_path, None, &words);
+        if let Some(lexicon) = &lexicon {
+            lexicon.apply_to(&mut session);
+        }
         session.set_engine(cin_engine(table, buffered, lexicon.as_ref()));
         session.set_ime(&format!("cin:{id}"));
         Ok(())
@@ -342,12 +354,12 @@ impl ImeSession {
         self.lock().set_ai_paused(paused);
     }
 
-    /// 清除上下文快取與目前的建議。
+    /// 清除上下文快取並收起清單。
     pub fn clear_context(&self) {
         self.lock().clear_context();
     }
 
-    /// 學習紀錄清除後呼叫：丟掉進行中的學習回合與目前的建議，上下文快取不動。
+    /// 學習紀錄清除後呼叫：丟掉進行中的學習回合並收起清單，上下文快取不動。
     pub fn discard_learning(&self) {
         self.lock().discard_learning();
     }
@@ -357,7 +369,7 @@ impl ImeSession {
         self.lock().ai_status()
     }
 
-    /// 清除組字狀態與建議，不送出文字。
+    /// 清除組字狀態與清單，不送出文字。
     pub fn reset(&self) {
         self.lock().reset();
     }
@@ -373,7 +385,7 @@ impl ImeSession {
     ///
     /// - 注音：只換設定，不重載詞庫；詞語檔（含 `[words]` 設定）改變時才重載詞庫並加入新的詞語，
     ///   組字中的內容會清掉。
-    /// - 開啟錯字修正而詞語還沒建立（或之前讀不到），或詞語檔改變時，從注音詞庫建立。
+    /// - 關聯字詞與錯字修正的詞語還沒建立（之前讀不到、或剛開啟錯字修正），或詞語檔改變時，從注音詞庫建立。
     /// - 字根表：重新載入目前使用的表（檔案可能換了）；那張表已從設定移除時改用第一張。
     ///
     /// 錯誤處理：
@@ -412,10 +424,10 @@ impl ImeSession {
         };
         let lexicon = lexicon_for(&config, &self.dict_path, bopomofo_dict.as_ref(), &words);
         if let Some(lexicon) = &lexicon {
-            session.set_phrases(lexicon.phrases.clone());
+            lexicon.apply_to(&mut session);
         }
         if words_changed {
-            session.set_words(words.index.clone());
+            session.set_word_filter(words.filter.clone());
             *self.words.lock().unwrap() = words;
         }
         if let Some(dict) = bopomofo_dict {
@@ -434,8 +446,8 @@ impl ImeSession {
         Ok(())
     }
 
-    /// 取出最新的 AI 結果（續寫與錯字修正）交給核心。都過期或沒有可顯示的內容時回傳 `None`；
-    /// 否則回傳新狀態，外殼更新候選窗的建議行與 preedit 的修正標示（`consumed` 為 `false`，不要拿來處理按鍵）。
+    /// 取出最新的 AI 結果（關聯字詞與錯字修正）交給核心。都過期或沒有可顯示的內容時回傳 `None`；
+    /// 否則回傳新狀態，外殼更新關聯字詞清單與 preedit 的修正標示（`consumed` 為 `false`，不要拿來處理按鍵）。
     pub fn on_suggestions(&self) -> Option<ImeResponse> {
         let completion = self.latest.lock().unwrap().take();
         let correction = self.latest_fix.lock().unwrap().take();
@@ -459,7 +471,7 @@ impl ImeSession {
         config: Config,
         config_path: String,
         dict_path: String,
-        phrases: Option<Arc<PhraseSet>>,
+        lexicon: Option<&Lexicon>,
         words: Arc<Words>,
         listener: Arc<dyn SuggestionListener>,
     ) -> Arc<Self> {
@@ -476,10 +488,10 @@ impl ImeSession {
         let handle = runtime().handle().clone();
         let mut session = Session::new(engine, ime, config, Some((handle, on_result)));
         session.set_learn_store(learn_store(&config_path));
-        if let Some(phrases) = phrases {
-            session.set_phrases(phrases);
+        session.set_word_filter(words.filter.clone());
+        if let Some(lexicon) = lexicon {
+            lexicon.apply_to(&mut session);
         }
-        session.set_words(words.index.clone());
         Arc::new(Self {
             session: Mutex::new(session),
             latest,
@@ -535,17 +547,35 @@ fn learn_store(config_path: &str) -> Arc<Mutex<LearnStore>> {
         .clone()
 }
 
-/// 錯字修正用的資料：已知詞語（本機規則）與同音、近音字索引（字根表的修正候選）。
+/// 取自注音詞庫的索引。
 #[derive(Clone)]
 struct Lexicon {
+    /// 關聯字詞。
+    assoc: Arc<AssocIndex>,
+    /// 錯字修正用的資料；沒開錯字修正時是 `None`。
+    correction: Option<CorrectionData>,
+}
+
+/// 錯字修正用的已知詞語（本機規則）與同音、近音字索引（字根表的修正候選）。
+#[derive(Clone)]
+struct CorrectionData {
     phrases: Arc<PhraseSet>,
     homophones: Arc<Homophones>,
 }
 
-/// 錯字修正用的詞語與同音字索引，所有 session 共用：開啟錯字修正後第一次需要時才從注音詞庫建立（有已載入的
-/// 詞庫就用它，否則讀 `dict_path`），詞庫都加上 `words` 的詞；外殼只用一個詞庫，建好後只在 `words`
-/// 換了（詞語檔改變）時重建。`loaded` 必須已經加過 `words` 的詞。
-/// 沒開錯字修正時回傳 `None`；讀不到時也回傳 `None` 且不記住，下次需要時再試（原因印到 stderr）。
+impl Lexicon {
+    fn apply_to(&self, session: &mut Session) {
+        session.set_assoc(self.assoc.clone());
+        if let Some(c) = &self.correction {
+            session.set_phrases(c.phrases.clone());
+        }
+    }
+}
+
+/// 取自注音詞庫的索引，所有 session 共用：第一次需要時才從注音詞庫建立（有已載入的詞庫就用它，否則讀
+/// `dict_path`），詞庫都加上 `words` 的詞；外殼只用一個詞庫，建好後只在 `words` 換了（詞語檔改變）時重建。
+/// `loaded` 必須已經加過 `words` 的詞。關聯字詞一律建立；錯字修正的資料在開啟後第一次需要時才建立。
+/// 讀不到詞庫時回傳 `None` 且不記住，下次需要時再試（原因印到 stderr）。
 fn lexicon_for(
     config: &Config,
     dict_path: &str,
@@ -563,42 +593,55 @@ fn lexicon_cached(
     loaded: Option<&Dictionary>,
     words: &Arc<Words>,
 ) -> Option<Lexicon> {
-    if !config.correction.enabled {
-        return None;
-    }
+    let correcting = config.correction.enabled;
     let mut cached = cache.lock().unwrap();
-    if let Some((built_with, lexicon)) = &*cached
-        && Arc::ptr_eq(built_with, words)
-    {
-        return Some(lexicon.clone());
-    }
-    let build = |dict: &Dictionary| Lexicon {
-        phrases: Arc::new(PhraseSet::from_dictionary(dict)),
-        homophones: Arc::new(Homophones::from_dictionary(dict)),
+    let built = cached
+        .as_ref()
+        .filter(|(built_with, _)| Arc::ptr_eq(built_with, words))
+        .map(|(_, lexicon)| lexicon.clone());
+    let lexicon = match built {
+        Some(l) if l.correction.is_some() || !correcting => l,
+        built => {
+            let read;
+            let dict = match loaded {
+                Some(dict) => dict,
+                None => {
+                    let mut dict = Dictionary::load(Path::new(dict_path))
+                        .inspect_err(|e| {
+                            eprintln!(
+                                "HiIme：無法載入詞庫 {dict_path}，關聯字詞與錯字修正不使用詞庫：{e}"
+                            );
+                        })
+                        .ok()?;
+                    words.add_to(&mut dict);
+                    read = dict;
+                    &read
+                }
+            };
+            let lexicon = Lexicon {
+                assoc: built
+                    .map_or_else(|| Arc::new(AssocIndex::from_dictionary(dict)), |l| l.assoc),
+                correction: correcting.then(|| CorrectionData {
+                    phrases: Arc::new(PhraseSet::from_dictionary(dict)),
+                    homophones: Arc::new(Homophones::from_dictionary(dict)),
+                }),
+            };
+            *cached = Some((words.clone(), lexicon.clone()));
+            lexicon
+        }
     };
-    let lexicon = match loaded {
-        Some(dict) => build(dict),
-        None => match Dictionary::load(Path::new(dict_path)) {
-            Ok(mut dict) => {
-                words.add_to(&mut dict);
-                build(&dict)
-            }
-            Err(e) => {
-                eprintln!("HiIme：無法載入詞庫 {dict_path}，錯字修正不使用詞庫：{e}");
-                return None;
-            }
-        },
-    };
-    *cached = Some((words.clone(), lexicon.clone()));
-    Some(lexicon)
+    Some(Lexicon {
+        correction: lexicon.correction.filter(|_| correcting),
+        ..lexicon
+    })
 }
 
-/// 讀好的詞語檔：內建詞語（設定關閉時是空的）、使用者詞語檔，與給建議預測用的索引。
+/// 讀好的詞語檔：內建詞語（設定關閉時是空的）、使用者詞語檔，與過濾它們的拒收清單（AI 補充詞也用）。
 #[derive(Debug, Default, PartialEq)]
 struct Words {
     builtin: WordList,
     user: WordList,
-    index: Arc<WordIndex>,
+    filter: Arc<WordFilter>,
 }
 
 impl Words {
@@ -625,11 +668,10 @@ impl Words {
                 report("使用者詞語檔", e);
                 WordList::default()
             });
-        let index = Arc::new(WordIndex::new(&builtin, &user));
         Self {
             builtin,
             user,
-            index,
+            filter: Arc::new(filter),
         }
     }
 
@@ -800,7 +842,6 @@ pub struct LearningStats {
     pub entries: u64,
     pub recorded_accepted: u64,
     pub recorded_typed: u64,
-    pub recorded_rejected: u64,
     pub local_shown: u64,
     pub local_adopted: u64,
     pub ai_shown: u64,
@@ -816,7 +857,6 @@ pub fn learning_stats(config_path: String) -> LearningStats {
         entries: store.len() as u64,
         recorded_accepted: s.recorded_accepted,
         recorded_typed: s.recorded_typed,
-        recorded_rejected: s.recorded_rejected,
         local_shown: s.local_shown,
         local_adopted: s.local_adopted,
         ai_shown: s.ai_shown,
@@ -902,7 +942,9 @@ fn load_cin_table(
 }
 
 fn cin_engine(table: CinTable, buffered: bool, lexicon: Option<&Lexicon>) -> Box<dyn Engine> {
-    let homophones = lexicon.map(|l| l.homophones.clone());
+    let homophones = lexicon
+        .and_then(|l| l.correction.as_ref())
+        .map(|c| c.homophones.clone());
     Box::new(
         CinEngine::new(table)
             .buffered(buffered)
@@ -1101,8 +1143,8 @@ pub struct ProfileSettings {
     pub model: String,
     pub temperature: f32,
     pub max_tokens: u32,
+    /// AI 最多補充幾個關聯詞。
     pub candidates: u32,
-    pub length: Length,
     pub debounce_ms: u64,
     pub timeout_ms: u64,
     /// `None`：沒寫（Claude 一律雲端，Ollama 與 Apple 視為本機）。
@@ -1111,7 +1153,6 @@ pub struct ProfileSettings {
     /// Keychain 一般密碼項目的服務名稱（帳號固定 `hiime`）。
     pub api_key_keychain: Option<String>,
     pub effort: Option<String>,
-    pub min_confidence: f32,
     /// 送給模型的上下文最多幾個字。設定 App 沒有這個欄位的 UI，存檔時照原值帶回。
     /// 控制通道（JSON）缺這個欄位時（設定 App 與輸入法版本不同）用預設值。
     #[serde(default = "default_context_chars")]
@@ -1135,13 +1176,6 @@ pub enum Provider {
     Claude,
     /// Apple 內建模型；`model`、`endpoint`、API key、`effort` 都不使用。
     Apple,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum, serde::Serialize, serde::Deserialize)]
-pub enum Length {
-    Short,
-    Balanced,
-    Long,
 }
 
 /// 新 profile 的預設值（與手寫設定檔省略欄位時相同）；`model` 是空字串，Apple 以外要使用者填。
@@ -1240,18 +1274,12 @@ impl From<Config> for Settings {
                     temperature: p.temperature,
                     max_tokens: p.max_tokens,
                     candidates: p.candidates as u32,
-                    length: match p.length {
-                        LengthPref::Short => Length::Short,
-                        LengthPref::Balanced => Length::Balanced,
-                        LengthPref::Long => Length::Long,
-                    },
                     debounce_ms: p.debounce_ms,
                     timeout_ms: p.timeout_ms,
                     cloud: p.cloud,
                     api_key_env: p.api_key_env,
                     api_key_keychain: p.api_key_keychain,
                     effort: p.effort,
-                    min_confidence: p.min_confidence,
                     context_chars: p.context_chars as u32,
                 })
                 .collect(),
@@ -1391,11 +1419,11 @@ fn to_ai_profile(p: ProfileSettings) -> Result<(String, AiProfile), String> {
     if p.provider != Provider::Apple && p.model.trim().is_empty() {
         return Err(format!("AI profile「{name}」的模型不可空白"));
     }
-    if !p.temperature.is_finite() || !p.min_confidence.is_finite() {
+    if !p.temperature.is_finite() {
         return Err(format!("AI profile「{name}」的數值無效"));
     }
     if p.candidates == 0 {
-        return Err(format!("AI profile「{name}」的候選數至少要 1"));
+        return Err(format!("AI profile「{name}」的 AI 補充數至少要 1"));
     }
     let profile = AiProfile {
         provider: match p.provider {
@@ -1408,27 +1436,24 @@ fn to_ai_profile(p: ProfileSettings) -> Result<(String, AiProfile), String> {
         temperature: p.temperature,
         max_tokens: p.max_tokens,
         candidates: p.candidates as usize,
-        length: match p.length {
-            Length::Short => LengthPref::Short,
-            Length::Balanced => LengthPref::Balanced,
-            Length::Long => LengthPref::Long,
-        },
         debounce_ms: p.debounce_ms,
         timeout_ms: p.timeout_ms,
         cloud: p.cloud,
         api_key_env: non_blank(p.api_key_env),
         api_key_keychain: non_blank(p.api_key_keychain),
         effort: non_blank(p.effort),
-        min_confidence: p.min_confidence,
         context_chars: p.context_chars as usize,
+        length: Default::default(),
+        min_confidence: Default::default(),
     };
     Ok((name, profile))
 }
 
 /// 設定視窗「測試」按鈕送出的範例句子（固定文字，不含使用者打過的內容）。
-const TEST_CONTEXT: &str = "今天天氣很好，我們";
+/// 不可和 prompt 例子中的句子相同，否則模型照抄例子也會看起來正常。
+const TEST_CONTEXT: &str = "我們明天去";
 
-/// 測試結果：模型給的續寫（未排序、未去重）與實際耗時。
+/// 測試結果：模型給的關聯詞（和打字時一樣過濾過，可能是空的）與實際耗時。
 #[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct ProfileTest {
     pub suggestions: Vec<String>,
@@ -1454,23 +1479,29 @@ pub fn test_profile(profile: ProfileSettings) -> Result<ProfileTest, HiImeError>
         context: TEST_CONTEXT.into(),
         preedit: String::new(),
         n: profile.candidates,
-        length: profile.length,
         examples: Vec::new(),
-        vocab: Vec::new(),
     };
     let start = std::time::Instant::now();
     let result = runtime().block_on(async {
         tokio::time::timeout(std::time::Duration::from_secs(60), provider.complete(req)).await
     });
     let millis = start.elapsed().as_millis() as u64;
-    let suggestions = result
+    let raw = result
         .unwrap_or(Err(AiError::Timeout))
         .map_err(|e| match e {
             AiError::Timeout => HiImeError::Settings("等了 60 秒仍沒有回應".into()),
             e => HiImeError::Settings(e.to_string()),
         })?;
+    // 固定的範例句子，不需要詞庫判斷一個字的回聲。這裡不知道詞語目錄，不過濾簡體字與大陸用語。
+    let mut suggestions = clean_candidates(
+        raw,
+        TEST_CONTEXT,
+        &AssocIndex::default(),
+        &WordFilter::default(),
+    );
+    suggestions.truncate(profile.candidates);
     Ok(ProfileTest {
-        suggestions: suggestions.into_iter().map(|s| s.text).collect(),
+        suggestions,
         millis,
         timeout_ms: profile.timeout_ms,
     })
@@ -1553,8 +1584,15 @@ impl From<SessionResponse> for ImeResponse {
             commit: r.engine.commit,
             preedit: r.engine.preedit,
             candidates: r.engine.candidates,
-            suggestions: r.suggestions,
-            suggestion_local: r.local,
+            suggestions: r
+                .suggestions
+                .into_iter()
+                .map(|s| ImeSuggestion {
+                    typed: s.typed,
+                    text: s.text,
+                    local: s.local,
+                })
+                .collect(),
         }
     }
 }
@@ -1601,7 +1639,7 @@ mod tests {
         let r = s.handle_key(ImeKey::Enter, false, false);
         assert_eq!(r.commit, "你好");
         assert!(r.preedit.is_empty());
-        // 沒有設定檔：AI 停用，不會有建議。
+        // 送出句子後收起清單；沒有設定檔：AI 停用。
         assert!(r.suggestions.is_empty());
         assert!(s.on_suggestions().is_none());
     }
@@ -1646,7 +1684,6 @@ mod tests {
         .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         type_keys(&s, "su3cl3");
-        s.handle_key(ImeKey::Enter, false, false);
         rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         assert!(s.latest.lock().unwrap().is_some());
         assert!(s.on_suggestions().is_none());
@@ -1991,37 +2028,40 @@ mod tests {
         assert_eq!(core.privacy.learning_retention_days, 7);
     }
 
+    /// 其他測試也共用這份紀錄、同時在跑：累計到 100 次再清除，只看有沒有歸零重算。
     #[test]
     fn clear_learning_empties_shared_store() {
-        learn_store("").lock().unwrap().record(
-            "今天天氣很好",
-            "我們去公園",
-            hiime_core::learn::Signal::Typed,
-            true,
-            1_800_000_000,
-        );
-        learn_store("")
+        const PREFIX: &str = "今天天氣很好";
+        for _ in 0..100 {
+            let store = learn_store("");
+            let mut store = store.lock().unwrap();
+            store.record(
+                PREFIX,
+                "我們去公園",
+                hiime_core::learn::Signal::Accepted,
+                true,
+                1_800_000_000,
+            );
+            store.count_round(true, true, Some(true));
+        }
+        let counts = || {
+            let s = learning_stats(String::new());
+            [
+                s.recorded_accepted,
+                s.local_shown,
+                s.local_adopted,
+                s.ai_shown,
+            ]
+        };
+        assert!(learning_stats(String::new()).entries >= 1);
+        assert!(counts().iter().all(|n| *n >= 100));
+        clear_learning(String::new()).unwrap();
+        assert!(counts().iter().all(|n| *n < 100));
+        let hits = learn_store("")
             .lock()
             .unwrap()
-            .count_round(true, true, Some(true));
-        let st = learning_stats(String::new());
-        assert!(st.entries >= 1 && st.recorded_typed >= 1);
-        assert!(st.local_shown >= 1 && st.local_adopted >= 1 && st.ai_shown >= 1);
-        clear_learning(String::new()).unwrap();
-        let st = learning_stats(String::new());
-        assert_eq!(
-            st,
-            LearningStats {
-                entries: 0,
-                recorded_accepted: 0,
-                recorded_typed: 0,
-                recorded_rejected: 0,
-                local_shown: 0,
-                local_adopted: 0,
-                ai_shown: 0,
-                ai_adopted: 0,
-            }
-        );
+            .lookup(PREFIX, 1_800_000_000);
+        assert!(hits.is_empty());
     }
 
     #[test]
@@ -2044,13 +2084,42 @@ mod tests {
     }
 
     #[test]
-    fn response_carries_suggestion_local() {
+    fn response_carries_suggestions() {
+        let item = |typed: &str, text: &str, local| hiime_core::session::ListItem {
+            typed: typed.into(),
+            text: text.into(),
+            local,
+        };
         let r = ImeResponse::from(SessionResponse {
-            suggestions: vec![vec!["好".into()], vec!["嗎".into()]],
-            local: vec![true, false],
+            suggestions: vec![item("會議", "室", true), item("", "改期", false)],
             ..Default::default()
         });
-        assert_eq!(r.suggestion_local, [true, false]);
+        let want = |typed: &str, text: &str, local| ImeSuggestion {
+            typed: typed.into(),
+            text: text.into(),
+            local,
+        };
+        assert_eq!(
+            r.suggestions,
+            [want("會議", "室", true), want("", "改期", false)]
+        );
+    }
+
+    /// 沒有設定檔（錯字修正關閉、沒有 AI）時，注音照樣有本機的關聯詞，Option+N 帶入。
+    #[test]
+    fn suggestions_work_without_correction_or_ai() {
+        let s = bopomofo();
+        let r = type_keys(&s, "cjo4u4"); // 會議
+        assert_eq!(r.preedit, "會議");
+        assert_eq!(
+            (
+                r.suggestions[0].typed.as_str(),
+                r.suggestions[0].text.as_str()
+            ),
+            ("會議", "室")
+        );
+        let r = s.handle_key(ImeKey::Char { text: "1".into() }, false, true);
+        assert_eq!(r.commit, "會議室");
     }
 
     #[test]
@@ -2085,7 +2154,7 @@ mod tests {
                 s.profiles[1].name = s.profiles[0].name.clone()
             }),
             ("模型不可空白", |s| s.profiles[0].model = " ".into()),
-            ("候選數", |s| s.profiles[0].candidates = 0),
+            ("AI 補充數", |s| s.profiles[0].candidates = 0),
             ("數值無效", |s| s.profiles[0].temperature = f32::NAN),
             ("不存在", |s| s.ime[0].profile = "nope".into()),
             ("不存在", |s| s.apps[0].profile = "nope".into()),
@@ -2304,9 +2373,9 @@ mod tests {
             _temperature: f32,
             _max_tokens: u32,
         ) -> Result<String, HostModelError> {
-            assert!(instructions.contains("續寫助手"));
-            assert!(prompt.ends_with(TEST_CONTEXT));
-            Ok("```json\n[\"我們去公園\", \"出去玩\"]\n```".into())
+            assert!(instructions.contains("關聯詞助手"));
+            assert_eq!(prompt, format!("「{TEST_CONTEXT}」→"));
+            Ok("```json\n[\"明天去公園\", \"公園\", \"吃飯。\", \"爬山\", \"看電影\"]\n```".into())
         }
     }
 
@@ -2317,7 +2386,7 @@ mod tests {
         let p = default_profile_settings(Provider::Apple);
         assert!(p.model.is_empty());
         let r = test_profile(p).unwrap();
-        assert_eq!(r.suggestions, ["去公園", "出去玩"]);
+        assert_eq!(r.suggestions, ["公園", "吃飯", "爬山"]);
     }
 
     #[test]
@@ -2338,18 +2407,10 @@ mod tests {
         let p = default_profile_settings(Provider::Claude);
         assert_eq!(p.provider, Provider::Claude);
         assert!(p.name.is_empty() && p.model.is_empty());
+        assert_eq!((p.temperature, p.max_tokens, p.candidates), (0.3, 1024, 3));
         assert_eq!(
-            (p.temperature, p.max_tokens, p.candidates, p.length),
-            (0.3, 1024, 3, Length::Balanced)
-        );
-        assert_eq!(
-            (
-                p.debounce_ms,
-                p.timeout_ms,
-                p.min_confidence,
-                p.context_chars
-            ),
-            (300, 5000, 0.3, 300)
+            (p.debounce_ms, p.timeout_ms, p.context_chars),
+            (300, 5000, 300)
         );
         assert_eq!((p.endpoint, p.cloud, p.effort), (None, None, None));
         assert_eq!(
@@ -2382,9 +2443,9 @@ mod tests {
         s.reload_config(config_path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         type_keys(&s, "su3cl3");
-        s.handle_key(ImeKey::Enter, false, false);
         rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         // 詞庫沒有重載，打字照常。
+        s.reset();
         assert_eq!(type_keys(&s, "su3cl3").preedit, "你好");
     }
 
@@ -2484,26 +2545,27 @@ mod tests {
         assert_eq!(s.handle_key(ImeKey::Enter, false, false).commit, "月");
     }
 
+    /// 關聯字詞一律建立；錯字修正的資料看開關，之後開啟時只補建它。讀不到詞庫不記住，下次再試。
     #[test]
-    fn phrases_load_only_when_correction_is_on_and_failures_are_retried() {
+    fn lexicon_always_has_assoc_and_correction_data_only_when_on() {
         let cache = Mutex::new(None);
         let words = Arc::new(Words::default());
         let mut config = Config::default();
-        assert!(
-            lexicon_cached(&cache, &config, DICT, None, &words).is_none(),
-            "沒開錯字修正不載入"
-        );
-        assert!(cache.lock().unwrap().is_none());
-        config.correction.enabled = true;
         for bad in ["", "/nonexistent/dict.txt"] {
             assert!(lexicon_cached(&cache, &config, bad, None, &words).is_none());
             assert!(cache.lock().unwrap().is_none(), "讀不到不記住：{bad:?}");
         }
-        assert!(
-            lexicon_cached(&cache, &config, DICT, None, &words)
-                .is_some_and(|l| l.phrases.contains("你好"))
-        );
-        assert!(cache.lock().unwrap().is_some());
+        let off = lexicon_cached(&cache, &config, DICT, None, &words).unwrap();
+        assert!(off.assoc.contains("你好"));
+        assert!(off.correction.is_none(), "沒開錯字修正");
+        config.correction.enabled = true;
+        let on = lexicon_cached(&cache, &config, DICT, None, &words).unwrap();
+        assert!(on.correction.unwrap().phrases.contains("你好"));
+        assert!(Arc::ptr_eq(&on.assoc, &off.assoc));
+        // 又關掉：資料留著，但不給字根表當修正候選。
+        config.correction.enabled = false;
+        let off = lexicon_cached(&cache, &config, "", None, &words).unwrap();
+        assert!(off.correction.is_none());
     }
 
     /// 詞語檔測試用的目錄：`dict/dict.txt`（台、尼、泥）與 `dict/words/` 的內建詞語、拒收清單、簡體字，
@@ -2533,6 +2595,34 @@ mod tests {
         (dir, config, dict)
     }
 
+    /// AI 補充詞用詞語目錄的拒收清單過濾；清單改了，重新載入設定後用新的。
+    #[test]
+    fn ai_words_are_filtered_and_filter_follows_reload() {
+        let (dir, config, dict) = words_fixture("ai-filter", None);
+        let ai = "[profiles.p]\nprovider = \"ollama\"\nmodel = \"m\"\ndebounce_ms = 60000\n\
+                  [ime]\nbopomofo = \"p\"\n";
+        std::fs::write(&config, ai).unwrap();
+        let s = ImeSession::new_bopomofo(dict, config.clone(), Arc::new(NoopListener)).unwrap();
+        // 打一個字，直接放入 AI 結果（不等請求），回傳清單中 AI 的詞。
+        let ai_words = || -> Vec<String> {
+            s.reset();
+            type_keys(&s, "w96");
+            let mut session = s.lock();
+            let generation = session.generation();
+            let raw = ["软體", "短信", "便當"].map(String::from).to_vec();
+            let r = session.on_suggestions(generation, Ok(raw)).unwrap();
+            let ai = r.suggestions.into_iter().filter(|s| !s.local);
+            ai.map(|s| s.text).collect()
+        };
+        let before = ai_words();
+        std::fs::write(dir.join("dict/words/mainland-terms.txt"), "便當\n").unwrap();
+        s.reload_config(config).unwrap();
+        let after = ai_words();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(before, ["便當"]);
+        assert_eq!(after, ["短信"]);
+    }
+
     #[test]
     fn lexicon_is_rebuilt_with_words() {
         let (dir, config_path, dict) = words_fixture("lexicon-words", Some("台G\n"));
@@ -2543,10 +2633,11 @@ mod tests {
         let before = lexicon_cached(&cache, &config, &dict, None, &none).unwrap();
         let after = lexicon_cached(&cache, &config, &dict, None, &words).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!before.phrases.contains("台泥"));
-        assert!(after.phrases.contains("台泥"));
+        let phrases = |l: &Lexicon| l.correction.as_ref().unwrap().phrases.clone();
+        assert!(!phrases(&before).contains("台泥") && !before.assoc.contains("台泥"));
+        assert!(phrases(&after).contains("台泥") && after.assoc.contains("台泥"));
         // 打不出來的使用者詞也認得。
-        assert!(after.phrases.contains("台G"));
+        assert!(phrases(&after).contains("台G") && after.assoc.contains("台G"));
     }
 
     #[test]
@@ -2667,6 +2758,46 @@ mod tests {
         assert_eq!(ni_hao, "尼好");
         assert!(failed.contains(&"台泥".to_string()), "{failed:?}");
         assert!(!after.contains(&"台泥".to_string()), "{after:?}");
+    }
+
+    /// 字根表 session：錯字修正關閉也有關聯詞；詞語檔改了重新載入就用新的，換表後仍在。
+    #[test]
+    fn cin_suggestions_follow_words_reload_and_table_switch() {
+        let (dir, config, dict) = words_fixture("cin-assoc", Some("日台\n"));
+        for (id, ch) in [("a", "日"), ("b", "台")] {
+            std::fs::write(
+                dir.join(format!("{id}.cin")),
+                format!(
+                    "%keyname begin\na 甲\n%keyname end\n%chardef begin\na {ch}\n%chardef end\n"
+                ),
+            )
+            .unwrap();
+        }
+        let table = |id: &str| {
+            format!(
+                "[[cin_tables]]\nid = \"{id}\"\nname = \"{id}\"\nfile = \"{}\"\n",
+                dir.join(format!("{id}.cin")).display()
+            )
+        };
+        std::fs::write(&config, table("a") + &table("b")).unwrap();
+        let s = ImeSession::new_cin(config.clone(), dict, None, Arc::new(NoopListener)).unwrap();
+        // 打一個字（選字就送出）後的關聯詞；清掉前文，免得和上一次接在一起。
+        let list = || -> Vec<String> {
+            s.clear_context();
+            type_keys(&s, "a");
+            let r = s.handle_key(ImeKey::Space, false, false);
+            r.suggestions.into_iter().map(|s| s.text).collect()
+        };
+        let before = list();
+        std::fs::write(dir.join("words.txt"), "日泥\n台好\n").unwrap();
+        s.reload_config(config).unwrap();
+        let after = list();
+        s.switch_cin_table("b".into()).unwrap();
+        let switched = list();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(before, ["台"]);
+        assert_eq!(after, ["泥"]);
+        assert_eq!(switched, ["好"]);
     }
 
     #[test]

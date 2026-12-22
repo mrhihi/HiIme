@@ -4,7 +4,7 @@
 //! （只是 spawn，不等待）。結果經 callback 交回，並附上 generation：abort 與送出之間可能有競爭，
 //! 呼叫端要忽略不是最新一代的結果。
 //!
-//! 續寫與錯字修正（[`Scheduler::schedule_correction`]）各用一個 task，互不取消；兩者的 generation
+//! 關聯字詞與錯字修正（[`Scheduler::schedule_correction`]）各用一個 task，互不取消；兩者的 generation
 //! 由呼叫端各自計數，結果以 [`AiResult`] 區分。
 
 use std::sync::Arc;
@@ -13,13 +13,13 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use super::{AiError, AiProvider, CompletionRequest, CorrectionRequest, Suggestion};
+use super::{AiError, AiProvider, CompletionRequest, CorrectionRequest};
 use crate::engine::Fix;
 
 /// 一個 AI 請求的結果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum AiResult {
-    Completion(Result<Vec<Suggestion>, AiError>),
+    Completion(Result<Vec<String>, AiError>),
     Correction(Result<Vec<Fix>, AiError>),
 }
 
@@ -70,14 +70,14 @@ impl Scheduler {
         }));
     }
 
-    /// 取消進行中（含 debounce 等待中）的續寫請求。
+    /// 取消進行中（含 debounce 等待中）的關聯字詞請求。
     pub fn cancel(&mut self) {
         if let Some(h) = self.current.take() {
             h.abort();
         }
     }
 
-    /// 錯字修正：取消進行中的修正請求，等 debounce 後送出新請求；不影響續寫請求。
+    /// 錯字修正：取消進行中的修正請求，等 debounce 後送出新請求；不影響關聯字詞請求。
     pub fn schedule_correction(&mut self, generation: u64, req: CorrectionRequest) {
         self.cancel_correction();
         let provider = self.provider.clone();
@@ -111,10 +111,9 @@ impl Drop for Scheduler {
 mod tests {
     use super::*;
     use crate::ai::mock::MockProvider;
-    use crate::config::LengthPref;
     use std::sync::Mutex;
 
-    type Log = Arc<Mutex<Vec<(u64, Result<Vec<Suggestion>, AiError>)>>>;
+    type Log = Arc<Mutex<Vec<(u64, Result<Vec<String>, AiError>)>>>;
 
     fn req(preedit: &str) -> CompletionRequest {
         CompletionRequest {
@@ -122,9 +121,7 @@ mod tests {
             context: String::new(),
             preedit: preedit.into(),
             n: 3,
-            length: LengthPref::Balanced,
             examples: Vec::new(),
-            vocab: Vec::new(),
         }
     }
 
@@ -158,10 +155,7 @@ mod tests {
         advance(2).await;
         assert_eq!(calls.lock().unwrap().len(), 1);
         advance(100).await;
-        assert_eq!(
-            *log.lock().unwrap(),
-            vec![(1, Ok(vec![Suggestion::new("好")]))]
-        );
+        assert_eq!(*log.lock().unwrap(), vec![(1, Ok(vec!["好".to_string()]))]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -217,7 +211,7 @@ mod tests {
         );
         s.schedule(1, req("a"));
         s.schedule_correction(7, CorrectionRequest::default());
-        // 取消續寫不影響修正；新的修正請求取消舊的。
+        // 取消關聯字詞不影響修正；新的修正請求取消舊的。
         s.cancel();
         s.schedule_correction(8, CorrectionRequest::default());
         advance(2000).await;

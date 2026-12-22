@@ -2,9 +2,9 @@
 
 English | [繁體中文](README.zh-Hant.md)
 
-HiIme is a Traditional Chinese input method, macOS first with Windows planned. It supports Bopomofo (Zhuyin) and table-based input methods in the `.cin` format. It also uses AI to predict what you are about to write from your recent context; press Option+number to insert a suggestion.
+HiIme is a Traditional Chinese input method, macOS first with Windows planned. It supports Bopomofo (Zhuyin) and table-based input methods in the `.cin` format. As you type, it lists words that can follow what you have written, taken from the dictionary, your own past input and AI, in a dropdown like a search box; press Option+number or click to insert one.
 
-> Work in progress (MVP): a Rust core (Bopomofo, `.cin` tables, AI completion) and a macOS input method shell.
+> Work in progress (MVP): a Rust core (Bopomofo, `.cin` tables, related words, typo correction) and a macOS input method shell.
 
 - Design document (Chinese): [docs/design.md](docs/design.md)
 - Data sources and licenses: [data/SOURCES.md](data/SOURCES.md)
@@ -60,15 +60,15 @@ Sidebar pages:
 
 - **字根表 (Tables)**: the list of `.cin` tables. Import (shows how many entries loaded, or the error), rename, remove, and toggle "整段組字" (compose a whole phrase, send with Enter). Also shows the config file location.
 - **錯字修正 (Typo correction)**: mark likely typos, also ask AI, auto-correct learned typos, and your own auto-correct rules (one rule per row, wrong text on the left and correct text on the right; a malformed rule shows the reason below its row).
-- **詞語 (Words)**: built-in words (listed company short names from TWSE/TPEx and Taiwanese terms from OpenCC; they only appear as Bopomofo candidates and never change the default composition) and your own word file (`words.txt` next to the config file, one word per line, `#` for comments, an optional reading such as `台泥 ㄊㄞˊ-ㄋㄧˊ`). Import a text file, reveal the file in Finder, or reload after editing it. Mainland terms and words with simplified characters are skipped, with the reasons shown. Your words also take part in Bopomofo composition. Both kinds are known words for typo correction and are used for suggestions: completing a word you have started typing as a local candidate, ranking, and hints in the AI prompt (your own words go to cloud profiles only with "send learned text to cloud profiles" on).
-- **AI Profile**: add or remove AI profiles (Ollama, Claude, Apple's on-device model). Each profile has a Test button that sends a fixed sample sentence and shows the model's suggestions and the time taken. It warns when that time exceeds the timeout, because such results are dropped while typing.
+- **詞語 (Words)**: built-in words (listed company short names from TWSE/TPEx and Taiwanese terms from OpenCC; they only appear as Bopomofo candidates and never change the default composition) and your own word file (`words.txt` next to the config file, one word per line, `#` for comments, an optional reading such as `台泥 ㄊㄞˊ-ㄋㄧˊ`). Import a text file, reveal the file in Finder, or reload after editing it. Mainland terms and words with simplified characters are skipped, with the reasons shown. Your words also take part in Bopomofo composition. Both kinds are known words for typo correction and appear in the related-word list; the word files are used only on this Mac and are never sent to AI.
+- **AI Profile**: add or remove AI profiles (Ollama, Claude, Apple's on-device model). "AI 補充數" (AI words) is the most words AI may add to the end of the list (default 3). Each profile has a Test button that sends the sample sentence 「我們明天去」 and shows the short words AI would add after it and the time taken. It warns when that time exceeds the timeout, because such results are dropped while typing.
 - **AI 綁定 (AI bindings)**: which profile Bopomofo and the tables use. "字根表（預設）" (tables, default) applies to every table, and each table can override it. Per-app overrides take priority.
 - **隱私 (Privacy)**: how long and how much context is kept, apps whose context is never recorded, whether cloud profiles are allowed, and apps that may not use cloud profiles.
 - **學習 (Learning)**:
   - "Learn from selected and typed text" (on by default);
   - "Also send learned text to cloud profiles" (off by default);
   - retention in days (default 90) and the maximum number of entries (default 2000);
-  - learning statistics: learned entries, and how often local candidates and AI suggestions were adopted (see "Learning" below);
+  - learning statistics: learned entries, and how often local words and AI words were adopted (see "Learning" below);
   - "清除學習紀錄…" (clear learning data): clears immediately after confirmation, without pressing Save.
 - **顯示 (Display)**: apps in which a cursor mark is drawn inside the composing text.
 
@@ -119,11 +119,20 @@ If there is no table or it fails to load, keys pass through to the app, so typin
 | 1–9 | Pick a candidate; with more than 9, page with ← → or PageUp/PageDown |
 | Enter | Send the composed sentence (in a table without phrase composition, send the typed keystrokes); if a typo fix is selected with Tab, apply that fix instead |
 | Tab / Shift+Tab | With typo marks, cycle forward/backward through all fixes; otherwise passed to the input method or the app as usual |
-| Option+1–3 | Insert the Nth suggestion on the candidate window's suggestion line; while composing (even with candidates open or a syllable or keystrokes half typed), first send the composed sentence and drop the half-typed part |
+| Option+1–7, or click | Insert the Nth word in the related-word list; while composing (even with candidates open or a syllable or keystrokes half typed), first send the composed sentence, then the chosen word, and drop the half-typed part |
 | Control+Shift+Space | In table mode, switch to the next table (with two or more tables; half-typed keystrokes are cleared) |
-| Esc | With typo marks, clear all marks first; otherwise cancel suggestions; while composing, handled by the input method (Bopomofo clears the composition and the suggestions with it; with candidates open, only closes the candidates and keeps the suggestions) |
+| Esc | In order, one step per press: clear typo marks (auto-corrections are reverted at the same time), close the related-word list, then pass to the input method (Bopomofo clears the composition). With candidates open, close them first; with a syllable or keystrokes half typed, the input method clears those first |
 
-The top line of the input method menu shows the AI status: the active profile and model, the latest result (time taken and number of suggestions, a timeout or an error), or why AI is not used (for example, no profile is bound to this input method). Below it are "清除上下文快取" (clear context cache), "清除學習紀錄…" (clear learning data), "暫停 AI（本次工作階段）" (pause AI for this session), the table list (checked is current; click to switch), "匯入字根表…" (import table) and "偏好設定…" (Preferences).
+The top line of the input method menu shows the AI status: the active profile and model, the latest result (time taken and number of words added, a timeout or an error), or why AI is not used (for example, no profile is bound to this input method). Below it are "清除上下文快取" (clear context cache), "清除學習紀錄…" (clear learning data), "暫停 AI（本次工作階段）" (pause AI for this session), the table list (checked is current; click to switch), "匯入字根表…" (import table) and "偏好設定…" (Preferences).
+
+#### Related words
+
+As you type, the bottom of the candidate window lists up to 7 short words that can come next. For example, typing 「會議」 lists 「會議**室**」 and 「會議**記錄**」, with the part to be added in bold. Press the Option+number shown on the right, or click the row, to insert it; the next batch then appears.
+
+- Sources, in order: words you picked or typed before in a similar context (see "Learning" below), then the dictionary (including the built-in words and your own), at most 5 from the two together. AI words arrive a little later and are added at the end with a small gray "AI" tag, so the numbers already shown never change. AI words with simplified characters, or that are Mainland terms, are left out.
+- The list is rebuilt whenever the text changes. It closes when you send with Enter, press Esc, or the text ends with punctuation. While composing, the first Esc only closes the list; the next one clears the composition.
+- After function words such as 的, 了 or 是, the dictionary usually has nothing useful to add, so only learned words and AI words appear.
+- It works without AI; you just do not get the AI words. Nothing is shown in password fields, in apps whose context is not recorded, or while AI is paused.
 
 #### Typo correction
 
@@ -138,40 +147,38 @@ Turn it on in Preferences → 錯字修正 (off by default). Characters in the c
   - A pair takes effect after at least 2 accepts and more accepts than rejects; from then on its fix shows a small gray "常錯" (frequent typo) tag. Pressing Esc on a marked fix, or choosing the other way to fix the same error, counts as a reject.
   - In a remembered context (both the previous and the next character match a past fix), the threshold is relaxed. For example, after fixing 「我再家→我在家」, 「我再家裡」 also gets 再→在 marked. In other contexts the normal rule applies, so fluent sentences such as 「再見了朋友」 or 「我再說一次」 are not marked.
   - Tables: a character you often change to is offered even if it is not a homophone or same-code character (for example a neighboring-key slip), as long as the table has a code for it; applying it uses its shortest code. Bopomofo only strengthens existing homophone and near-homophone candidates.
-  - With AI correction on, the frequent typos relevant to the sentence and their contexts are also sent to the AI as hints (for cloud profiles, only with "Also send learned text to cloud profiles").
+  - With AI correction on, the frequent typos relevant to the sentence and their contexts are also sent to the AI as examples (for cloud profiles, only with "Also send learned text to cloud profiles").
   - Stored encrypted with the learning data, and cleared together with it.
 - Auto-correct (without pressing Tab):
   - Your own rules: in Preferences → 錯字修正, press "新增規則" (add rule) and fill in the wrong text on the left and the correct text on the right, with the same number of characters, for example 「我再家→我在家」. When the left side appears in the composing area, it is replaced by the right side. Longer rules are less likely to fire by mistake; 「再→在」 changes every 再. Bopomofo can only change to homophones and near-homophones; tables can change to any character the table has a code for.
   - Learned typos: with "學到的常錯字直接改" (auto-correct learned typos) on, a learned typo is also corrected automatically when the context matches, it has been accepted 3 or more times, and it has never been rejected. Off by default.
   - Auto-corrected characters get a dotted underline, and the first line of the candidate window shows "已改：再→在　Esc 復原" (changed: 再→在, Esc to undo). The first Esc reverts every auto-correction (a learned pair records a reject and is no longer auto-corrected), and reverted characters are not changed again; Enter sends as usual.
-- Detection runs locally with the dictionary and the learning data. With "也用 AI 判斷" (also ask AI) on and an AI profile bound to the input method, the AI is asked too, under the same privacy rules as completion (nothing is sent from blocked apps, password fields, or where cloud is not allowed).
+- Detection runs locally with the dictionary and the learning data. With "也用 AI 判斷" (also ask AI) on and an AI profile bound to the input method, the AI also proofreads the whole sentence in the composing area (without earlier text). Only changes that match a homophone, near-homophone or same-code candidate are used, and the result is dropped entirely if it changes too much or alters the length. Typos outside the candidates, such as 「因該」 or 「己經」, are not caught; with tables, you can add your own auto-correct rule for them. The privacy rules are the same as for related words (nothing is sent from blocked apps, password fields, or where cloud is not allowed).
 
 #### Learning
 
-After a suggestion appears, HiIme records what you write next, so later suggestions get closer to how you write:
+HiIme records the words you pick and what you type next, so the related words get closer to how you write:
 
 - What is recorded:
-  - a suggestion inserted with Option+number, or typed text that matches a suggestion;
-  - what you typed yourself instead of picking a suggestion (up to sentence-ending punctuation, a non-text key such as Enter, or 30 characters);
-  - suggestions you did not adopt, which are ranked lower later.
-  - Nothing is recorded if you edit with Backspace after sending (Backspace while composing does not count), or if no suggestion appeared.
+  - a word inserted from the list (Option+number or click), even a single character; words you do not pick are not recorded;
+  - what you type yourself after the list appears, at least 2 characters (up to sentence-ending punctuation, a non-text key such as Enter, or 30 characters). If you edit with Backspace after sending, what was collected is dropped and collection restarts from there (Backspace while composing does not count).
 - What it is used for:
-  - ranking suggestions: ones like what you picked or typed come first;
-  - examples sent to the AI, so it follows your wording and style;
-  - local candidates: when you start typing something you have typed before, they appear immediately without waiting for the AI (even with no AI configured; but without AI no AI suggestions appear, so nothing new is recorded and only past learning is used). Local candidates, which also include completions of words from the word file (see 詞語 under Settings), show a small gray "本機" (local) tag at the end of the line; an AI suggestion identical to one also counts as a local candidate.
+  - the top of the related-word list, at most 3 words: when the preceding text matches a past one (at least 4 characters, or all of it if it was shorter) and you have picked the word, or typed it at least twice;
+  - examples sent to the AI, so it follows your wording;
+  - typo correction, to know the words you use and the typos you often fix.
 - Statistics (the 學習 page in Preferences):
-  - the number of learned entries, and how many were recorded as selected, typed, or skipped;
-  - how often local candidates and AI suggestions appeared and were adopted, and the adoption rate. "Appeared" counts suggestion rounds (from when suggestions appear until what follows comes to a stop). A round counts as "adopted" if at least 2 characters matched a suggestion (inserted with Option+number or typed) before diverging, credited to the source of the last matching suggestion; pressing Esc alone is not an adoption.
+  - the number of learned entries, and how many times text was recorded as selected or typed;
+  - how often local words and AI words appeared and were adopted, and the adoption rate. Both are counted in rounds, from when the list appears until you finish a sentence (sentence-ending punctuation, Enter, 30 characters and so on). Only choosing a word with Option+number or a click counts as adopted, once per round, credited to the source of the last word chosen.
   - Counted since learning data was last cleared, stored encrypted with it, and reset when it is cleared; counted only with learning on, outside password fields and blocked apps.
 - Privacy:
   - Stored in `~/Library/Application Support/HiIme/learning.bin`, encrypted with a key kept in Keychain (service `HiIme Learning Key`). Choose "Always Allow" when macOS asks; if you deny it, learning data stays in memory only and is lost when the input method restarts.
   - Changes are written to the file about 30 seconds later; quitting the input method within that time loses the latest records.
   - Nothing is recorded or used in password fields or blocked apps.
-  - All input modes and apps share one store: what is learned in one app shows up in suggestions in others.
-  - By default it is used as examples only for local profiles. With "Also send learned text to cloud profiles" on, cloud profiles receive it too, except what was learned in apps on the "may not use cloud" list (local examples, ranking and local candidates still use it). Records from older versions do not know their source and are never sent to the cloud.
+  - All input modes and apps share one store: what is learned in one app shows up in the list in others.
+  - By default it is used as examples only for local profiles. With "Also send learned text to cloud profiles" on, cloud profiles receive it too, except what was learned in apps on the "may not use cloud" list (the related-word list and examples for local profiles still use it). Records from older versions do not know their source and are never sent to the cloud.
   - Turning learning off keeps the data and only stops recording and using it; use "清除學習紀錄" to delete it.
 
-Apple's on-device model (provider `apple`) uses the macOS Foundation Models on-device model: no network, no API key, and not subject to "allow cloud". It needs macOS 26 or later and a Mac that supports Apple Intelligence with it turned on. Otherwise the option is grayed out in Preferences with the reason, and a configured profile simply gives no suggestions; typing works as usual.
+Apple's on-device model (provider `apple`) uses the macOS Foundation Models on-device model: no network, no API key, and not subject to "allow cloud". It needs macOS 26 or later and a Mac that supports Apple Intelligence with it turned on. Otherwise the option is grayed out in Preferences with the reason, and a configured profile simply adds no words; typing works as usual.
 
 Ollama requests send `think: false`: models that think first (such as gemma4 or qwen3) would otherwise spend all of max tokens thinking and return nothing. After an idle model is unloaded, the first request reloads it and may exceed the timeout; raise the timeout if you often use a large model.
 
@@ -182,11 +189,11 @@ Ollama requests send `think: false`: models that think first (such as gemma4 or 
 3. Check that "HiIme 注音" and "HiIme 字根表（.cin）" both appear in the input source list and the menu bar icons look right.
 4. In TextEdit, Safari and Slack, test:
    - composing (for example `su3cl3` plus Enter gives 「你好」) and picking candidates (with paging);
-   - with an AI profile set up, a pause while typing shows a suggestion line in the candidate window; test Option+number and Esc;
+   - typing 「會議」 shows the related-word list, and with an AI profile set up, a short pause adds words tagged "AI" at the end; test Option+number and Esc, that rows highlight under the mouse, that one click inserts the word without the app losing focus, and that the list moves above the cursor near the bottom of the screen;
    - switching windows or clicking elsewhere sends or clears the composition correctly;
    - with phrase composition on for a table, chosen characters stay in the composing area, ← → and re-picking work, and Enter sends;
    - with typo correction on, homophone and near-homophone typos (and same-code typos in tables) are marked; Tab cycles, Enter applies, Esc clears the marks.
-5. Type in a password field and at a `sudo` prompt in Terminal; check that no AI suggestion appears and nothing remains after "清除上下文快取" (clear context cache).
+5. Type in a password field and at a `sudo` prompt in Terminal; check that no related-word list appears and nothing remains after "清除上下文快取" (clear context cache).
 6. Unplug the network or stop Ollama; check that typing is unaffected and does not stall.
 
 ## License

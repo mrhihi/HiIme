@@ -6,12 +6,11 @@
 //! 使用者詞參與注音組句；內建詞只當候選（[`crate::engine::bopomofo::Dictionary::add_candidate_words`]）。
 //!
 //! 防止大陸用語與簡體字混進來：[`WordFilter`] 收拒收清單（大陸用語）與簡體專用字，
-//! 內建與使用者的詞都要過濾，略過的詞記下原因給設定視窗顯示。
+//! 內建與使用者的詞都要過濾，略過的詞記下原因給設定視窗顯示。AI 補充的關聯詞也用它過濾。
 //!
-//! 詞語的用途：注音候選與錯字修正（加進注音詞庫），以及建議預測（[`WordIndex`]）。
+//! 詞語加進注音詞庫後，用在注音候選、錯字修正與關聯字詞（[`crate::assoc`]）。
 
-use std::collections::{BTreeMap, HashSet};
-use std::ops::Bound;
+use std::collections::HashSet;
 use std::path::Path;
 use std::{fmt, fs, io};
 
@@ -21,13 +20,6 @@ pub const BUILTIN_FILES: [&str; 2] = ["tw-companies.txt", "tw-phrases.txt"];
 pub const MAINLAND_FILE: &str = "mainland-terms.txt";
 /// 簡體專用字，一行一字。
 pub const SIMPLIFIED_FILE: &str = "simplified-chars.txt";
-
-/// 詞的來源。雲端 profile 只能送內建詞（公開資料），使用者詞要另外同意。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
-    Builtin,
-    User,
-}
 
 /// 詞被略過的原因。
 #[derive(Debug, Clone, PartialEq)]
@@ -51,7 +43,7 @@ impl fmt::Display for Skip {
 }
 
 /// 拒收清單與簡體專用字。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct WordFilter {
     mainland: HashSet<String>,
     simplified: HashSet<char>,
@@ -144,67 +136,6 @@ impl WordList {
     }
 }
 
-/// 給建議預測用的詞語索引（只收詞語檔的詞，不含注音詞庫）。
-#[derive(Debug, Default, PartialEq)]
-pub struct WordIndex {
-    words: BTreeMap<String, Source>,
-    /// 最長詞的字數。
-    max_len: usize,
-}
-
-impl WordIndex {
-    /// 同一個詞在內建與使用者詞語都有時算內建（公開資料，雲端也能送）。
-    pub fn new(builtin: &WordList, user: &WordList) -> Self {
-        let mut index = Self::default();
-        for (list, source) in [(builtin, Source::Builtin), (user, Source::User)] {
-            for word in &list.words {
-                index.max_len = index.max_len.max(word.text.chars().count());
-                index.words.entry(word.text.clone()).or_insert(source);
-            }
-        }
-        index
-    }
-
-    /// 已輸入文字結尾 2 字以上是某個詞的開頭時，回傳該詞剩下的部分與來源。
-    /// 結尾對上越多字的排越前面，同樣字數依詞的字典序；剩下部分相同的只留一個。
-    pub fn completions(&self, typed: &str) -> Vec<(&str, Source)> {
-        let starts: Vec<usize> = typed.char_indices().map(|(i, _)| i).collect();
-        let mut out: Vec<(&str, Source)> = Vec::new();
-        for k in (2..=starts.len().min(self.max_len.saturating_sub(1))).rev() {
-            let tail = &typed[starts[starts.len() - k]..];
-            for (word, source) in self
-                .words
-                .range::<str, _>((Bound::Included(tail), Bound::Unbounded))
-            {
-                let Some(rest) = word.strip_prefix(tail) else {
-                    break;
-                };
-                if !rest.is_empty() && !out.iter().any(|(r, _)| *r == rest) {
-                    out.push((rest, *source));
-                }
-            }
-        }
-        out
-    }
-
-    /// `text` 中出現的已知詞（2 字以上）與來源，依出現順序，重複的只留一個。
-    pub fn contains_in(&self, text: &str) -> Vec<(&str, Source)> {
-        let chars: Vec<char> = text.chars().collect();
-        let mut out: Vec<(&str, Source)> = Vec::new();
-        for start in 0..chars.len() {
-            for len in 2..=self.max_len.min(chars.len() - start) {
-                let piece: String = chars[start..start + len].iter().collect();
-                if let Some((word, source)) = self.words.get_key_value(&piece)
-                    && !out.iter().any(|(w, _)| w == word)
-                {
-                    out.push((word, *source));
-                }
-            }
-        }
-        out
-    }
-}
-
 /// 有內容的行：去掉 BOM 與前後空白，略過空行與 `#` 註解。
 fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.trim_start_matches('\u{feff}')
@@ -292,44 +223,5 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(texts(&list), ["台泥", "亞泥", "隨身碟"]);
         assert_eq!(list.skipped.len(), 1);
-    }
-
-    fn index() -> WordIndex {
-        let builtin = WordList::parse("台積電\n台泥\n台泥公司\n", &filter());
-        let user = WordList::parse("台泥\n我的詞語\n", &filter());
-        WordIndex::new(&builtin, &user)
-    }
-
-    #[test]
-    fn completions_need_two_chars_and_longer_word() {
-        let i = index();
-        assert_eq!(i.completions("我想買台積"), [("電", Source::Builtin)]);
-        assert_eq!(i.completions("我的詞"), [("語", Source::User)]);
-        assert!(i.completions("台").is_empty(), "只有 1 字");
-        assert!(i.completions("台積電").is_empty(), "已經打完");
-        assert!(i.completions("").is_empty());
-    }
-
-    #[test]
-    fn completions_prefer_longer_tail() {
-        // 「台泥公」對上 3 字排前面，「泥公」不是任何詞的開頭。
-        let builtin = WordList::parse("台泥公司\n公司法\n", &filter());
-        let i = WordIndex::new(&builtin, &WordList::default());
-        assert_eq!(i.completions("台泥公"), [("司", Source::Builtin)]);
-        assert_eq!(i.completions("的公司"), [("法", Source::Builtin)]);
-    }
-
-    #[test]
-    fn contains_in_lists_known_words_in_order() {
-        let i = index();
-        assert_eq!(
-            i.contains_in("台泥公司和我的詞語，還有台泥"),
-            [
-                ("台泥", Source::Builtin),
-                ("台泥公司", Source::Builtin),
-                ("我的詞語", Source::User),
-            ]
-        );
-        assert!(i.contains_in("台").is_empty());
     }
 }

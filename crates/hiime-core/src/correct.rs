@@ -471,7 +471,10 @@ fn best_alt<'a>(
 
 /// 把 `chars` 切成 1–4 字的詞，回傳分數總和最高的切法的分數，以及每個字在這個切法中所在詞的長度；
 /// 查不到的單字算 [`UNKNOWN_CHAR`]。
-fn best_segmentation(chars: &[char], score: &impl Fn(&str) -> Option<f64>) -> (f64, Vec<usize>) {
+pub(crate) fn best_segmentation(
+    chars: &[char],
+    score: &impl Fn(&str) -> Option<f64>,
+) -> (f64, Vec<usize>) {
     let n = chars.len();
     let mut best = vec![f64::NEG_INFINITY; n + 1];
     // 到第 end 個字為止的最佳切法中，最後一個詞的長度。

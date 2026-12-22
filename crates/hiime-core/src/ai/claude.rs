@@ -7,8 +7,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    AiError, AiProvider, BoxFuture, CompletionRequest, CorrectionRequest, Suggestion,
-    correction_prompt, parse_candidates, parse_fixes, system_prompt, user_prompt,
+    AiError, AiProvider, BoxFuture, CompletionRequest, CorrectionRequest, correction_prompt,
+    parse_candidates, parse_fixes, system_prompt, user_prompt,
 };
 use crate::config::AiProfile;
 use crate::engine::Fix;
@@ -52,7 +52,7 @@ impl Claude {
     }
 
     fn body(&self, req: &CompletionRequest) -> Value {
-        self.body_for(system_prompt(req.n, req.length), user_prompt(req))
+        self.body_for(system_prompt(req.n), user_prompt(req))
     }
 
     fn body_for(&self, system: String, user: String) -> Value {
@@ -93,11 +93,11 @@ impl Claude {
 }
 
 impl AiProvider for Claude {
-    fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<Suggestion>, AiError>> {
+    fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<String>, AiError>> {
         let sent = self.send(self.body(&req));
         Box::pin(async move {
             let (status, text) = sent.await?;
-            parse_response(status, &text, &req)
+            parse_response(status, &text)
         })
     }
 
@@ -106,22 +106,18 @@ impl AiProvider for Claude {
         let sent = self.send(self.body_for(system, user));
         Box::pin(async move {
             let (status, text) = sent.await?;
-            Ok(parse_fixes(&response_text(status, &text)?, &req.slots))
+            Ok(parse_fixes(
+                &response_text(status, &text)?,
+                &req.composed,
+                &req.slots,
+            ))
         })
     }
 }
 
-/// 解析 Messages API 回應成續寫。
-fn parse_response(
-    status: u16,
-    body: &str,
-    req: &CompletionRequest,
-) -> Result<Vec<Suggestion>, AiError> {
-    Ok(parse_candidates(
-        &response_text(status, body)?,
-        &format!("{}{}", req.context, req.preedit),
-        &req.preedit,
-    ))
+/// 解析 Messages API 回應成模型列的詞。
+fn parse_response(status: u16, body: &str) -> Result<Vec<String>, AiError> {
+    Ok(parse_candidates(&response_text(status, body)?))
 }
 
 /// Messages API 回應中模型輸出的文字：錯誤讀 `error.message`；拒答（`stop_reason == "refusal"`）
@@ -213,22 +209,16 @@ mod tests {
                        {"type":"text","text":"[\"去公園散步\", \"出去玩\"]"}],
             "stop_reason":"end_turn","stop_details":null,
             "usage":{"input_tokens":50,"output_tokens":20}}"#;
-        let r = parse_response(200, body, &CompletionRequest::default()).unwrap();
-        assert_eq!(
-            r,
-            vec![Suggestion::new("去公園散步"), Suggestion::new("出去玩")]
-        );
+        let r = parse_response(200, body).unwrap();
+        assert_eq!(r, vec!["去公園散步".to_string(), "出去玩".to_string()]);
     }
 
     #[test]
     fn truncated_output_is_tolerated() {
         let body = r#"{"type":"message","content":[{"type":"text","text":"[\n\"去公園散步\",\n\"出"}],
             "stop_reason":"max_tokens"}"#;
-        let r = parse_response(200, body, &CompletionRequest::default()).unwrap();
-        assert_eq!(
-            r,
-            vec![Suggestion::new("去公園散步"), Suggestion::new("出")]
-        );
+        let r = parse_response(200, body).unwrap();
+        assert_eq!(r, vec!["去公園散步".to_string(), "出".to_string()]);
     }
 
     #[test]
@@ -236,7 +226,7 @@ mod tests {
         let body = r#"{"type":"message","content":[{"type":"thinking","thinking":"","signature":"s"}],
             "stop_reason":"max_tokens"}"#;
         assert!(matches!(
-            parse_response(200, body, &CompletionRequest::default()),
+            parse_response(200, body),
             Err(AiError::Api(m)) if m.contains("max_tokens")
         ));
     }
@@ -245,7 +235,7 @@ mod tests {
     fn reports_api_error() {
         let body = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
         assert_eq!(
-            parse_response(401, body, &CompletionRequest::default()),
+            parse_response(401, body),
             Err(AiError::Api("HTTP 401：invalid x-api-key".into()))
         );
     }
@@ -254,10 +244,7 @@ mod tests {
     fn refusal_is_error() {
         let body = r#"{"type":"message","content":[],"stop_reason":"refusal",
             "stop_details":{"type":"refusal","category":null,"explanation":null}}"#;
-        assert!(matches!(
-            parse_response(200, body, &CompletionRequest::default()),
-            Err(AiError::Api(_))
-        ));
+        assert!(matches!(parse_response(200, body), Err(AiError::Api(_))));
     }
 
     #[test]
@@ -284,9 +271,7 @@ effort = "low"
             context: "今天".into(),
             preedit: String::new(),
             n: 3,
-            length: profile.length,
             examples: Vec::new(),
-            vocab: Vec::new(),
         });
         assert!(body.get("temperature").is_none());
         assert_eq!(body["output_config"]["effort"], "low");

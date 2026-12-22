@@ -1,51 +1,45 @@
-//! 輸入工作階段：把輸入引擎、上下文快取與 AI 建議串起來。外殼每個按鍵只呼叫 [`Session::handle_key`]，
-//! AI 結果經 callback 回到外殼後，在主執行緒呼叫 [`Session::on_suggestions`]。
+//! 輸入工作階段：把輸入引擎、上下文快取、關聯字詞與錯字修正串起來。外殼每個按鍵只呼叫
+//! [`Session::handle_key`]，AI 結果經 callback 回到外殼後，在主執行緒呼叫 [`Session::on_suggestions`]。
 //!
-//! AI 請求的上下文 =（前文, 目前這段）+ 引擎的 [`Engine::composed_text`]（注音組好的句子，不含未完成的
-//! 注音符號；字根表的字根不送）。建議是接在「已送出文字 + 組好的句子」之後的續寫。
+//! 關聯字詞：依「已輸入的文字」（目前這段已送出的文字 + 引擎的 [`Engine::composed_text`]，不含未完成的
+//! 符號或字根）列出可以接在後面的短詞，最多 [`MAX_SHOWN`] 個，外殼顯示成下拉清單。
+//! - 文字改變（組好的句子變了，或送出了文字）就重算；只動未完成的符號或字根不重算。
+//! - 來源依序是：學習紀錄（最多 [`LEARNED_MAX`] 個）、詞庫（見 [`crate::assoc`]），兩者合計最多
+//!   [`LOCAL_MAX`] 個；AI 的結果回來後接在最後面，已顯示的項目不重排，Option+N 才不會對到別的詞。
+//! - 每一項是「已輸入的部分」和「要補上的部分」（[`ListItem`]），帶入時只送出補上的部分。
+//! - Option+1..9：帶入第 N 個。組字中（候選窗開著、有未完成的符號也可以）先送出組好的句子
+//!   （不含未完成的符號或字根，同 [`Session::flush`]），再接上選的詞，然後列出下一批。
+//! - 收起清單：按 Enter 送出句子、按 Esc、結尾是標點或空白，或按了交給 App 的其他非文字鍵。收起後
+//!   文字沒變就不再出現。沒有未完成的符號、候選窗也沒開時，Esc 只收清單，不清組字區；清單已收起才
+//!   交給引擎。
+//! - 外殼讀到的游標前文和清單所接的文字對不上時（例如用滑鼠移動了游標）也收起，見
+//!   [`Session::set_text_before`]。
+//! - 暫停 AI、排除的 App／欄位時不顯示；沒有 AI profile 時照樣顯示本機的。
+//!
+//! AI 請求帶前文、目前這段與組好的句子。
 //! - 外殼讀得到 App 中游標前的文字時（[`Session::set_text_before`]）用它，以最後一個換行切成前文與
 //!   目前這段；讀不到時用上下文快取的段落（見 [`crate::context`]）。合計不超過 profile 的 `context_chars`。
-//! - 學習紀錄的查詢與回合用「目前這段 + 組好的句子」，不帶前文。
+//! - 每次重算或收起清單都換 generation，舊的結果不顯示。
+//! - 學習紀錄中類似情境的詞放進 prompt 當範例，雲端 profile 要另外開啟 `learning_to_cloud`。
 //!
-//! 建議最多 [`MAX_SHOWN`] 個，外殼顯示在候選窗的第二行。按鍵規則（有建議時才生效，其餘交給引擎）：
-//! - Option+1..3：帶入第 N 個建議的全部。組字中（候選窗開著、有未完成的符號也可以）先送出
-//!   組好的句子（不含未完成的符號或字根，同 [`Session::flush`]），再帶入。
-//! - Esc：沒在組字時取消建議；組字中交給引擎。
-//! - Tab 留給錯字修正（見下方），和建議無關；沒有修正標示時交給引擎（引擎不吃就交給 App）。
-//!
-//! 送出（含帶入建議）的文字都記入上下文快取。每個按鍵後，比對「這次送出的文字 + 新的組好句子」是否
-//! 以建議所接的那段組好句子開頭：是就把多出來的部分當成已輸入，推進建議（例如按 Enter 送出組好的句子
-//! 時建議保留）；否則清掉建議。
-//! 沒有建議時，要送的請求內容（快取 + 組好的句子）有變才（重新）排程；只動未完成符號不觸發。
-//!
-//! 學習（見 [`crate::learn`]）：顯示建議時開始一個「建議回合」，記下使用者接下去的內容。
-//! - 帶入或打字吻合建議時繼續；建議用完（整個帶入或打完）時結束，記為選取。
-//! - 打的和建議不同或按 Esc 時標成分歧，之後送出的文字繼續收集，到句末標點（。！？；換行）
-//!   或收滿 30 字才結束，記為自行輸入（回合中用 Tab 帶入過則仍記為選取）。
-//! - 交給 App 的非文字鍵（Enter、方向鍵…）、`reset`、`set_app`、新的建議出現時也結束回合；
-//!   交給 App 的 Backspace（改已送出的文字）把回合丟掉，不記錄。組字中的 Backspace 不影響。
-//! - 結束時接下去的內容至少 2 字才記錄；顯示過、但和它不互為前綴的建議記為略過。
+//! 學習（見 [`crate::learn`]）：
+//! - 點選時立刻記一筆「點選」。沒選的詞不記錄。
+//! - 自行輸入的內容以「回合」收集：清單出現時開始（已輸入不足 2 字時紀錄查不到，延到下一次），記下
+//!   接下去打的內容，至少 2 字才寫入。清單每個字都會換，不影響進行中的回合。
+//! - 句末標點（。！？；換行）、收滿 30 字、交給 App 的非文字鍵（Enter、方向鍵…）、`reset`、`set_app`、
+//!   游標移到別處（[`Session::set_text_before`]）結束回合；點選時寫入到目前為止的內容，從選的詞後面繼續收集。交給 App 的 Backspace（改已送出的
+//!   文字）把收集到的內容丟掉重來；組字中的 Backspace 不影響。
+//! - 回合結束時累計統計（[`crate::learn::LearnStats`]）：顯示過本機／AI 的詞各算一次，有點選就算採用，
+//!   一回合只算一次。
 //! - 安全輸入、黑名單 App、學習關閉時不記錄也不使用。
-//! - 回合結束時也累計統計（[`crate::learn::LearnStats`]）：顯示過本機候選／AI 建議各算一次；
-//!   分歧前已有至少 2 字吻合某個候選（Tab、Shift+Tab 帶入或打字吻合）就算採用，依最後吻合的候選
-//!   來源計入本機或 AI。交給 App 的 Backspace 丟掉的回合仍累計統計，只是不寫入紀錄。
-//!
-//! 學習紀錄的用法：AI 結果排序加權、放進 prompt 當範例（雲端 profile 要另外開啟），以及本機候選：
-//! 沒有建議時，紀錄的 prefix 與已輸入結尾相同至少 4 字、而且被選取過或自己打過至少 2 次，
-//! 就不等 AI 立即顯示；AI 結果回來時和本機候選一起排序合併（和本機候選同一句的算本機）。
-//! 沒有 AI profile 時本機候選照樣顯示。回應的 `local` 標出哪些建議是本機候選，給外殼標示。
-//!
-//! 詞語檔的詞（[`Session::set_words`]，見 [`crate::words`]）用在建議預測：
-//! - 本機候選：已輸入結尾（至少 2 字）是某個詞的開頭時，詞剩下的部分最多 [`WORD_COMPLETIONS_MAX`] 個，
-//!   和學習紀錄的本機候選一起排序（學習關閉時也有；統計算本機候選）。
-//! - 排序：候選含詞，或和已輸入結尾接成詞時加分（見 [`rank`]）。
-//! - prompt：可以補完的詞與上下文中出現的詞（[`CompletionRequest::vocab`]）。雲端 profile 只帶內建詞，
-//!   使用者詞和範例一樣要開啟 `learning_to_cloud`。
+//! - 顯示的條件：紀錄的 prefix 與已輸入結尾相同至少 4 字（prefix 本身較短時要整個相同），而且點選過或
+//!   自己打過至少 2 次。點選過的短詞照原樣顯示；自己打的內容和舊版的整句只取第一個詞，
+//!   沒點選過而取出來全是虛字的不顯示。
 //!
 //! 錯字修正（`[correction]` 開啟時，見 [`crate::correct`]）：
 //! - 組好的句子改變時：重新做本機判斷（詞語來自 [`Session::set_phrases`] 與學習紀錄），丟掉舊的
 //!   AI 修正，並排程新的 AI 修正（`use_ai` 開啟、有可用的 AI profile、句子至少 2 字、有可修正的位置）。
-//!   AI 的隱私規則和續寫相同：排除的 App／欄位、不可用雲端時沒有 AI profile，就不送。
+//!   AI 的隱私規則和關聯字詞相同：排除的 App／欄位、不可用雲端時沒有 AI profile，就不送。
 //! - 修正分組（[`Choice`]）：一個修正，加上修同一個錯的另一個選擇（本機規則找到的，或衝突的 AI 修正）。
 //! - AI 修正回來時，generation 與組好的句子都沒變才合併：動到本機修正（或它的另一個選擇）位置的 AI 修正
 //!   不蓋掉本機的，那組還沒有另一個選擇時當另一個選擇，否則丟掉；其他的自成一組。
@@ -56,7 +50,7 @@
 //!   - Enter：有選到時套用它，同組的另一個選擇一起拿掉，其他組留著（位置跟著字數變化位移），不送出；
 //!     沒選時照常交給引擎（送出句子）。
 //!   - Esc：清掉全部標示，句子沒變就不再標示。
-//! - 套用後句子沒變就不再重新判斷。套用修正不算帶入建議。
+//! - 套用後句子沒變就不再重新判斷。
 //! - 標示只留對引擎目前可修正位置仍成立的修正（修正不成立而另一個選擇成立時改標另一個）：候選窗關閉後
 //!   （改選成同一個字詞時句子沒變，但該位置已固定）、AI 修正合併後、按 Tab 與 Enter 時都會重新檢查。
 //! - Enter 或 Esc 處理修正時會取消進行中的 AI 修正請求。有未完成的符號或字根時，Esc 照舊先交給引擎清掉它們。
@@ -71,32 +65,28 @@ use tokio::runtime::Handle;
 use crate::ai::scheduler::{OnResult, Scheduler};
 use crate::ai::{
     AiError, AiProvider, CompletionRequest, CorrectionRequest, MAX_EXAMPLES, MAX_HABIT_HINTS,
-    MAX_LOCAL_EXAMPLES, MAX_VOCAB, MIN_EXAMPLE_COMMON, Suggestion, build_provider, rank::rank,
+    MAX_LOCAL_EXAMPLES, MAX_WORD_CHARS, MIN_EXAMPLE_COMMON, build_provider, clean_candidates,
 };
-use crate::config::{AiProfile, Config, DEFAULT_CONTEXT_CHARS, LengthPref, ProviderKind};
+use crate::assoc::{AssocIndex, TAIL_CHARS, is_common};
+use crate::config::{AiProfile, Config, DEFAULT_CONTEXT_CHARS, ProviderKind};
 use crate::context::{ContextCache, split_context};
 use crate::correct::{
     AutoRule, Choice, FixHabits, Habit, PhraseSet, auto_fixes, char_pair, local_fixes,
     parse_auto_rules,
 };
 use crate::engine::{Engine, EngineResponse, Fix, Key};
-use crate::learn::{
-    Hit, LearnStore, MAX_PREFIX_CHARS, MAX_TEXT_CHARS, MIN_TEXT_CHARS, Signal, clip, save_later,
-    tail,
-};
-use crate::words::{Source, WordIndex};
+use crate::learn::{Hit, LearnStore, MAX_TEXT_CHARS, MIN_COMMON_CHARS, Signal, clip, save_later};
+use crate::words::WordFilter;
 
-/// 本機候選：prefix 與已輸入結尾至少要有幾個字相同。
-const LOCAL_MIN_COMMON: usize = 4;
-/// 本機候選最多幾個。
-const LOCAL_MAX: usize = 3;
-/// 詞語檔的補完最多幾個當本機候選。
-const WORD_COMPLETIONS_MAX: usize = 2;
-/// 最多顯示幾個建議（候選窗第二行，Option+1..3 帶入）。
-pub const MAX_SHOWN: usize = 3;
-/// 分歧前吻合候選至少幾個字才算採用（統計用）。
-const ADOPT_MIN_CHARS: usize = 2;
-/// 分歧後收集自行輸入內容時，遇到這些字元就結束回合。
+/// 學習紀錄當關聯詞：prefix 與已輸入結尾至少要有幾個字相同（prefix 較短時整個相同）。
+const LEARNED_MIN_COMMON: usize = 4;
+/// 學習紀錄最多佔幾個，留位置給詞庫。
+const LEARNED_MAX: usize = 3;
+/// 本機的關聯詞（學習紀錄與詞庫）最多幾個，留位置給 AI。
+pub const LOCAL_MAX: usize = 5;
+/// 清單最多幾個。
+pub const MAX_SHOWN: usize = 7;
+/// 收集自行輸入的內容時，遇到這些字元就結束回合。
 const SENTENCE_END: [char; 5] = ['。', '！', '？', '；', '\n'];
 
 /// 和按鍵一起送進來的修飾鍵。
@@ -107,14 +97,23 @@ pub struct Modifiers {
     pub option: bool,
 }
 
+/// 關聯字詞清單的一項。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListItem {
+    /// 已輸入的部分（已輸入文字的最後一個詞），只供顯示；沒有適合的詞時是空的。
+    pub typed: String,
+    /// 要補上的部分，帶入時送出。
+    pub text: String,
+    /// 來自本機（學習紀錄或詞庫），不是 AI 給的。
+    pub local: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionResponse {
-    /// 引擎回應；帶入建議時 `commit` 是帶入的文字。
+    /// 引擎回應；帶入關聯詞時 `commit` 是組好的句子加上補上的部分。
     pub engine: EngineResponse,
-    /// 目前的建議（最多 [`MAX_SHOWN`] 個），每個建議是剩下尚未帶入的分段；空表示沒有建議。
-    pub suggestions: Vec<Vec<String>>,
-    /// 和 `suggestions` 同順序：是否為本機候選（學習紀錄或詞語檔的補完，不是 AI 給的）。
-    pub local: Vec<bool>,
+    /// 目前的關聯字詞（最多 [`MAX_SHOWN`] 個），第 N 個用 Option+N 帶入；空表示不顯示清單。
+    pub suggestions: Vec<ListItem>,
     /// 組字區中自動改過的字（外殼加虛底線並列出「已改」，Esc 復原），依位置排序。
     pub auto: Vec<AutoMark>,
     /// 組字區中要標示的錯字修正，依位置排序。
@@ -164,7 +163,7 @@ fn applied(text: &str, f: &Fix) -> Option<String> {
     Some(chars.into_iter().collect())
 }
 
-/// 一個錯字修正標示：preedit 中從第 `start` 個字元起的 `len` 個字元建議換成 `to`；
+/// 一個錯字修正標示：preedit 中從第 `start` 個字元起的 `len` 個字元可以換成 `to`；
 /// `alt` 是修同一個錯的另一種改法，可能在另一個位置。`habit` 表示這是使用者常修正的錯字
 /// （外殼標「常錯」）。
 #[derive(Debug, Clone, PartialEq)]
@@ -176,27 +175,31 @@ pub struct Mark {
     pub habit: bool,
 }
 
-/// 一個建議回合：從顯示建議起，到使用者接下去的內容告一段落，結束時寫入學習紀錄。
+/// 一個回合：從清單出現起，收集使用者自己接下去打的內容，並累計統計。
+#[derive(Default)]
 struct Episode {
-    /// 出建議時已輸入文字（上下文 + 組好的句子）的結尾。
+    /// 收集起點之前的已輸入文字。
     prefix: String,
-    /// 顯示過的建議（完整文字）與是否為本機候選。
-    shown: Vec<(String, bool)>,
-    /// 回合開始時的組好句子；建議接在它之後。
+    /// 收集起點時的組好句子；收集的內容接在它之後。
     base: String,
-    /// 回合開始後送出的文字。
+    /// 收集起點之後送出的文字。
     committed: String,
-    /// 回合中用 Tab 帶入過建議。
-    tab: bool,
-    /// 打的內容和建議不同，或按了 Esc。
-    diverged: bool,
-    /// 分歧前吻合候選的字數，與最後吻合的候選是否為本機候選（統計用）。
-    adopted_chars: usize,
-    adopted_local: bool,
+    /// 回合中顯示過本機／AI 的關聯詞。
+    local_shown: bool,
+    ai_shown: bool,
+    /// 最後一次點選的是否為本機的詞；`None` 表示沒有點選。
+    adopted_local: Option<bool>,
 }
 
 impl Episode {
-    /// 回合開始後接下去的內容 = 送出的文字 + 目前組好的句子，去掉開頭的 `base`；
+    /// 從目前的位置重新開始收集，丟掉已收集的內容；統計不變。
+    fn restart(&mut self, prefix: String, base: String) {
+        self.prefix = prefix;
+        self.base = base;
+        self.committed.clear();
+    }
+
+    /// 收集起點之後的內容 = 送出的文字 + 目前組好的句子，去掉開頭的 `base`；
     /// 使用者改掉了 `base`（prefix 已不可靠）時回傳 `None`。
     fn taken(&self, composed: &str) -> Option<String> {
         format!("{}{composed}", self.committed)
@@ -227,18 +230,17 @@ pub struct Session {
     /// 使用者暫停 AI（本次工作階段）。
     ai_paused: bool,
     generation: u64,
-    /// 已排程或進行中、尚未收到結果的請求；內容相同時不重排程。
-    pending: Option<CompletionRequest>,
     preedit: String,
     /// preedit 中的游標（字元數）。
     cursor: usize,
     /// 引擎候選窗是否開著。
     candidates_open: bool,
-    /// 建議所接的組好句子（上一次按鍵後的 `composed_text`）。
+    /// 組好的句子（上一次按鍵後的 `composed_text`）。
     base: String,
-    suggestions: Vec<Vec<String>>,
-    /// 和 `suggestions` 平行：是否為本機候選。
-    suggestion_local: Vec<bool>,
+    /// 目前顯示的關聯字詞。
+    suggestions: Vec<ListItem>,
+    /// 清單（與進行中的 AI 請求）所接的已輸入文字。
+    listed_for: String,
     /// 沒有使用 AI 時的原因，給 [`Session::ai_status`] 顯示。
     ai_off: String,
     /// 目前 profile 最近一次收到的結果摘要；換 profile 時清掉。
@@ -248,14 +250,12 @@ pub struct Session {
     /// 學習紀錄，多個工作階段（注音、字根表）共用。
     learn: Arc<Mutex<LearnStore>>,
     episode: Option<Episode>,
-    /// 目前的建議只有本機候選（AI 結果還沒回來）；AI 結果回來時合併。
-    local_only: bool,
-    /// 上次找本機候選時的已輸入文字；沒變就不再找，Esc 取消的本機候選不會在下個按鍵又出現。
-    local_for: String,
     /// 錯字修正用的已知詞語（注音詞庫），多個工作階段共用。
     phrases: Arc<PhraseSet>,
-    /// 詞語檔的詞（建議預測用），多個工作階段共用。
-    words: Arc<WordIndex>,
+    /// 關聯字詞索引（注音詞庫與詞語檔的詞），多個工作階段共用。
+    assoc: Arc<AssocIndex>,
+    /// 過濾 AI 補充詞中的簡體字與大陸用語，多個工作階段共用。
+    word_filter: Arc<WordFilter>,
     /// 目前標示的錯字修正（每組是一個修正與它的另一個選擇），依位置排序。
     fixes: Vec<Choice>,
     /// Tab 選到的修正：[`Session::options`] 中的索引；`None` 表示還沒選。
@@ -293,22 +293,20 @@ impl Session {
             secure: false,
             ai_paused: false,
             generation: 0,
-            pending: None,
             preedit: String::new(),
             cursor: 0,
             candidates_open: false,
             base: String::new(),
             suggestions: Vec::new(),
-            suggestion_local: Vec::new(),
+            listed_for: String::new(),
             ai_off: String::new(),
             last_outcome: None,
             requested_at: None,
             learn: Arc::new(Mutex::new(LearnStore::in_memory())),
             episode: None,
-            local_only: false,
-            local_for: String::new(),
             phrases: Arc::new(PhraseSet::default()),
-            words: Arc::new(WordIndex::default()),
+            assoc: Arc::new(AssocIndex::default()),
+            word_filter: Arc::new(WordFilter::default()),
             fixes: Vec::new(),
             fix_selected: None,
             dismissed: String::new(),
@@ -335,9 +333,14 @@ impl Session {
         self.phrases = phrases;
     }
 
-    /// 換成共用的詞語檔索引（預設是空的）。
-    pub fn set_words(&mut self, words: Arc<WordIndex>) {
-        self.words = words;
+    /// 換成共用的關聯字詞索引（預設是空的）。
+    pub fn set_assoc(&mut self, assoc: Arc<AssocIndex>) {
+        self.assoc = assoc;
+    }
+
+    /// 換成共用的詞語過濾（預設是空的，不過濾）。
+    pub fn set_word_filter(&mut self, filter: Arc<WordFilter>) {
+        self.word_filter = filter;
     }
 
     fn apply_learn_limits(&self) {
@@ -349,7 +352,7 @@ impl Session {
         );
     }
 
-    /// 切換目前的 App 或欄位狀態（`secure` 為安全輸入／密碼欄位）。重新決定 AI profile，並清掉建議。
+    /// 切換目前的 App 或欄位狀態（`secure` 為安全輸入／密碼欄位）。重新決定 AI profile，並收起清單。
     pub fn set_app(&mut self, app: &str, secure: bool) {
         self.finish_episode();
         self.text_before = None;
@@ -426,7 +429,7 @@ impl Session {
         })
     }
 
-    /// 換成新的設定（設定視窗存檔後），以目前的 App／欄位重新決定 AI profile 並清掉建議；
+    /// 換成新的設定（設定視窗存檔後），以目前的 App／欄位重新決定 AI profile 並收起清單；
     /// 暫停狀態與上下文快取保留。同名 profile 內容可能改了，所以先丟掉現有的 provider 再重建。
     pub fn set_config(&mut self, config: Config) {
         self.context.set_privacy(&config.privacy);
@@ -456,20 +459,20 @@ impl Session {
         self.set_app(&app, self.secure);
     }
 
-    /// 換掉輸入引擎（例如字根表換表），清掉組字狀態與建議。
+    /// 換掉輸入引擎（例如字根表換表），清掉組字狀態與清單。
     pub fn set_engine(&mut self, engine: Box<dyn Engine>) {
         self.engine = engine;
         self.reset();
     }
 
-    /// 暫停或恢復 AI。暫停時停掉排程並清掉建議，上下文快取照常記錄。
+    /// 暫停或恢復 AI。暫停時停掉排程並收起清單，上下文快取照常記錄。
     pub fn set_ai_paused(&mut self, paused: bool) {
         self.ai_paused = paused;
         let app = self.app.clone();
         self.set_app(&app, self.secure);
     }
 
-    /// 清除組字狀態與建議（例如焦點切換時），不送出任何文字；上下文快取保留。
+    /// 清除組字狀態與清單（例如焦點切換時），不送出任何文字；上下文快取保留。
     pub fn reset(&mut self) {
         self.finish_episode();
         self.text_before = None;
@@ -524,6 +527,7 @@ impl Session {
         self.fix_selected = None;
         self.cancel_correction();
         self.dismissed = self.base.clone();
+        self.refresh_suggestions();
         self.respond(EngineResponse {
             consumed: true,
             ..r
@@ -573,14 +577,27 @@ impl Session {
         self.preedit.clear();
         self.cursor = 0;
         self.candidates_open = false;
-        self.on_text(&text);
+        self.on_text(&text, false);
         text
     }
 
-    /// 外殼讀到的 App 中游標前的文字；`None` 或空字串時改用上下文快取。不寫入快取。
+    /// 外殼在組字區是空的時候讀到的、App 中游標前的文字；`None` 或空字串時改用上下文快取。不寫入快取。
+    /// 結尾和清單所接的文字不同時（游標移到別處、貼上文字…）收起清單，進行中的 AI 結果也作廢。
+    /// 不重算：這次按鍵可能就是 Option+N，會送出使用者沒看過的詞。和原本的目前這段不同時結束學習回合，
+    /// 移動前後打的內容才不會接成同一筆。讀不到時無從判斷，清單與回合照舊。
     pub fn set_text_before(&mut self, text: Option<String>) {
         // 空字串視同讀不到：之後送出的文字不接在它後面，免得只剩剛送出的字、蓋掉快取。
-        self.text_before = text.filter(|t| !t.is_empty());
+        let text = text.filter(|t| !t.is_empty());
+        if let Some(text) = &text {
+            let current = text.rsplit('\n').next().unwrap_or("");
+            if !same_tail(current, &self.listed_for) {
+                self.clear_suggestions();
+            }
+            if self.episode.is_some() && !same_tail(current, &self.split_context().1) {
+                self.finish_episode();
+            }
+        }
+        self.text_before = text;
     }
 
     /// 目前的（前文, 目前這段）：有游標前文就用它，否則用上下文快取；合計不超過 profile 的
@@ -596,14 +613,14 @@ impl Session {
         }
     }
 
-    /// 清除所有上下文快取與目前的建議。
+    /// 清除所有上下文快取與目前的清單。
     pub fn clear_context(&mut self) {
         self.context.clear_all();
         self.episode = None;
         self.clear_suggestions();
     }
 
-    /// 學習紀錄清除後呼叫：丟掉進行中的回合（不寫入）與目前的建議（可能是清除前學到的本機候選），
+    /// 學習紀錄清除後呼叫：丟掉進行中的回合（不寫入）與目前的清單（可能有清除前學到的詞），
     /// 上下文快取不動。
     pub fn discard_learning(&mut self) {
         self.episode = None;
@@ -615,19 +632,17 @@ impl Session {
         self.generation
     }
 
-    /// 收到 AI 結果。不是最新一代、出錯或排序後沒有候選時回傳 `None`；否則回傳新的建議狀態。
-    /// 正在顯示本機候選時，和 AI 結果一起排序合併，只留前 [`MAX_SHOWN`] 個。
+    /// 收到 AI 結果：過濾後接在目前的清單後面，最多加 profile 的 `candidates` 個，已顯示的項目不動。
+    /// 不是最新一代、出錯或沒有新的詞時回傳 `None`；否則回傳新的狀態。
     pub fn on_suggestions(
         &mut self,
         generation: u64,
-        result: Result<Vec<Suggestion>, AiError>,
+        result: Result<Vec<String>, AiError>,
     ) -> Option<SessionResponse> {
-        if generation != self.generation || (!self.suggestions.is_empty() && !self.local_only) {
+        if generation != self.generation {
             return None;
         }
-        self.pending = None;
-        let (background, current) = self.split_context();
-        let history = join_context(&background, &current);
+        let typed = self.typed();
         let ai = self.ai.as_ref()?;
         // 耗時從排程算起，扣掉 debounce 才是等模型的時間。
         let secs = self
@@ -652,46 +667,26 @@ impl Session {
                 return None;
             }
         };
-        let typed = format!("{current}{}", self.base);
-        let hits = self.lookup(&typed);
-        let local: Vec<String> = self.suggestions.iter().map(|c| c.concat()).collect();
-        let words = self.words.clone();
-        let raw = local
-            .iter()
-            .map(|t| Suggestion::new(t.clone()))
-            .chain(raw)
-            .collect();
-        let mut ranked = rank(
-            raw,
-            &history,
-            ai.profile.length,
-            ai.profile.min_confidence,
-            &hits,
-            local.len(),
-            &|t| forms_known_word(&words, &typed, t),
-        );
-        ranked.truncate(MAX_SHOWN);
-        self.last_outcome = Some(if ranked.is_empty() {
-            format!("上次：{secs:.1} 秒，模型有回應但沒有可用的建議")
-        } else {
-            format!("上次：{secs:.1} 秒，{} 個建議", ranked.len())
-        });
-        if ranked.is_empty() {
+        let shown = self.suggestions.len();
+        let max = (shown + ai.profile.candidates).min(MAX_SHOWN);
+        let last = self.assoc.last_word(&typed);
+        for text in clean_candidates(raw, &typed, &self.assoc, &self.word_filter) {
+            if self.suggestions.len() < max && !self.suggestions.iter().any(|s| s.text == text) {
+                self.suggestions.push(ListItem {
+                    typed: last.to_string(),
+                    text,
+                    local: false,
+                });
+            }
+        }
+        let added = self.suggestions.len() - shown;
+        if added == 0 {
+            self.last_outcome = Some(format!("上次：{secs:.1} 秒，模型有回應但沒有新的詞"));
             return None;
         }
-        // AI 和本機給出同一句時算本機。
-        self.suggestion_local = ranked.iter().map(|c| local.contains(&c.concat())).collect();
-        self.suggestions = ranked;
-        if self.local_only {
-            self.local_only = false;
-            let shown = self.shown();
-            if let Some(ep) = &mut self.episode {
-                ep.shown = shown;
-            }
-        } else {
-            self.start_episode(&typed);
-        }
-        // 不是按鍵回應：引擎欄位只帶目前的 preedit，外殼只需更新候選窗的建議行。
+        self.last_outcome = Some(format!("上次：{secs:.1} 秒，{added} 個詞"));
+        self.note_shown(&typed);
+        // 不是按鍵回應：引擎欄位只帶目前的 preedit，外殼只需更新清單。
         Some(self.respond(self.current()))
     }
 
@@ -741,7 +736,7 @@ impl Session {
             return r;
         }
         if !self.suggestions.is_empty()
-            && let Some(r) = self.handle_suggestion_key(key, mods)
+            && let Some(r) = self.handle_list_key(key, mods)
         {
             return r;
         }
@@ -755,7 +750,9 @@ impl Session {
             self.learn_fix(&before, &after, true);
         }
         let r = if r.consumed {
-            self.apply_engine(&r);
+            // Enter 送出句子、Esc 清掉組字後收起清單；Enter 在候選窗中是選字，不送出。
+            let show = !(key == Key::Esc || key == Key::Enter && !r.commit.is_empty());
+            self.apply_engine(&r, show);
             // 自動改字可能在 apply_engine 中改了組字區。
             EngineResponse {
                 preedit: self.preedit.clone(),
@@ -765,22 +762,20 @@ impl Session {
         } else {
             r
         };
-        if r.consumed {
-        } else {
+        if !r.consumed {
             match key {
                 // 引擎不處理的可列印字元由 App 直接輸入，視同送出。
-                Key::Char(c) => self.on_text(&c.to_string()),
-                Key::Space => self.on_text(" "),
-                // 其他按鍵（Enter、Backspace、方向鍵…）可能改動 App 中的文字，建議不再可靠。
-                // Backspace 改了已送出的文字，回合內容不可靠，不寫入紀錄（統計照算）；其他按鍵結束回合。
-                // 上下文跟著 App 中的文字：Backspace 刪掉目前這段的最後一個字，其他按鍵開始新的一段。
+                Key::Char(c) => self.on_text(&c.to_string(), true),
+                Key::Space => self.on_text(" ", true),
+                // 上下文跟著 App 中的文字：Backspace 刪掉目前這段的最後一個字，回合收集的內容不可靠，
+                // 重新開始收集；其他按鍵（Enter、方向鍵…）結束回合、開始新的一段並收起清單。
                 Key::Backspace => {
-                    self.end_episode();
-                    self.clear_suggestions();
                     self.context.backspace(&self.app, Instant::now());
                     if let Some(text) = &mut self.text_before {
                         text.pop();
                     }
+                    self.restart_episode();
+                    self.refresh_suggestions();
                 }
                 _ => {
                     self.finish_episode();
@@ -798,12 +793,13 @@ impl Session {
         self.respond(r)
     }
 
-    fn apply_engine(&mut self, r: &EngineResponse) {
+    /// `show` 見 [`Session::on_text`]。
+    fn apply_engine(&mut self, r: &EngineResponse, show: bool) {
         self.preedit = r.preedit.clone();
         self.cursor = r.cursor;
         let closed = self.candidates_open && r.candidates.is_empty();
         self.candidates_open = !r.candidates.is_empty();
-        self.on_text(&r.commit);
+        self.on_text(&r.commit, show);
         if closed {
             // 重選成一樣的字詞時句子沒變，但該位置已固定，不能再修正。
             self.retain_valid_fixes();
@@ -941,7 +937,7 @@ impl Session {
         self.cursor = r.cursor;
         let old = std::mem::replace(&mut self.base, self.engine.composed_text());
         self.dismissed = self.base.clone();
-        // 修正不是使用者接下去的內容：回合起點的句子被改到時跟著換掉，回合照常進行。
+        // 修正不是使用者接下去的內容：收集起點的句子被改到時跟著換掉，回合照常進行。
         if let Some(ep) = &mut self.episode
             && let Some(taken) = ep.taken(&old)
             && ep.taken(&self.base).is_none()
@@ -951,47 +947,38 @@ impl Session {
             ep.base = head.to_string();
         }
         self.retain_valid_fixes();
+        self.refresh_suggestions();
         self.respond(EngineResponse {
             consumed: true,
             ..r
         })
     }
 
-    /// 有建議時的按鍵；不是建議相關按鍵（或要交給引擎）時回傳 `None`。
-    fn handle_suggestion_key(&mut self, key: Key, mods: Modifiers) -> Option<SessionResponse> {
-        let composing = !self.preedit.is_empty();
+    /// 有清單時的按鍵；不是清單的按鍵（或要交給引擎）時回傳 `None`。
+    fn handle_list_key(&mut self, key: Key, mods: Modifiers) -> Option<SessionResponse> {
         match key {
-            Key::Char(c @ '1'..='9') if mods.option => {
-                return self.pick(c as usize - '1' as usize);
-            }
-            Key::Esc if !mods.option && !composing => {
-                if let Some(ep) = &mut self.episode {
-                    ep.diverged = true;
-                }
+            Key::Char(c @ '1'..='9') if mods.option => self.pick(c as usize - '1' as usize),
+            Key::Esc if !mods.option && !self.candidates_open && self.preedit == self.base => {
                 self.clear_suggestions();
+                Some(self.respond(EngineResponse {
+                    consumed: true,
+                    ..self.current()
+                }))
             }
-            _ => return None,
+            _ => None,
         }
-        Some(self.respond(EngineResponse {
-            consumed: true,
-            ..self.current()
-        }))
     }
 
-    /// 帶入第 `i` 個建議的全部（Option+N）；沒有這個建議時回傳 `None`。組字中先送出組好的句子，
+    /// 帶入第 `i` 個關聯詞（Option+N）；沒有這一項時回傳 `None`。組字中先送出組好的句子，
     /// 未完成的符號或字根丟掉、候選窗關掉。
     fn pick(&mut self, i: usize) -> Option<SessionResponse> {
-        let text = self.suggestions.get(i)?.concat();
-        let mut commit = String::new();
-        if !self.preedit.is_empty() {
-            // 組好的句子就是建議所接的那段，送出後建議保留。
-            commit = self.flush();
-        }
-        if let Some(ep) = &mut self.episode {
-            ep.tab = true;
-        }
-        self.on_text(&text);
-        commit.push_str(&text);
+        let item = self.suggestions.get(i)?.clone();
+        self.learn_pick(&item);
+        let commit = self.engine.flush() + &item.text;
+        self.preedit.clear();
+        self.cursor = 0;
+        self.candidates_open = false;
+        self.on_text(&commit, true);
         Some(self.respond(EngineResponse {
             consumed: true,
             commit,
@@ -999,9 +986,9 @@ impl Session {
         }))
     }
 
-    /// 一個按鍵之後：送出的文字（可能為空）記入快取；依「送出文字 + 新的組好句子」推進或清掉建議；
-    /// 沒有建議時視需要排程新請求。
-    fn on_text(&mut self, commit: &str) {
+    /// 一個按鍵之後：送出的文字（可能為空）記入快取；文字有變時更新錯字修正、回合與清單。
+    /// `show` 為假時（送出句子、Esc、失焦）只收起清單，不列新的。
+    fn on_text(&mut self, commit: &str, show: bool) {
         if !commit.is_empty() {
             self.context
                 .record(&self.app, commit, self.secure, Instant::now());
@@ -1010,18 +997,6 @@ impl Session {
             }
         }
         let composed = self.engine.composed_text();
-        if !self.suggestions.is_empty() {
-            let typed = format!("{commit}{composed}");
-            match typed.strip_prefix(self.base.as_str()) {
-                Some(delta) => self.advance(delta),
-                None => {
-                    if let Some(ep) = &mut self.episode {
-                        ep.diverged = true;
-                    }
-                    self.clear_suggestions();
-                }
-            }
-        }
         let changed = composed != self.base;
         let old = std::mem::replace(&mut self.base, composed);
         if changed {
@@ -1029,7 +1004,14 @@ impl Session {
             self.update_fixes();
         }
         self.update_episode(commit);
-        self.request_if_idle();
+        if !changed && commit.is_empty() {
+            return;
+        }
+        if show {
+            self.refresh_suggestions();
+        } else {
+            self.clear_suggestions();
+        }
     }
 
     /// 組好的句子改變後（`self.base` 已更新）：重新做本機判斷、丟掉舊的 AI 修正並排程新的。
@@ -1087,7 +1069,7 @@ impl Session {
             return;
         }
         // 只附和這些位置有關的常修正錯字（原字在位置上、改成的字在候選中）。常修正的錯字是學習紀錄，
-        // 和範例一樣，雲端 profile 只在開啟「學習紀錄也送給雲端 profile」時才附，而且不附在不可用雲端
+        // 和關聯字詞的範例一樣，雲端 profile 只在開啟「學習紀錄也送給雲端 profile」時才附，而且不附在不可用雲端
         // 的 App 中學到的。
         let cloud = self.ai.as_ref().is_some_and(|ai| ai.profile.is_cloud());
         let share = !cloud || self.config.privacy.learning_to_cloud;
@@ -1105,9 +1087,7 @@ impl Session {
             .take(MAX_HABIT_HINTS)
             .map(|(from, h)| (from, h.clone()))
             .collect();
-        let (background, current) = self.split_context();
         let req = CorrectionRequest {
-            context: join_context(&background, &current),
             composed: self.base.clone(),
             slots,
             habits: relevant,
@@ -1128,163 +1108,109 @@ impl Session {
         }
     }
 
-    /// 保留開頭和 `text` 相符的建議並去掉這段，其他建議丟棄；選中的建議若還在就繼續選它。
-    /// 推進後不再是本機候選：之後回來的 AI 結果接的是推進前的位置，不合併。
-    /// 所有建議都和 `text` 不符（沒有一個剛好打完）時，回合標成分歧；有吻合時記下採用的字數與來源
-    /// （剛好打完的建議優先，否則算第一個吻合的）。
-    fn advance(&mut self, text: &str) {
-        if !text.is_empty() {
-            self.local_only = false;
-        }
-        let mut kept = Vec::new();
-        let mut kept_local = Vec::new();
-        let mut matched: Option<bool> = None;
-        let suggestions = std::mem::take(&mut self.suggestions);
-        let flags = std::mem::take(&mut self.suggestion_local);
-        let mut exact = false;
-        for (chunks, local) in suggestions.into_iter().zip(flags) {
-            let full = chunks.concat();
-            if !full.starts_with(text) {
-                continue;
-            }
-            if matched.is_none() || (!exact && full == text) {
-                matched = Some(local);
-                exact = full == text;
-            }
-            let rest = drop_prefix(chunks, text.len());
-            if rest.is_empty() {
-                continue;
-            }
-            kept.push(rest);
-            kept_local.push(local);
-        }
-        if let Some(ep) = &mut self.episode {
-            match matched {
-                None => ep.diverged = true,
-                Some(local) if !text.is_empty() && !ep.diverged => {
-                    ep.adopted_chars += text.chars().count();
-                    ep.adopted_local = local;
-                }
-                Some(_) => {}
-            }
-        }
-        self.suggestions = kept;
-        self.suggestion_local = kept_local;
-    }
-
+    /// 收起清單：取消 AI 請求，之後回來的舊結果都丟掉。
     fn clear_suggestions(&mut self) {
-        self.local_only = false;
         self.suggestions.clear();
-        self.suggestion_local.clear();
         self.generation += 1;
-        self.pending = None;
         if let Some(ai) = &mut self.ai {
             ai.scheduler.cancel();
         }
     }
 
-    /// 沒有建議時（重新）排程 AI 請求；排除的 App／欄位或沒有上下文時不送。
-    /// 和尚未收到結果的請求內容相同時（例如只動未完成的符號）不取消也不重排程，
-    /// 避免一直拿不到結果又重複計費。
-    /// 符合條件的本機候選立即顯示（AI 請求照常排程）。
-    fn request_if_idle(&mut self) {
-        if !self.suggestions.is_empty() || self.context.is_excluded(&self.app, self.secure) {
+    /// 已輸入的文字：目前這段已送出的文字 + 組好的句子。
+    fn typed(&mut self) -> String {
+        self.split_context().1 + &self.base
+    }
+
+    /// 文字改變後：重新列出本機的關聯詞，並排程 AI 請求。暫停 AI、排除的 App／欄位、還沒輸入文字，
+    /// 或結尾是標點、空白時收起清單。
+    fn refresh_suggestions(&mut self) {
+        self.clear_suggestions();
+        if self.ai_paused || self.context.is_excluded(&self.app, self.secure) {
             return;
         }
         let (background, current) = self.split_context();
         let typed = format!("{current}{}", self.base);
-        let hits = self.lookup(&typed);
+        if !typed.ends_with(char::is_alphanumeric) {
+            return;
+        }
+        let hits = if self.learning_on() {
+            self.learn.lock().unwrap().lookup(&typed, unix_now())
+        } else {
+            Vec::new()
+        };
+        self.suggestions = self.local_suggestions(&typed, &hits);
+        self.note_shown(&typed);
+        self.listed_for = typed;
         self.schedule_ai(background, current, &hits);
-        self.show_local(&typed, &hits);
+    }
+
+    /// 本機的關聯詞：符合條件（見模組說明）的學習紀錄在前，其次是詞庫，最多 [`LOCAL_MAX`] 個。
+    fn local_suggestions(&self, typed: &str, hits: &[Hit]) -> Vec<ListItem> {
+        let mut out: Vec<ListItem> = Vec::new();
+        let add = |out: &mut Vec<ListItem>, typed: &str, text: &str| {
+            if !text.is_empty() && !out.iter().any(|s| s.text == text) {
+                out.push(ListItem {
+                    typed: typed.to_string(),
+                    text: text.to_string(),
+                    local: true,
+                });
+            }
+        };
+        let last = self.assoc.last_word(typed);
+        for h in hits {
+            if out.len() == LEARNED_MAX {
+                break;
+            }
+            if h.common >= LEARNED_MIN_COMMON.min(h.prefix.chars().count())
+                && h.is_positive()
+                && (h.accepted >= 1 || h.typed >= 2)
+            {
+                let word = learned_word(h, &self.assoc);
+                // 自己打的內容常以「的」「了」這類虛字開頭，列出來沒有幫助。
+                if h.accepted >= 1 || !is_common(word) {
+                    add(&mut out, last, word);
+                }
+            }
+        }
+        // 多取 LEARNED_MAX 個，和學習紀錄重複的去掉後仍補得滿。
+        for (head, rest) in self.assoc.completions(typed, LOCAL_MAX + LEARNED_MAX) {
+            if out.len() == LOCAL_MAX {
+                break;
+            }
+            add(&mut out, head, rest);
+        }
+        out
     }
 
     fn schedule_ai(&mut self, background: String, context: String, hits: &[Hit]) {
         let Some(ai) = &mut self.ai else {
             return;
         };
-        if background.is_empty() && context.is_empty() && self.base.is_empty() {
-            ai.scheduler.cancel();
-            self.pending = None;
-            self.generation += 1;
-            return;
-        }
-        let typed = format!("{context}{}", self.base);
-        let text = format!("{}{}", join_context(&background, &context), self.base);
-        // 使用者詞比照範例：雲端 profile 要開啟 learning_to_cloud。
-        let user_words = !ai.profile.is_cloud() || self.config.privacy.learning_to_cloud;
-        let vocab = vocab(&self.words, &typed, &text, user_words);
+        // 雲端 profile 要開啟 learning_to_cloud，而且只用可上雲的紀錄
+        // （不是在不可用雲端的 App 中學到的）。
+        let cloud = ai.profile.is_cloud();
+        let max = match (cloud, self.config.privacy.learning_to_cloud) {
+            (true, false) => 0,
+            (true, true) => MAX_EXAMPLES,
+            (false, _) => MAX_LOCAL_EXAMPLES,
+        };
+        let examples = hits
+            .iter()
+            .filter(|h| h.is_positive() && h.common >= MIN_EXAMPLE_COMMON && (!cloud || h.cloud_ok))
+            .map(|h| (h.prefix.clone(), learned_word(h, &self.assoc).to_string()))
+            .filter(|(_, text)| !text.is_empty())
+            .take(max)
+            .collect();
         let req = CompletionRequest {
             background,
             context,
             preedit: self.base.clone(),
             n: ai.profile.candidates,
-            length: ai.profile.length,
-            // 雲端 profile 要開啟 learning_to_cloud，而且只用可上雲的紀錄
-            // （不是在不可用雲端的 App 中學到的）。
-            examples: if ai.profile.is_cloud() && !self.config.privacy.learning_to_cloud {
-                Vec::new()
-            } else {
-                let cloud = ai.profile.is_cloud();
-                let max = if cloud {
-                    MAX_EXAMPLES
-                } else {
-                    MAX_LOCAL_EXAMPLES
-                };
-                hits.iter()
-                    .filter(|h| {
-                        h.is_positive() && h.common >= MIN_EXAMPLE_COMMON && (!cloud || h.cloud_ok)
-                    })
-                    .take(max)
-                    .map(|h| (h.prefix.clone(), h.text.clone()))
-                    .collect()
-            },
-            vocab,
+            examples,
         };
-        if self.pending.as_ref().is_some_and(|p| same_prompt(p, &req)) {
-            return;
-        }
-        self.generation += 1;
-        ai.scheduler.schedule(self.generation, req.clone());
-        self.pending = Some(req);
+        ai.scheduler.schedule(self.generation, req);
         self.requested_at = Some(tokio::time::Instant::now());
-    }
-
-    /// 顯示學習紀錄與詞語檔補完的本機候選（見模組說明的條件），並開始一個回合。暫停 AI 時不顯示。
-    fn show_local(&mut self, typed: &str, hits: &[Hit]) {
-        if self.ai_paused || typed == self.local_for {
-            return;
-        }
-        self.local_for = typed.to_string();
-        let mut local: Vec<Suggestion> = hits
-            .iter()
-            .filter(|h| {
-                h.common >= LOCAL_MIN_COMMON && h.is_positive() && (h.accepted >= 1 || h.typed >= 2)
-            })
-            .take(LOCAL_MAX)
-            .map(|h| Suggestion::new(h.text.clone()))
-            .collect();
-        local.extend(
-            self.words
-                .completions(typed)
-                .into_iter()
-                .take(WORD_COMPLETIONS_MAX)
-                .map(|(rest, _)| Suggestion::new(rest)),
-        );
-        let length = self
-            .ai
-            .as_ref()
-            .map_or(LengthPref::default(), |a| a.profile.length);
-        let words = &self.words;
-        self.suggestions = rank(local, typed, length, 0.0, hits, 0, &|t| {
-            forms_known_word(words, typed, t)
-        });
-        self.suggestions.truncate(MAX_SHOWN);
-        if self.suggestions.is_empty() {
-            return;
-        }
-        self.suggestion_local = vec![true; self.suggestions.len()];
-        self.local_only = true;
-        self.start_episode(typed);
     }
 
     /// 學習開啟且不是排除的 App／欄位。
@@ -1312,9 +1238,7 @@ impl Session {
             .lock()
             .unwrap()
             .record_fix(from, to, accepted, cloud_ok, unix_now());
-        if let Some((runtime, _)) = &self.ai_runtime {
-            save_later(&self.learn, runtime);
-        }
+        self.save_learning();
     }
 
     /// 組好的句子從 `old` 變成 `self.base` 時，認出「刪掉最後一個字、在同一個位置打另一個字」：
@@ -1343,86 +1267,77 @@ impl Session {
         }
     }
 
-    fn lookup(&self, typed: &str) -> Vec<Hit> {
-        if !self.learning_on() {
-            return Vec::new();
+    /// 清單顯示了（`typed` 是已輸入的文字）：沒有進行中的回合就開始一個，並記下顯示過的來源。
+    fn note_shown(&mut self, typed: &str) {
+        if self.suggestions.is_empty() || !self.learning_on() {
+            return;
         }
-        self.learn.lock().unwrap().lookup(typed, unix_now())
+        let ep = self.episode.get_or_insert_default();
+        ep.local_shown |= self.suggestions.iter().any(|s| s.local);
+        ep.ai_shown |= self.suggestions.iter().any(|s| !s.local);
+        // 剛開始的回合，或起點只有 1 個字（太短，紀錄查不到）：從這裡開始收集。
+        if ep.prefix.chars().count() < MIN_COMMON_CHARS {
+            ep.restart(typed.to_string(), self.base.clone());
+        }
     }
 
-    /// 剛顯示建議（`typed` 是出建議時已輸入的文字）：結束前一個回合，開始新的。
-    fn start_episode(&mut self, typed: &str) {
-        self.finish_episode();
+    /// 點選了 `item`（還沒送出）：先寫入點選前自行輸入的內容，再記一筆點選，之後從點選的詞後面繼續收集。
+    fn learn_pick(&mut self, item: &ListItem) {
         if !self.learning_on() {
             return;
         }
-        self.episode = Some(Episode {
-            prefix: tail(typed, MAX_PREFIX_CHARS).to_string(),
-            shown: self.shown(),
-            base: self.base.clone(),
-            committed: String::new(),
-            tab: false,
-            diverged: false,
-            adopted_chars: 0,
-            adopted_local: false,
-        });
+        let mut ep = self.episode.take().unwrap_or_default();
+        self.record_typed(&ep);
+        let typed = self.typed();
+        self.record(&typed, &item.text, Signal::Accepted);
+        ep.adopted_local = Some(item.local);
+        ep.restart(typed + &item.text, format!("{}{}", self.base, item.text));
+        self.episode = Some(ep);
+        self.save_learning();
     }
 
-    /// 目前的建議（完整文字）與是否為本機候選。
-    fn shown(&self) -> Vec<(String, bool)> {
-        self.suggestions
-            .iter()
-            .zip(&self.suggestion_local)
-            .map(|(c, &local)| (c.concat(), local))
-            .collect()
-    }
-
-    /// 每個按鍵後（`self.base` 已更新）：記下送出的文字，到了結束條件就結束回合。
+    /// 文字改變後（`self.base` 已更新）：記下送出的文字，到了句末或收滿 30 字就結束回合；
+    /// 收集起點之前的文字被改掉時（prefix 已不可靠）重新開始收集。
     fn update_episode(&mut self, commit: &str) {
         let Some(ep) = &mut self.episode else {
             return;
         };
         ep.committed.push_str(commit);
-        let Some(taken) = ep.taken(&self.base) else {
-            self.end_episode();
-            return;
-        };
-        let done = if ep.diverged {
-            taken.chars().count() >= MAX_TEXT_CHARS || taken.contains(SENTENCE_END)
-        } else {
-            // 沒分歧而建議用完：整個帶入或打完了。
-            self.suggestions.is_empty()
-        };
-        if done {
-            self.finish_episode();
+        match ep.taken(&self.base) {
+            None => self.restart_episode(),
+            Some(t) if t.chars().count() >= MAX_TEXT_CHARS || t.contains(SENTENCE_END) => {
+                self.finish_episode();
+            }
+            Some(_) => {}
         }
     }
 
-    /// 結束回合：累計統計並排程延遲存檔，回傳回合給呼叫端寫入紀錄。
-    /// 沒有回合或學習已關閉（例如回合中改了設定）時回傳 `None`，什麼都不記。
-    fn end_episode(&mut self) -> Option<Episode> {
-        let ep = self.episode.take()?;
-        if !self.learning_on() {
-            return None;
+    /// 丟掉回合收集到的內容，從目前的位置重新開始。
+    fn restart_episode(&mut self) {
+        let typed = self.typed();
+        if let Some(ep) = &mut self.episode {
+            ep.restart(typed, self.base.clone());
         }
-        let local_shown = ep.shown.iter().any(|(_, local)| *local);
-        let ai_shown = ep.shown.iter().any(|(_, local)| !*local);
-        let adopted = (ep.adopted_chars >= ADOPT_MIN_CHARS).then_some(ep.adopted_local);
+    }
+
+    /// 結束回合：累計統計、寫入收集的內容並排程延遲存檔。學習已關閉（例如回合中改了設定）時什麼都不記。
+    fn finish_episode(&mut self) {
+        let Some(ep) = self.episode.take() else {
+            return;
+        };
+        if !self.learning_on() {
+            return;
+        }
         self.learn
             .lock()
             .unwrap()
-            .count_round(local_shown, ai_shown, adopted);
-        if let Some((runtime, _)) = &self.ai_runtime {
-            save_later(&self.learn, runtime);
-        }
-        Some(ep)
+            .count_round(ep.local_shown, ep.ai_shown, ep.adopted_local);
+        self.record_typed(&ep);
+        self.save_learning();
     }
 
-    /// 結束回合並寫入學習紀錄（統計見 [`Session::end_episode`]）。
-    fn finish_episode(&mut self) {
-        let Some(ep) = self.end_episode() else {
-            return;
-        };
+    /// 寫入回合中自行輸入的內容，到第一個句末標點為止。
+    fn record_typed(&self, ep: &Episode) {
         let Some(taken) = ep.taken(&self.base) else {
             return;
         };
@@ -1430,27 +1345,21 @@ impl Session {
             Some(i) => &taken[..i + taken[i..].chars().next().map_or(0, char::len_utf8)],
             None => taken.as_str(),
         };
-        let taken = clip(taken);
-        if taken.chars().count() < MIN_TEXT_CHARS {
-            return;
-        }
-        let now = unix_now();
+        self.record(&ep.prefix, clip(taken), Signal::Typed);
+    }
+
+    fn record(&self, prefix: &str, text: &str, signal: Signal) {
         let cloud_ok = !self.config.privacy.cloud_disabled_apps.contains(&self.app);
-        {
-            let mut store = self.learn.lock().unwrap();
-            let signal = if ep.tab || !ep.diverged {
-                Signal::Accepted
-            } else {
-                Signal::Typed
-            };
-            store.record(&ep.prefix, taken, signal, cloud_ok, now);
-            // 和接下去的內容互為前綴（帶入了它的一部分，或它是帶入內容的開頭）才不算略過；
-            // 紀錄只存開頭 30 字，比對也用截斷後的文字。
-            for shown in ep.shown.iter().map(|(s, _)| clip(s)) {
-                if !taken.starts_with(shown) && !shown.starts_with(taken) {
-                    store.record(&ep.prefix, shown, Signal::Rejected, cloud_ok, now);
-                }
-            }
+        self.learn
+            .lock()
+            .unwrap()
+            .record(prefix, text, signal, cloud_ok, unix_now());
+    }
+
+    /// 排程延遲存檔（沒有 runtime 時只放記憶體）。
+    fn save_learning(&self) {
+        if let Some((runtime, _)) = &self.ai_runtime {
+            save_later(&self.learn, runtime);
         }
     }
 
@@ -1458,7 +1367,6 @@ impl Session {
         SessionResponse {
             engine,
             suggestions: self.suggestions.clone(),
-            local: self.suggestion_local.clone(),
             auto: self.auto_marks(),
             marks: self.marks(),
             fix_selected: self.fix_selected,
@@ -1495,87 +1403,30 @@ impl Session {
     }
 }
 
-/// 兩個請求送出的內容是否相同：prompt 用的是「前文」與「目前這段 + 組好的句子」串接後的文字，
-/// 所以按 Enter 把組好的句子移進快取時，不算新請求（前文因字數上限而跟著變時仍算新請求）。
-fn same_prompt(a: &CompletionRequest, b: &CompletionRequest) -> bool {
-    a.n == b.n
-        && a.length == b.length
-        && a.examples == b.examples
-        && a.vocab == b.vocab
-        && a.background == b.background
-        && format!("{}{}", a.context, a.preedit) == format!("{}{}", b.context, b.preedit)
-}
-
-/// `text` 接在 `typed` 後面時，是否有詞語檔的詞不完全落在 `typed` 裡：候選本身含詞，
-/// 或和已輸入結尾接成詞（例如已輸入「台積」、候選「電」）。只出現在已輸入文字中的詞不算。
-fn forms_known_word(words: &WordIndex, typed: &str, text: &str) -> bool {
-    let joined = format!("{typed}{text}");
-    words.contains_in(&joined).iter().any(|(w, _)| {
-        joined
-            .match_indices(w)
-            .any(|(i, _)| i + w.len() > typed.len())
-    })
-}
-
-/// 給 prompt 的詞（[`CompletionRequest::vocab`]）：`typed`（目前這句加組字中的文字）結尾可以補完的詞在前，
-/// 接著是 `text`（整段上下文）中出現的詞，上下文的詞太多時取最後面的。`user` 為假時只取內建詞。
-fn vocab(words: &WordIndex, typed: &str, text: &str, user: bool) -> Vec<String> {
-    let ok = |source: Source| user || source == Source::Builtin;
-    let mut out: Vec<&str> = Vec::new();
-    for (rest, source) in words.completions(typed) {
-        if out.len() == MAX_VOCAB {
-            break;
-        }
-        // completions 只給剩下的部分：取接起來後以它結尾、跨過已輸入結尾的那個詞。
-        let joined = format!("{typed}{rest}");
-        let found = words.contains_in(&joined);
-        if let Some((word, _)) = found
-            .iter()
-            .find(|(w, _)| w.len() > rest.len() && joined.ends_with(w))
-            && ok(source)
-            && !out.contains(word)
-        {
-            out.push(word);
-        }
-    }
-    let seen: Vec<&str> = words
-        .contains_in(text)
-        .into_iter()
-        .filter(|(w, source)| ok(*source) && !out.contains(w))
-        .map(|(w, _)| w)
-        .collect();
-    let skip = seen.len().saturating_sub(MAX_VOCAB - out.len());
-    out.extend(&seen[skip..]);
-    out.into_iter().map(str::to_string).collect()
-}
-
-/// 前文與目前這段以換行接起來（排序比對與錯字修正用的整段上下文）。
-fn join_context(background: &str, current: &str) -> String {
-    if background.is_empty() {
-        current.to_string()
+/// 學習紀錄當關聯詞顯示的文字：點選過的短詞照原樣；自己打的內容和舊版的整句只取第一個詞。
+fn learned_word<'a>(h: &'a Hit, assoc: &AssocIndex) -> &'a str {
+    let text = match h.text.find(|c: char| !c.is_alphanumeric()) {
+        Some(i) => &h.text[..i],
+        None => h.text.as_str(),
+    };
+    if h.accepted > 0 && text.chars().count() <= MAX_WORD_CHARS {
+        text
     } else {
-        format!("{background}\n{current}")
+        assoc.first_word(text)
     }
+}
+
+/// 兩段文字的結尾是否相同：外殼讀到的長度有上限，快取也可能比 App 中的文字長或短，所以只比兩邊都有的
+/// 部分，最多 [`TAIL_CHARS`] 個字。只有一邊是空的算不同。
+fn same_tail(a: &str, b: &str) -> bool {
+    let mut pairs = a.chars().rev().zip(b.chars().rev()).take(TAIL_CHARS);
+    a.is_empty() == b.is_empty() && pairs.all(|(a, b)| a == b)
 }
 
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-/// 去掉分段開頭 `bytes` 個位元組（呼叫端保證落在字元邊界），必要時切開某一段。
-fn drop_prefix(chunks: Vec<String>, mut bytes: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    for c in chunks {
-        if bytes >= c.len() {
-            bytes -= c.len();
-        } else {
-            out.push(c[bytes..].to_string());
-            bytes = 0;
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1607,24 +1458,57 @@ mod tests {
         Session::new(engine, "cin", Config::default(), None)
     }
 
-    /// 直接放入建議（略過 AI）。
+    /// 直接放入清單（略過 AI）。
     fn with_suggestions(texts: &[&str]) -> Session {
         let mut s = session();
-        s.suggestions = texts
-            .iter()
-            .map(|t| crate::ai::segment::segment(t))
-            .collect();
-        s.suggestion_local = vec![false; texts.len()];
+        s.suggestions = texts.iter().map(|t| ai_item("", t)).collect();
         s
     }
 
+    fn ai_item(typed: &str, text: &str) -> ListItem {
+        ListItem {
+            typed: typed.into(),
+            text: text.into(),
+            local: false,
+        }
+    }
+
+    fn local_item(typed: &str, text: &str) -> ListItem {
+        ListItem {
+            local: true,
+            ..ai_item(typed, text)
+        }
+    }
+
+    /// 詞與分數做成的關聯字詞索引。
+    fn assoc(words: &[(&str, f64)]) -> Arc<AssocIndex> {
+        let text: String = words.iter().map(|(w, s)| format!("ㄅ {w} {s}\n")).collect();
+        let dict = crate::engine::bopomofo::Dictionary::parse(&text);
+        Arc::new(AssocIndex::from_dictionary(&dict))
+    }
+
+    /// 玩具字根表的字組成的詞：「日」後面可以接 7 個詞，「日火」可以接「木」。
+    fn toy_assoc() -> Arc<AssocIndex> {
+        assoc(&[
+            ("日", -3.0),
+            ("日火", -3.1),
+            ("日木", -3.2),
+            ("日東", -3.3),
+            ("日果", -3.4),
+            ("日菓", -3.5),
+            ("日甲", -3.6),
+            ("日乙", -3.7),
+            ("日火木", -4.0),
+        ])
+    }
+
     fn view(s: &Session) -> Vec<String> {
-        s.suggestions.iter().map(|c| c.concat()).collect()
+        s.suggestions.iter().map(|s| s.text.clone()).collect()
     }
 
     #[test]
     fn tab_does_not_accept_suggestions() {
-        // Tab 留給錯字修正：有建議也照常交給引擎，玩具表引擎不吃就交給 App（和其他非文字鍵一樣清掉建議）。
+        // Tab 留給錯字修正：有清單也照常交給引擎，玩具表引擎不吃就交給 App（和其他非文字鍵一樣收起清單）。
         let mut s = with_suggestions(&["我們一起去公園散步吧"]);
         let r = s.handle_key(Key::Tab, NONE);
         assert!(!r.engine.consumed);
@@ -1647,7 +1531,7 @@ mod tests {
         s.handle_key(Key::Char('a'), NONE);
         assert!(!s.preedit.is_empty());
         let r = s.handle_key(Key::Tab, NONE);
-        // 玩具表引擎不吃 Tab；建議沒有被帶入。
+        // 玩具表引擎不吃 Tab；關聯詞沒有被帶入。
         assert!(!r.engine.consumed);
         assert!(r.engine.commit.is_empty());
     }
@@ -1661,15 +1545,103 @@ mod tests {
     }
 
     #[test]
-    fn option_number_accepts_whole_suggestion() {
-        let mut s = with_suggestions(&["甲", "乙丙。丁戊", "己"]);
+    fn option_number_commits_only_the_added_part() {
+        let mut s = session();
+        s.set_assoc(toy_assoc());
+        let r = type_keys(&mut s, "a "); // 沒開整段組字：送出「日」，組字區是空的
+        assert_eq!(r.engine.commit, "日");
+        assert_eq!(r.suggestions[0], local_item("日", "火"));
         // 超出範圍的 Option+N 不吃。
-        assert!(!s.handle_key(Key::Char('4'), OPT).engine.consumed);
-        let r = s.handle_key(Key::Char('2'), OPT);
+        assert!(!s.handle_key(Key::Char('9'), OPT).engine.consumed);
+        let r = s.handle_key(Key::Char('1'), OPT);
         assert!(r.engine.consumed);
-        assert_eq!(r.engine.commit, "乙丙。丁戊");
+        assert_eq!(r.engine.commit, "火");
+        assert_eq!(s.context.recent("", Instant::now()), "日火");
+        // 接著列出下一批。
+        assert_eq!(r.suggestions, [local_item("日火", "木")]);
+    }
+
+    /// 有游標前文時，帶入的詞也要接在它後面，下一批才對得上。
+    #[test]
+    fn pick_updates_text_before() {
+        let mut s = session();
+        s.set_assoc(toy_assoc());
+        s.set_text_before(Some("今天".into()));
+        type_keys(&mut s, "a ");
+        let r = s.handle_key(Key::Char('1'), OPT);
+        assert_eq!(s.text_before.as_deref(), Some("今天日火"));
+        assert_eq!(r.suggestions, [local_item("日火", "木")]);
+    }
+
+    /// 整段組字：清單接在組好的句子後面，帶入時先送出句子。
+    #[test]
+    fn pick_while_composing_commits_sentence_first() {
+        let engine = CinEngine::new(CinTable::parse(TOY).unwrap()).buffered(true);
+        let mut s = Session::new(Box::new(engine), "cin", Config::default(), None);
+        s.set_assoc(toy_assoc());
+        let r = type_keys(&mut s, "c a ");
+        assert_eq!(r.engine.preedit, "木日");
+        assert_eq!(r.suggestions[0], local_item("日", "火"));
+        type_keys(&mut s, "a"); // 未完成的字根不送
+        let r = s.handle_key(Key::Char('1'), OPT);
+        assert_eq!(r.engine.commit, "木日火");
+        assert!(s.preedit.is_empty());
+        assert_eq!(r.suggestions, [local_item("日火", "木")]);
+    }
+
+    #[test]
+    fn local_items_are_capped_and_recomputed_on_text_change() {
+        let mut s = session();
+        s.set_assoc(toy_assoc());
+        type_keys(&mut s, "a ");
+        assert_eq!(view(&s), ["火", "木", "東", "果", "菓"], "本機最多 5 個");
+        // 只動字根：清單不變。
+        assert_eq!(type_keys(&mut s, "d").suggestions.len(), LOCAL_MAX);
+        // 文字變了就重算，不必等清單用完。
+        assert_eq!(s.handle_key(Key::Space, NONE).engine.commit, "火");
+        assert_eq!(view(&s), ["木"]);
+        // 交給 App 的 Backspace 刪掉「火」。
+        assert!(!s.handle_key(Key::Backspace, NONE).engine.consumed);
+        assert_eq!(view(&s).len(), LOCAL_MAX);
+    }
+
+    #[test]
+    fn punctuation_and_enter_close_the_list() {
+        let mut s = session();
+        s.set_assoc(toy_assoc());
+        type_keys(&mut s, "a ");
+        assert!(type_keys(&mut s, "，").suggestions.is_empty());
+        assert!(!type_keys(&mut s, "a ").suggestions.is_empty());
+        assert!(s.handle_key(Key::Space, NONE).suggestions.is_empty());
+
+        let engine = CinEngine::new(CinTable::parse(TOY).unwrap()).buffered(true);
+        let mut s = Session::new(Box::new(engine), "cin", Config::default(), None);
+        s.set_assoc(toy_assoc());
+        assert!(!type_keys(&mut s, "a ").suggestions.is_empty());
+        let r = s.handle_key(Key::Enter, NONE);
+        assert_eq!(r.engine.commit, "日");
+        assert!(r.suggestions.is_empty(), "送出句子就收起");
+        assert!(
+            type_keys(&mut s, "d").suggestions.is_empty(),
+            "文字沒變不再出現"
+        );
+    }
+
+    /// Esc：有未完成的符號時交給引擎；否則先只收清單，再按才清組字區。
+    #[test]
+    fn esc_closes_list_before_clearing_composition() {
+        let mut s = Session::new(bopomofo(), "bopomofo", Config::default(), None);
+        s.set_assoc(assoc(&[("你好", -4.0), ("你好嗎", -4.5)]));
+        assert_eq!(type_keys(&mut s, "su3cl3").suggestions.len(), 1);
+        let r = s.handle_key(Key::Esc, NONE);
+        assert!(r.engine.consumed && r.suggestions.is_empty());
+        assert_eq!(r.engine.preedit, "你好");
+        // 游標前文變了但使用者沒打字：不再出現。
+        s.set_text_before(Some("嗨".into()));
+        assert!(type_keys(&mut s, "a").suggestions.is_empty());
+        let r = s.handle_key(Key::Esc, NONE);
+        assert_eq!(r.engine.preedit, "", "清單收起後 Esc 交給引擎");
         assert!(r.suggestions.is_empty());
-        assert_eq!(s.context.recent("", Instant::now()), "乙丙。丁戊");
     }
 
     #[test]
@@ -1702,41 +1674,117 @@ mod tests {
         let r = s.handle_key(Key::Esc, NONE);
         assert!(r.engine.consumed);
         assert!(r.suggestions.is_empty());
-        // 沒有建議時 Esc 交給引擎（沒在組字就不吃）。
+        // 清單收起後 Esc 交給引擎（沒在組字就不吃）。
         assert!(!s.handle_key(Key::Esc, NONE).engine.consumed);
     }
 
+    /// 游標移到別處：舊清單收起，Option+N 不會送出不相干的詞，打完下一個字才列新的。
     #[test]
-    fn matching_commit_advances_suggestion() {
-        let mut s = with_suggestions(&["日火木", "日木", "木"]);
-        // 玩具表：a → 日，Space 送出第一個候選。
-        s.handle_key(Key::Char('a'), NONE);
-        let r = s.handle_key(Key::Space, NONE);
-        assert_eq!(r.engine.commit, "日");
-        assert_eq!(view(&s), ["火木", "木"]);
-        s.handle_key(Key::Char('d'), NONE);
-        let r = s.handle_key(Key::Space, NONE);
-        assert_eq!(r.engine.commit, "火");
-        assert_eq!(view(&s), ["木"]);
+    fn moved_cursor_closes_the_list() {
+        for moved in ["謝謝", "日\n"] {
+            let mut s = session();
+            s.set_assoc(toy_assoc());
+            s.set_text_before(Some("今天".into()));
+            type_keys(&mut s, "a ");
+            s.handle_key(Key::Char('1'), OPT);
+            assert_eq!(view(&s), ["木"]);
+            s.set_text_before(Some(moved.into()));
+            assert!(!s.handle_key(Key::Char('1'), OPT).engine.consumed);
+            assert!(type_keys(&mut s, "a").suggestions.is_empty(), "{moved:?}");
+            assert!(!s.handle_key(Key::Space, NONE).suggestions.is_empty());
+        }
     }
 
+    /// 前文相同時清單留著，Option+N 可以連續帶入；讀不到、外殼只讀到結尾一段，或原本讀不到而用快取
+    /// （和 App 中的文字長度不同）也一樣。
     #[test]
-    fn mismatching_commit_clears_suggestion() {
-        let mut s = with_suggestions(&["日火"]);
-        s.handle_key(Key::Char('c'), NONE);
-        s.handle_key(Key::Space, NONE);
-        assert!(s.suggestions.is_empty());
+    fn same_text_before_keeps_the_list() {
+        let long = "今".repeat(400);
+        let tail = "今".repeat(298);
+        for (first, second, third) in [
+            (Some("今天"), Some("今天日"), Some("今天日火")),
+            (Some("昨天\n"), Some("昨天\n日"), Some("昨天\n日火")),
+            (
+                Some(&long),
+                Some(&format!("{tail}日")),
+                Some(&format!("{tail}日火")),
+            ),
+            (None, None, None),
+            (None, Some("日"), Some("日火")),
+            (Some("今天"), None, None),
+        ] as [(Option<&str>, Option<&str>, Option<&str>); 6]
+        {
+            let mut s = session();
+            s.set_assoc(toy_assoc());
+            type_keys(&mut s, "c "); // 快取中先有「木」
+            s.clear_suggestions();
+            s.set_text_before(first.map(Into::into));
+            type_keys(&mut s, "a ");
+            s.set_text_before(second.map(Into::into));
+            assert_eq!(s.handle_key(Key::Char('1'), OPT).engine.commit, "火");
+            s.set_text_before(third.map(Into::into));
+            assert_eq!(s.handle_key(Key::Char('1'), OPT).engine.commit, "木");
+        }
     }
 
+    /// 游標移到別處時，進行中的 AI 結果作廢；前文相同時照常接上。
+    #[tokio::test(start_paused = true)]
+    async fn moved_cursor_drops_pending_ai_result() {
+        for (now, kept) in [("今天日", true), ("謝謝", false)] {
+            let (mut s, _, _) = mock_session(&["甲"]);
+            s.set_text_before(Some("今天".into()));
+            type_keys(&mut s, "a ");
+            let g = s.generation();
+            s.set_text_before(Some(now.into()));
+            let r = s.on_suggestions(g, Ok(vec!["甲".into()]));
+            assert_eq!(r.is_some(), kept, "{now}");
+        }
+    }
+
+    /// 安全輸入與黑名單 App 不列清單（本機的也不列）。
     #[test]
-    fn passthrough_char_counts_as_typed() {
-        let mut s = with_suggestions(&["x日"]);
-        // 'x' 不是字根鍵，引擎不吃，App 會直接輸入。
-        let r = s.handle_key(Key::Char('x'), NONE);
-        assert!(!r.engine.consumed);
-        assert_eq!(view(&s), ["日"]);
-        s.handle_key(Key::Enter, NONE);
-        assert!(s.suggestions.is_empty());
+    fn excluded_fields_show_no_list() {
+        let config = Config::parse("[privacy]\napp_blocklist = [\"pw\"]\n").unwrap();
+        for (app, secure, listed) in [
+            ("ok", false, true),
+            ("ok", true, false),
+            ("pw", false, false),
+        ] {
+            let engine = CinEngine::new(CinTable::parse(TOY).unwrap()).buffered(true);
+            let mut s = Session::new(Box::new(engine), "cin", config.clone(), None);
+            s.set_assoc(toy_assoc());
+            s.set_app(app, secure);
+            let r = type_keys(&mut s, "a ");
+            assert_eq!(r.engine.preedit, "日");
+            assert_eq!(!r.suggestions.is_empty(), listed, "{app} {secure}");
+        }
+    }
+
+    /// 有未完成的符號或候選窗開著時，Esc 先交給引擎，不是只收清單。
+    #[test]
+    fn esc_goes_to_engine_first_when_unfinished_or_choosing() {
+        let new = || {
+            let mut s = Session::new(bopomofo(), "bopomofo", Config::default(), None);
+            s.set_assoc(assoc(&[("你好", -4.0), ("你好嗎", -4.5)]));
+            assert_eq!(type_keys(&mut s, "su3cl3").suggestions.len(), 1);
+            s
+        };
+        let mut s = new();
+        assert_ne!(
+            type_keys(&mut s, "a").engine.preedit,
+            "你好",
+            "有未完成的符號"
+        );
+        s.handle_key(Key::Esc, NONE);
+        assert_eq!(s.preedit, "", "注音引擎的 Esc 一次清掉整個組字區");
+
+        let mut s = new();
+        let r = s.handle_key(Key::Down, NONE);
+        assert!(!r.engine.candidates.is_empty() && r.engine.preedit == "你好");
+        let r = s.handle_key(Key::Esc, NONE);
+        assert!(r.engine.candidates.is_empty(), "引擎關掉候選窗");
+        assert!(!s.candidates_open);
+        assert_eq!(r.engine.preedit, "你好");
     }
 
     #[test]
@@ -1770,12 +1818,12 @@ mod tests {
     fn stale_generation_is_ignored() {
         let mut s = session();
         assert!(
-            s.on_suggestions(s.generation() + 1, Ok(vec![Suggestion::new("好")]))
+            s.on_suggestions(s.generation() + 1, Ok(vec!["好".into()]))
                 .is_none()
         );
     }
 
-    type Results = Arc<Mutex<Vec<(u64, Result<Vec<Suggestion>, AiError>)>>>;
+    type Results = Arc<Mutex<Vec<(u64, Result<Vec<String>, AiError>)>>>;
 
     /// 接上 mock provider 的工作階段（玩具字根表，profile 用 cin 綁定）。
     fn mock_session(texts: &[&str]) -> (Session, Results, Arc<Mutex<Vec<CompletionRequest>>>) {
@@ -1808,7 +1856,7 @@ mod tests {
         (s, results, calls)
     }
 
-    /// 打字 → debounce → mock provider → callback → on_suggestions → Tab 帶入。
+    /// 打字 → debounce → mock provider → callback → on_suggestions → Option+1 帶入。
     #[tokio::test(start_paused = true)]
     async fn end_to_end_with_mock_provider() {
         let (mut s, results, calls) = mock_session(&["火木", "火"]);
@@ -1816,12 +1864,11 @@ mod tests {
         s.handle_key(Key::Space, NONE); // 送出「日」
         tokio::time::sleep(Duration::from_millis(1000)).await;
         assert_eq!(calls.lock().unwrap()[0].context, "日");
-        // 字根表的字根不是可續寫的文字，不送。
+        // 字根表的字根不是組好的文字，不送。
         assert_eq!(calls.lock().unwrap()[0].preedit, "");
         let (g, r) = results.lock().unwrap().pop().unwrap();
         let shown = s.on_suggestions(g, r).unwrap();
-        // 「火」是「火木」的前綴，被去掉。
-        assert_eq!(shown.suggestions, vec![vec!["火木"]]);
+        assert_eq!(shown.suggestions, [ai_item("", "火木"), ai_item("", "火")]);
         let r = s.handle_key(Key::Char('1'), OPT);
         assert_eq!(r.engine.commit, "火木");
         assert_eq!(s.context.recent("", Instant::now()), "日火木");
@@ -1940,7 +1987,7 @@ mod tests {
         let (g, r) = results.lock().unwrap().pop().unwrap();
         s.on_suggestions(g, r).unwrap();
         // 耗時算到外殼處理結果為止（這裡是排程後 1 秒），再扣掉 debounce 300 ms。
-        assert_eq!(s.ai_status(), "AI：p（m）・上次：0.7 秒，1 個建議");
+        assert_eq!(s.ai_status(), "AI：p（m）・上次：0.7 秒，1 個詞");
 
         s.handle_key(Key::Esc, NONE);
         s.handle_key(Key::Char('a'), NONE);
@@ -1952,7 +1999,7 @@ mod tests {
         s.on_suggestions(g, Err(AiError::Http("x".into())));
         assert_eq!(s.ai_status(), "AI：p（m）・上次：連線失敗：x");
         // 過期的結果不改狀態。
-        s.on_suggestions(g - 1, Ok(vec![Suggestion::new("火")]));
+        s.on_suggestions(g - 1, Ok(vec!["火".into()]));
         assert_eq!(s.ai_status(), "AI：p（m）・上次：連線失敗：x");
     }
 
@@ -2085,12 +2132,11 @@ mod tests {
         last
     }
 
-    /// 注音工作階段，打好「你好」並放入接在它之後的建議。
+    /// 注音工作階段，打好「你好」並放入接在它之後的關聯詞。
     fn bopomofo_with_suggestion(text: &str) -> Session {
         let mut s = Session::new(bopomofo(), "bopomofo", Config::default(), None);
         assert_eq!(type_keys(&mut s, "su3cl3").engine.preedit, "你好");
-        s.suggestions = vec![crate::ai::segment::segment(text)];
-        s.suggestion_local = vec![false];
+        s.suggestions = vec![ai_item("", text)];
         s
     }
 
@@ -2111,14 +2157,6 @@ mod tests {
     }
 
     #[test]
-    fn enter_keeps_suggestion_after_composed() {
-        let mut s = bopomofo_with_suggestion("嗎？");
-        let r = s.handle_key(Key::Enter, NONE);
-        assert_eq!(r.engine.commit, "你好");
-        assert_eq!(r.suggestions, vec![vec!["嗎？"]]);
-    }
-
-    #[test]
     fn tab_goes_to_engine_with_candidates_or_pending_symbols() {
         let mut s = bopomofo_with_suggestion("嗎");
         assert!(!s.handle_key(Key::Down, NONE).engine.candidates.is_empty());
@@ -2133,51 +2171,50 @@ mod tests {
         assert!(r.engine.commit.is_empty());
     }
 
-    /// Enter 把組好的句子移進快取，送出的 prompt 不變，不取消也不重送。
+    /// Enter 送出句子、Esc 收起清單後，進行中的請求作廢，晚回來的結果不顯示。
     #[tokio::test(start_paused = true)]
-    async fn enter_does_not_restart_same_prompt() {
-        let (mut s, results, calls) = mock_session_with(bopomofo(), "bopomofo", &["嗎"]);
-        type_keys(&mut s, "su3cl3");
-        let g = s.generation();
-        tokio::time::sleep(Duration::from_millis(350)).await; // 已送出，等待回應中
-        assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "你好");
-        assert_eq!(s.generation(), g);
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-        assert_eq!(calls.lock().unwrap().len(), 1);
-        let (g, r) = results.lock().unwrap().pop().unwrap();
-        let shown = s.on_suggestions(g, r).unwrap();
-        assert_eq!(shown.suggestions, vec![vec!["嗎"]]);
+    async fn late_ai_result_is_not_shown_after_closing() {
+        for key in [Key::Enter, Key::Esc] {
+            let (mut s, results, calls) = mock_session_with(bopomofo(), "bopomofo", &["嗎"]);
+            s.set_assoc(assoc(&[("你好", -4.0), ("你好嗎", -4.5)]));
+            type_keys(&mut s, "su3cl3");
+            let g = s.generation();
+            tokio::time::sleep(Duration::from_millis(350)).await; // 已送出，等待回應中
+            s.handle_key(key, NONE);
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            assert!(results.lock().unwrap().is_empty(), "已取消");
+            // 取消與送出之間有競爭時，結果可能照樣交回來。
+            assert!(s.on_suggestions(g, Ok(vec!["呀".into()])).is_none());
+            assert!(s.suggestions.is_empty(), "{key:?}");
+        }
     }
 
     // ---- 學習 ----
 
-    /// 學習紀錄中和 `typed` 相關的 `(text, accepted, typed, rejected)`。
-    fn learned(s: &Session, typed: &str) -> Vec<(String, u32, u32, u32)> {
+    /// 學習紀錄中和 `typed` 相關的 `(text, accepted, typed)`。
+    fn learned(s: &Session, typed: &str) -> Vec<(String, u32, u32)> {
         let mut v: Vec<_> = s
             .learn
             .lock()
             .unwrap()
             .lookup(typed, unix_now())
             .into_iter()
-            .map(|h| (h.text, h.accepted, h.typed, h.rejected))
+            .map(|h| (h.text, h.accepted, h.typed))
             .collect();
         v.sort();
         v
     }
 
-    fn row(text: &str, a: u32, t: u32, r: u32) -> (String, u32, u32, u32) {
-        (text.to_string(), a, t, r)
+    fn row(text: &str, a: u32, t: u32) -> (String, u32, u32) {
+        (text.to_string(), a, t)
     }
 
-    /// 顯示建議並開始回合（略過 AI），如同 AI 結果剛回來。
+    /// 顯示關聯詞並記入回合（略過 AI），如同 AI 結果剛回來。
     fn show(s: &mut Session, texts: &[&str]) {
-        s.suggestions = texts
-            .iter()
-            .map(|t| crate::ai::segment::segment(t))
-            .collect();
-        s.suggestion_local = vec![false; texts.len()];
-        let typed = format!("{}{}", s.split_context().1, s.base);
-        s.start_episode(&typed);
+        s.suggestions = texts.iter().map(|t| ai_item("", t)).collect();
+        let typed = s.typed();
+        s.note_shown(&typed);
     }
 
     fn remember(s: &Session, prefix: &str, text: &str, signal: Signal) {
@@ -2188,67 +2225,68 @@ mod tests {
     }
 
     #[test]
-    fn pick_is_recorded_as_accepted() {
+    fn pick_is_recorded_immediately_and_others_are_not() {
         let mut s = session();
         type_keys(&mut s, "a a "); // 日日
-        show(&mut s, &["火木", "木木"]);
-        assert_eq!(s.handle_key(Key::Char('1'), OPT).engine.commit, "火木");
-        // 開頭不同的「木木」記為略過。
-        assert_eq!(
-            learned(&s, "日日"),
-            [row("木木", 0, 0, 1), row("火木", 1, 0, 0)]
-        );
+        show(&mut s, &["火", "木木"]);
+        assert_eq!(s.handle_key(Key::Char('1'), OPT).engine.commit, "火");
+        // 1 個字的詞也記；沒選的「木木」不記。
+        assert_eq!(learned(&s, "日日"), [row("火", 1, 0)]);
+        assert_eq!(s.learn.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn diverged_typing_is_recorded_until_sentence_end() {
+    fn typing_is_recorded_until_sentence_end() {
         let mut s = session();
         type_keys(&mut s, "a a "); // 日日
         show(&mut s, &["火火"]);
-        type_keys(&mut s, "c "); // 木：和建議不同
-        assert!(s.suggestions.is_empty());
-        type_keys(&mut s, "a ");
+        type_keys(&mut s, "c a ");
         assert!(learned(&s, "日日").is_empty(), "句末之前還在收集");
         type_keys(&mut s, "。x");
-        assert_eq!(
-            learned(&s, "日日"),
-            [row("木日。", 0, 1, 0), row("火火", 0, 0, 1)]
-        );
+        assert_eq!(learned(&s, "日日"), [row("木日。", 0, 1)]);
     }
 
+    /// 清單每打一個字就換一次：收集不中斷，回合只算一次，沒選的詞不記。
     #[test]
-    fn suggestion_left_after_partial_match_is_rejected() {
+    fn new_lists_do_not_cut_the_round() {
         let mut s = session();
-        type_keys(&mut s, "a a "); // 日日
-        show(&mut s, &["火木木"]);
-        type_keys(&mut s, "d "); // 火：吻合推進
-        assert_eq!(view(&s), ["木木"]);
-        type_keys(&mut s, "a 。"); // 改打別的：沒按 Tab，記為自行輸入
-        assert_eq!(
-            learned(&s, "日日"),
-            [row("火日。", 0, 1, 0), row("火木木", 0, 0, 1)]
-        );
+        s.set_assoc(toy_assoc());
+        type_keys(&mut s, "c a "); // 木日
+        assert_eq!(view(&s).len(), LOCAL_MAX);
+        for keys in ["d ", "a ", "d ", "a "] {
+            type_keys(&mut s, keys);
+            assert!(!s.suggestions.is_empty(), "每個字都有新的清單");
+        }
+        type_keys(&mut s, "。");
+        assert_eq!(learned(&s, "木日"), [row("火日火日。", 0, 1)]);
+        assert_eq!(s.learn.lock().unwrap().len(), 1);
+        assert_eq!((stats(&s).local_shown, stats(&s).local_adopted), (1, 0));
     }
 
+    /// 第一個字就有清單：起點延到 2 個字，紀錄才查得到。
     #[test]
-    fn other_suggestion_with_same_first_char_is_rejected_on_pick() {
+    fn round_starting_at_first_char_is_still_recorded() {
         let mut s = session();
-        type_keys(&mut s, "a a ");
-        show(&mut s, &["火木日", "火日"]);
-        assert_eq!(s.handle_key(Key::Char('2'), OPT).engine.commit, "火日");
-        assert_eq!(
-            learned(&s, "日日"),
-            [row("火日", 1, 0, 0), row("火木日", 0, 0, 1)]
-        );
+        s.set_assoc(toy_assoc());
+        type_keys(&mut s, "a d a a 。"); // 日火日日。
+        assert_eq!(learned(&s, "日火"), [row("日日。", 0, 1)]);
     }
 
+    /// 點選前後自己打的內容分開記，點選的詞不會重複記成自行輸入。
     #[test]
-    fn typing_that_matches_whole_suggestion_counts_as_accepted() {
+    fn typing_around_a_pick_is_recorded_separately() {
         let mut s = session();
         type_keys(&mut s, "a a ");
-        show(&mut s, &["火木"]);
-        type_keys(&mut s, "d c ");
-        assert_eq!(learned(&s, "日日"), [row("火木", 1, 0, 0)]);
+        show(&mut s, &["火"]);
+        type_keys(&mut s, "c c ");
+        show(&mut s, &["東"]);
+        s.handle_key(Key::Char('1'), OPT);
+        type_keys(&mut s, "a d 。");
+        assert_eq!(learned(&s, "日日"), [row("木木", 0, 1)]);
+        assert_eq!(learned(&s, "木木"), [row("東", 1, 0)]);
+        assert_eq!(learned(&s, "木東"), [row("日火。", 0, 1)]);
+        // 一回合點選多次也只算一次。
+        assert_eq!((stats(&s).ai_shown, stats(&s).ai_adopted), (1, 1));
     }
 
     #[test]
@@ -2263,6 +2301,29 @@ mod tests {
         assert!(learned(&s, "日日").is_empty());
         // 統計照算：顯示過、沒有採用。
         assert_eq!((stats(&s).ai_shown, stats(&s).ai_adopted), (1, 0));
+    }
+
+    /// 游標移到別處：前後打的內容不接成同一筆；沒移動、讀不到時照常收集。
+    #[test]
+    fn moved_cursor_ends_episode() {
+        for (first, now, text) in [
+            (Some("今天"), Some("謝謝"), "木日"),
+            (Some("今天"), Some("今天日日木日\n"), "木日"),
+            (None, Some("謝謝"), "木日"),
+            (Some("今天"), Some("今天日日木日"), "木日火火。"),
+            (None, Some("日日木日"), "木日火火。"),
+            (Some("今天"), None, "木日火火。"),
+        ] {
+            let mut s = session();
+            s.set_text_before(first.map(Into::into));
+            type_keys(&mut s, "a a ");
+            show(&mut s, &["東東"]);
+            type_keys(&mut s, "c a ");
+            s.set_text_before(now.map(Into::into));
+            type_keys(&mut s, "d d 。");
+            let typed = format!("{}日日", first.unwrap_or(""));
+            assert_eq!(learned(&s, &typed), [row(text, 0, 1)], "{first:?} {now:?}");
+        }
     }
 
     #[test]
@@ -2283,10 +2344,7 @@ mod tests {
         show(&mut s, &["火火"]);
         type_keys(&mut s, "c a ");
         s.handle_key(Key::Enter, NONE);
-        assert_eq!(
-            learned(&s, "日日"),
-            [row("木日", 0, 1, 0), row("火火", 0, 0, 1)]
-        );
+        assert_eq!(learned(&s, "日日"), [row("木日", 0, 1)]);
     }
 
     #[test]
@@ -2311,7 +2369,7 @@ mod tests {
             assert!(s.episode.is_none(), "{app}");
             s.handle_key(Key::Char('1'), OPT);
             type_keys(&mut s, "a a ");
-            // 不記錄也不使用：不出本機候選。
+            // 不記錄也不使用：清單沒有學到的詞。
             assert!(s.suggestions.is_empty(), "{app}");
             assert_eq!(
                 s.learn.lock().unwrap().lookup("日日日日", unix_now()).len(),
@@ -2322,7 +2380,7 @@ mod tests {
     }
 
     #[test]
-    fn local_candidates_show_without_ai_profile() {
+    fn learned_words_show_without_ai_profile() {
         let mut s = session();
         assert!(s.ai.is_none());
         remember(&s, "日日日日", "木火", Signal::Accepted);
@@ -2330,20 +2388,73 @@ mod tests {
         type_keys(&mut s, "a a a ");
         assert!(s.suggestions.is_empty(), "共同後綴不足 4 字");
         let r = type_keys(&mut s, "a ");
-        assert_eq!(r.suggestions, vec![vec!["木火"]]);
-        // 帶入本機候選也會學習。
+        assert_eq!(r.suggestions, [local_item("", "木火")]);
+        // 帶入學到的詞也會學習。
         s.handle_key(Key::Char('1'), OPT);
-        assert!(learned(&s, "日日日日").contains(&row("木火", 2, 0, 0)));
+        assert!(learned(&s, "日日日日").contains(&row("木火", 2, 0)));
+    }
+
+    /// prefix 本身不到 4 字（在開頭就點選）時，整個相同就算。
+    #[test]
+    fn short_learned_prefix_matches_as_a_whole() {
+        let mut s = session();
+        remember(&s, "日木", "火", Signal::Accepted);
+        type_keys(&mut s, "a a c ");
+        assert_eq!(view(&s), ["火"]);
+    }
+
+    /// 學習紀錄在詞庫前面，和詞庫重複的只列一次，合計最多 5 個。
+    #[test]
+    fn learned_words_come_before_dictionary() {
+        let mut s = session();
+        s.set_assoc(toy_assoc());
+        remember(&s, "木日", "果", Signal::Accepted);
+        type_keys(&mut s, "c a ");
+        assert_eq!(view(&s), ["果", "火", "木", "東", "菓"]);
+    }
+
+    /// 自己打的內容與舊版的整句只取第一個詞；標點開頭的不顯示。
+    #[test]
+    fn long_learned_text_is_cut_to_first_word() {
+        let mut s = session();
+        s.set_assoc(assoc(&[("會議", -3.7), ("會議室", -4.7), ("在", -2.4)]));
+        remember(&s, "日日日日", "會議室在三樓的最裡面", Signal::Accepted);
+        remember(&s, "日日日日", "，好的", Signal::Accepted);
+        for _ in 0..2 {
+            remember(&s, "日日日日", "會議在", Signal::Typed);
+        }
+        type_keys(&mut s, "a a a a ");
+        let mut shown = view(&s);
+        shown.sort();
+        assert_eq!(shown, ["會議", "會議室"]);
+    }
+
+    /// 自己打的內容取出來全是虛字時不列；點選過的照列。
+    #[test]
+    fn typed_function_words_are_not_listed() {
+        for (signal, want) in [(Signal::Typed, vec![]), (Signal::Accepted, vec!["的"])] {
+            let mut s = session();
+            s.set_assoc(assoc(&[("的", -1.5), ("會議", -3.7)]));
+            let text = match signal {
+                Signal::Typed => "的會議",
+                Signal::Accepted => "的",
+            };
+            for _ in 0..2 {
+                remember(&s, "日日日日", text, signal);
+            }
+            type_keys(&mut s, "a a a a ");
+            assert_eq!(view(&s), want);
+        }
     }
 
     #[test]
-    fn esc_dismisses_local_candidates_until_text_changes() {
+    fn esc_dismisses_list_until_text_changes() {
         let mut s = session();
         remember(&s, "日日日日", "木火", Signal::Accepted);
         type_keys(&mut s, "a a a a ");
         assert_eq!(view(&s), ["木火"]);
         s.handle_key(Key::Esc, NONE);
-        // 組字（字根）不改已輸入文字，本機候選不再出現。
+        // 組字（字根）不改已輸入文字，清單不再出現。
         type_keys(&mut s, "a");
         assert!(s.suggestions.is_empty());
         s.handle_key(Key::Esc, NONE);
@@ -2352,7 +2463,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paused_ai_shows_no_local_candidates() {
+    async fn paused_ai_shows_no_list() {
         let (mut s, _, _) = mock_session(&[]);
         remember(&s, "日日日日", "木火", Signal::Accepted);
         s.set_ai_paused(true);
@@ -2360,52 +2471,59 @@ mod tests {
         assert!(s.suggestions.is_empty());
     }
 
+    /// AI 的結果只接在後面：不重排、不重複，本機已滿 5 個時仍有 2 格。
     #[tokio::test(start_paused = true)]
-    async fn local_candidates_merge_with_ai_result() {
-        let (mut s, results, calls) = mock_session(&["火", "木火"]);
-        remember(&s, "日日日日", "木火", Signal::Accepted);
-        remember(&s, "日日日日", "木日", Signal::Typed);
-        remember(&s, "日日日日", "木日", Signal::Typed);
-        let r = type_keys(&mut s, "a a a a ");
-        assert_eq!(r.suggestions.len(), 2, "AI 回來前就出現");
-        assert_eq!(r.local, [true, true]);
+    async fn ai_words_are_appended_without_reordering() {
+        let (mut s, results, _) = mock_session(&["乙", "火", "日甲", "，", "木火", "東東"]);
+        s.set_assoc(toy_assoc());
+        let before = type_keys(&mut s, "a ").suggestions;
+        assert_eq!(before.len(), LOCAL_MAX, "AI 回來前就出現");
         tokio::time::sleep(Duration::from_millis(1000)).await;
-        assert_eq!(calls.lock().unwrap().len(), 1);
         let (g, r) = results.lock().unwrap().pop().unwrap();
-        let shown = s.on_suggestions(g, r).unwrap();
-        let mut texts = view(&s);
-        texts.sort();
-        assert_eq!(texts, ["木日", "木火", "火"]);
-        assert_eq!(shown.suggestions.len(), 3);
-        // 和本機候選同一句的「木火」算本機，AI 獨有的「火」不是。
-        for (text, local) in view(&s).iter().zip(&shown.local) {
-            assert_eq!(*local, text != "火", "{text}");
-        }
-        assert!(!s.local_only);
+        let shown = s.on_suggestions(g, r).unwrap().suggestions;
+        assert_eq!(shown.len(), MAX_SHOWN);
+        assert_eq!(shown[..LOCAL_MAX], before);
+        // 「火」已經有了；「日甲」去掉和已輸入重疊的「日」。
+        assert_eq!(
+            shown[LOCAL_MAX..],
+            [ai_item("日", "乙"), ai_item("日", "甲")]
+        );
+        assert_eq!(s.handle_key(Key::Char('6'), OPT).engine.commit, "乙");
+    }
+
+    /// AI 給的都已經在清單裡：沒有新狀態，清單照舊。
+    #[tokio::test(start_paused = true)]
+    async fn ai_result_without_new_words_changes_nothing() {
+        let (mut s, results, _) = mock_session(&["火", "木"]);
+        s.set_assoc(toy_assoc());
+        type_keys(&mut s, "a ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let (g, r) = results.lock().unwrap().pop().unwrap();
+        assert!(s.on_suggestions(g, r).is_none());
+        assert_eq!(s.suggestions.len(), LOCAL_MAX);
+        assert!(s.ai_status().ends_with("模型有回應但沒有新的詞"));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ai_result_is_capped_to_max_shown() {
+    async fn ai_words_are_capped_to_candidates() {
         let (mut s, results, _) = mock_session(&["火", "木", "火木", "木火", "日火"]);
         type_keys(&mut s, "a a ");
         tokio::time::sleep(Duration::from_millis(1000)).await;
         let (g, r) = results.lock().unwrap().pop().unwrap();
-        let shown = s.on_suggestions(g, r).unwrap();
-        assert_eq!(shown.suggestions.len(), MAX_SHOWN);
+        s.on_suggestions(g, r).unwrap();
+        assert_eq!(view(&s), ["火", "木", "火木"], "candidates 預設 3");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ai_result_after_advancing_local_candidate_is_dropped() {
-        let (mut s, results, _) = mock_session(&["火"]);
-        remember(&s, "日日日日", "火火木", Signal::Accepted);
-        type_keys(&mut s, "a a a a ");
-        assert_eq!(view(&s), ["火火木"]);
-        type_keys(&mut s, "d "); // 打字吻合，推進
-        assert_eq!(view(&s), ["火木"]);
+    async fn ai_result_for_older_text_is_dropped() {
+        let (mut s, results, _) = mock_session(&["甲"]);
+        s.set_assoc(toy_assoc());
+        type_keys(&mut s, "a ");
         tokio::time::sleep(Duration::from_millis(1000)).await;
         let (g, r) = results.lock().unwrap().pop().unwrap();
+        type_keys(&mut s, "d "); // 又打了一個字
         assert!(s.on_suggestions(g, r).is_none());
-        assert_eq!(view(&s), ["火木"]);
+        assert_eq!(view(&s), ["木"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2428,90 +2546,7 @@ mod tests {
         assert_eq!(calls.lock().unwrap().last().unwrap().examples, example);
     }
 
-    /// 內建詞與使用者詞各一份的詞語索引。
-    fn words(builtin: &str, user: &str) -> Arc<WordIndex> {
-        use crate::words::{WordFilter, WordList};
-        let f = WordFilter::default();
-        Arc::new(WordIndex::new(
-            &WordList::parse(builtin, &f),
-            &WordList::parse(user, &f),
-        ))
-    }
-
-    #[test]
-    fn word_completions_show_as_local_candidates() {
-        let mut s = session();
-        s.set_words(words("日日火木\n東東東\n", "日日木\n"));
-        let r = type_keys(&mut s, "a a "); // 日日
-        let mut shown: Vec<String> = r.suggestions.iter().map(|c| c.concat()).collect();
-        shown.sort();
-        assert_eq!(shown, ["木", "火木"]);
-        assert_eq!(r.local, [true, true]);
-    }
-
-    #[test]
-    fn known_word_check_needs_word_beyond_typed_text() {
-        let w = words("台積電\n", "");
-        assert!(
-            forms_known_word(&w, "我想買台積", "電"),
-            "和已輸入結尾接成詞"
-        );
-        assert!(forms_known_word(&w, "", "買台積電"), "候選本身含詞");
-        assert!(
-            forms_known_word(&w, "台積電漲", "台積電"),
-            "已輸入與候選都有"
-        );
-        assert!(!forms_known_word(&w, "台積電", "漲了"), "只在已輸入文字中");
-    }
-
-    /// prompt 帶可能用到的詞：補完的詞在前；雲端 profile 只帶內建詞，開啟 learning_to_cloud 才帶使用者詞。
-    #[tokio::test(start_paused = true)]
-    async fn vocab_sends_user_words_to_cloud_only_when_enabled() {
-        let (mut s, _, calls) = mock_session(&[]);
-        s.set_words(words("日日火木\n", "火火日\n"));
-        type_keys(&mut s, "d d a a "); // 火火日日
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-        assert_eq!(
-            calls.lock().unwrap().last().unwrap().vocab,
-            ["日日火木", "火火日"]
-        );
-
-        s.handle_key(Key::Esc, NONE);
-        s.ai.as_mut().unwrap().profile.cloud = Some(true);
-        type_keys(&mut s, "a ");
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-        assert_eq!(calls.lock().unwrap().last().unwrap().vocab, ["日日火木"]);
-
-        s.handle_key(Key::Esc, NONE);
-        s.config.privacy.learning_to_cloud = true;
-        type_keys(&mut s, "a ");
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-        assert_eq!(
-            calls.lock().unwrap().last().unwrap().vocab,
-            ["日日火木", "火火日"]
-        );
-    }
-
-    #[test]
-    fn vocab_keeps_last_context_words_within_limit() {
-        let list: String = (0..MAX_VOCAB + 2).map(|i| format!("詞{i}\n")).collect();
-        let w = words(&list, "");
-        let text: String = (0..MAX_VOCAB + 2).map(|i| format!("詞{i}，")).collect();
-        let v = vocab(&w, "", &text, true);
-        assert_eq!(v.len(), MAX_VOCAB);
-        assert_eq!(v[0], "詞2");
-        assert_eq!(v.last().unwrap(), &format!("詞{}", MAX_VOCAB + 1));
-    }
-
-    /// 使用者詞只能當補完詞時：雲端 profile 沒開啟 learning_to_cloud 不帶，開啟後才帶。
-    #[test]
-    fn vocab_completion_from_user_word_needs_cloud_consent() {
-        let w = words("", "日日木\n");
-        assert!(vocab(&w, "日日", "日日", false).is_empty());
-        assert_eq!(vocab(&w, "日日", "日日", true), ["日日木"]);
-    }
-
-    /// 共同結尾不足 MIN_EXAMPLE_COMMON 字的紀錄不當範例（本機候選不受影響）。
+    /// 共同結尾不足 MIN_EXAMPLE_COMMON 字的紀錄不當範例。
     #[tokio::test(start_paused = true)]
     async fn examples_need_min_common_chars() {
         assert_eq!(MIN_EXAMPLE_COMMON, 4);
@@ -2567,7 +2602,7 @@ mod tests {
         );
     }
 
-    /// 在不可用雲端的 App 中學到的紀錄：本機 profile 的範例與本機候選照常使用，雲端範例不帶。
+    /// 在不可用雲端的 App 中學到的紀錄：本機 profile 的範例與清單照常使用，雲端範例不帶。
     #[tokio::test(start_paused = true)]
     async fn learned_in_cloud_disabled_app_is_not_sent_to_cloud() {
         let (mut s, _, calls) = mock_session(&[]);
@@ -2576,11 +2611,11 @@ mod tests {
         type_keys(&mut s, "a a a a ");
         show(&mut s, &["木火"]);
         s.handle_key(Key::Char('1'), OPT);
-        assert_eq!(learned(&s, "日日日日"), [row("木火", 1, 0, 0)]);
+        assert_eq!(learned(&s, "日日日日"), [row("木火", 1, 0)]);
 
         s.set_app("other", false);
         let r = type_keys(&mut s, "a a a a ");
-        assert_eq!(r.suggestions, vec![vec!["木火"]], "本機候選照常出現");
+        assert_eq!(r.suggestions, [local_item("", "木火")], "清單照常出現");
         tokio::time::sleep(Duration::from_millis(1000)).await;
         let example = vec![("日日日日".to_string(), "木火".to_string())];
         assert_eq!(calls.lock().unwrap().last().unwrap().examples, example);
@@ -2600,46 +2635,26 @@ mod tests {
     }
 
     #[test]
-    fn local_flags_follow_advance() {
-        let mut s = with_suggestions(&["火木", "火日", "木"]);
-        s.suggestion_local = vec![true, false, true];
-        let r = type_keys(&mut s, "d "); // 火
-        assert_eq!(view(&s), ["木", "日"]);
-        assert_eq!(r.local, [true, false]);
-    }
-
-    #[test]
-    fn stats_count_pick_on_local_candidate() {
+    fn stats_count_pick_on_local_word() {
         let mut s = session();
         remember(&s, "日日日日", "木火", Signal::Accepted);
         type_keys(&mut s, "a a a a ");
         assert_eq!(view(&s), ["木火"]);
         s.handle_key(Key::Char('1'), OPT);
+        s.reset(); // 回合結束時才累計
         let st = stats(&s);
         assert_eq!((st.local_shown, st.local_adopted), (1, 1));
         assert_eq!((st.ai_shown, st.ai_adopted), (0, 0));
         assert_eq!(st.recorded_accepted, 2, "含 remember 的一次");
     }
 
+    /// 打的字剛好和清單相同不算採用。
     #[test]
-    fn stats_count_typing_two_chars_of_ai_suggestion() {
-        let mut s = session();
-        type_keys(&mut s, "a a "); // 日日
-        show(&mut s, &["火木日"]);
-        type_keys(&mut s, "d c "); // 火木：吻合 2 字
-        type_keys(&mut s, "c 。"); // 木：分歧
-        assert!(s.episode.is_none());
-        let st = stats(&s);
-        assert_eq!((st.ai_shown, st.ai_adopted), (1, 1));
-        assert_eq!((st.local_shown, st.local_adopted), (0, 0));
-    }
-
-    #[test]
-    fn stats_one_matching_char_is_not_adopted() {
+    fn stats_typing_the_same_word_is_not_adopted() {
         let mut s = session();
         type_keys(&mut s, "a a ");
-        show(&mut s, &["火木日"]);
-        type_keys(&mut s, "d a 。"); // 只吻合「火」
+        show(&mut s, &["火木"]);
+        type_keys(&mut s, "d c 。");
         assert_eq!((stats(&s).ai_shown, stats(&s).ai_adopted), (1, 0));
     }
 
@@ -2739,8 +2754,7 @@ mod tests {
         assert_eq!(r.engine.preedit, "日木");
         assert_eq!(r.marks, [mark(1, 1, "火")]);
         assert_eq!(r.fix_selected, None, "一開始沒有選");
-        s.suggestions = vec![vec!["東".to_string()]];
-        s.suggestion_local = vec![false];
+        s.set_assoc(assoc(&[("日火", -4.0), ("日火東", -4.5)]));
         let r = s.handle_key(Key::Tab, NONE);
         assert!(r.engine.consumed);
         assert_eq!(r.fix_selected, Some(0));
@@ -2751,12 +2765,15 @@ mod tests {
         assert_eq!(r.engine.preedit, "日火");
         assert!(r.marks.is_empty());
         assert_eq!(r.fix_selected, None);
-        assert_eq!(r.suggestions, vec![vec!["東"]], "建議保留");
-        // 修正處理完，Enter 照常送出句子；建議接在它之後，所以還在。
+        assert_eq!(
+            r.suggestions,
+            [local_item("日火", "東")],
+            "清單依修正後的句子重算"
+        );
+        // 修正處理完，Enter 照常送出句子。
         let r = s.handle_key(Key::Enter, NONE);
         assert_eq!(r.engine.commit, "日火");
-        assert_eq!(s.handle_key(Key::Char('1'), OPT).engine.commit, "東");
-        assert_eq!(s.context.recent("", Instant::now()), "日火東");
+        assert_eq!(s.context.recent("", Instant::now()), "日火");
     }
 
     #[test]
@@ -2774,10 +2791,15 @@ mod tests {
         show(&mut s, &["東東"]);
         s.handle_key(Key::Tab, NONE);
         s.handle_key(Key::Enter, NONE); // 修正
-        assert!(s.episode.as_ref().is_some_and(|ep| !ep.tab), "修正不算帶入");
-        assert_eq!(s.handle_key(Key::Char('1'), OPT).engine.commit, "日火東東");
-        assert_eq!(learned(&s, "日木"), [row("東東", 1, 0, 0)]);
-        assert_eq!((stats(&s).ai_shown, stats(&s).ai_adopted), (1, 1));
+        assert!(
+            s.episode
+                .as_ref()
+                .is_some_and(|ep| ep.adopted_local.is_none()),
+            "修正不算點選"
+        );
+        type_keys(&mut s, "a a 。");
+        assert_eq!(learned(&s, "日木"), [row("日日。", 0, 1)]);
+        assert_eq!((stats(&s).ai_shown, stats(&s).ai_adopted), (1, 0));
     }
 
     #[test]

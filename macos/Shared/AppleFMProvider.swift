@@ -29,7 +29,7 @@ final class AppleFMProvider: HostLanguageModel {
         }
     }
 
-    /// 每次請求開新的 session，不保留對話紀錄。錯誤只讓這次沒有建議，不影響打字。
+    /// 每次請求開新的 session，不保留對話紀錄。錯誤只讓這次沒有 AI 的結果，不影響打字。
     func respond(instructions: String, prompt: String, temperature: Float, maxTokens: UInt32) async throws -> String {
         if let reason = Self.unavailableReason() {
             throw HostModelError.Failed(message: reason)

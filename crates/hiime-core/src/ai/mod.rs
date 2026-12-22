@@ -1,28 +1,30 @@
-//! AI 續寫與錯字修正：provider 介面、prompt 與回應解析、分段、排序、排程。
+//! AI 補充關聯字詞與錯字修正：provider 介面、prompt 與回應解析、排程。
 //!
-//! 設計文件中的 `transform`（翻譯、改寫）與 streaming 不在 MVP 範圍，這裡只做續寫與組字區的錯字修正。
+//! 關聯字詞：請模型列出可以接在最後一個字後面的短詞（[`system_prompt`]、[`user_prompt`]）。小模型常重複、
+//! 把已輸入的字再寫一次、帶標點，或混入簡體字與大陸用語，所以結果一律由 [`clean_candidates`] 過濾後才顯示。
 //!
-//! 錯字修正：把組字區中可修正的位置與候選依編號列給模型（[`correction_prompt`]），模型只回
-//! `[{"i":編號,"to":"候選"}]`；[`parse_fixes`] 丟掉候選清單以外的修正與沒有改變的位置。
+//! 錯字修正：把組字區的整句交給模型校對（[`correction_prompt`]），模型輸出整句，再由 [`parse_fixes`]
+//! 比對差異，只收落在可修正位置、而且在該位置候選中的改動。不把候選列給模型看：小模型看到候選就傾向
+//! 從中挑一個來換，正確的句子也會被改。
 
 pub mod apple;
 pub mod claude;
 pub mod ollama;
-pub mod rank;
 pub mod scheduler;
-pub mod segment;
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::config::{AiProfile, LengthPref, ProviderKind};
+use crate::assoc::{AssocIndex, TAIL_CHARS};
+use crate::config::{AiProfile, ProviderKind};
 use crate::correct::Habit;
 use crate::engine::{Fix, FixSlot, FixSource};
+use crate::words::{Skip, WordFilter};
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// 一次續寫請求。
+/// 一次關聯字詞請求。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CompletionRequest {
     /// 稍早的前文（目前這段之前的段落，以換行分隔）。
@@ -31,25 +33,18 @@ pub struct CompletionRequest {
     pub context: String,
     /// 目前組字中的文字。
     pub preedit: String,
-    /// 要幾個不同的續寫。
+    /// 最多要顯示幾個詞；向模型至少要 [`MIN_REQUESTED`] 個，由呼叫端取前面的。
     pub n: usize,
-    pub length: LengthPref,
     /// 學習紀錄中類似情境的寫法 `(已輸入的結尾, 接下去的內容)`：只取和已輸入結尾至少
     /// [`MIN_EXAMPLE_COMMON`] 字相同的紀錄，本機 profile 最多 [`MAX_LOCAL_EXAMPLES`] 筆、
     /// 雲端 profile 最多 [`MAX_EXAMPLES`] 筆；雲端 profile 只有 `privacy.learning_to_cloud` 開啟時才帶。
     pub examples: Vec<(String, String)>,
-    /// 可能用到的詞（詞語檔的詞，見 [`crate::words`]）：已輸入結尾可以補完的詞在前，接著是上下文中出現的詞，
-    /// 最多 [`MAX_VOCAB`] 個；雲端 profile 只帶內建詞，使用者詞要 `privacy.learning_to_cloud` 開啟。
-    pub vocab: Vec<String>,
 }
 
 /// 一次錯字修正請求。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CorrectionRequest {
-    /// 前文與目前這段以換行接起來的上下文（session 的 `join_context`）；有游標前文時取自它，
-    /// 否則取自上下文快取，合計不超過 profile 的 `context_chars`。
-    pub context: String,
-    /// 組字區中組好的句子。
+    /// 組字區中組好的句子。不附前文：模型會把前文一起輸出。
     pub composed: String,
     /// 可修正的位置（都有候選），依位置排序。
     pub slots: Vec<FixSlot>,
@@ -59,7 +54,11 @@ pub struct CorrectionRequest {
 
 /// [`CorrectionRequest::habits`] 的筆數上限，與每個習慣列出的前後字上限。
 pub const MAX_HABIT_HINTS: usize = 10;
-const MAX_HABIT_NEIGHBORS: usize = 8;
+const MAX_HABIT_NEIGHBORS: usize = 3;
+/// 校對結果和原句最多可以差幾個字，超過就當成模型在改寫，全部不採用。
+const MAX_CHANGED_CHARS: usize = 2;
+/// 錯字修正固定用的溫度：校對要穩定的結果，不用 profile 給關聯字詞的溫度。
+pub(crate) const CORRECTION_TEMPERATURE: f32 = 0.0;
 
 /// [`CompletionRequest::examples`] 的筆數上限。
 pub const MAX_EXAMPLES: usize = 5;
@@ -68,25 +67,11 @@ pub const MAX_LOCAL_EXAMPLES: usize = 2;
 /// 範例的 prefix 與已輸入結尾至少要有幾個字相同：只同「的」「好」這類短結尾的紀錄
 /// 多半是別的情境，放進 prompt 會把模型帶偏。
 pub const MIN_EXAMPLE_COMMON: usize = 4;
-/// [`CompletionRequest::vocab`] 的詞數上限。
-pub const MAX_VOCAB: usize = 8;
-
-/// 模型給的一個續寫。
-#[derive(Debug, Clone, PartialEq)]
-pub struct Suggestion {
-    pub text: String,
-    /// 每一段的信心（0..=1），順序對應 [`segment::segment`]`(text)` 的分段；provider 不支援時為 `None`。
-    pub confidence: Option<Vec<f32>>,
-}
-
-impl Suggestion {
-    pub fn new(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            confidence: None,
-        }
-    }
-}
+/// 至少請模型列幾個詞，和指示中的例子一樣多：要得比例子少時，實測小模型會把幾個詞黏成一個（「室記錄」）；
+/// 多的也能補上和本機重複而去掉的。
+const MIN_REQUESTED: usize = 5;
+/// AI 給的詞最多幾個字；prompt 要求 1 到 4 個字，太長的多半是整句。
+pub const MAX_WORD_CHARS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AiError {
@@ -117,7 +102,8 @@ impl std::error::Error for AiError {}
 
 /// AI 後端。`complete` 回傳的 future 不借用 `self`，可以直接交給 tokio 執行。
 pub trait AiProvider: Send + Sync {
-    fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<Suggestion>, AiError>>;
+    /// 模型列出的詞，還沒過濾（見 [`clean_candidates`]）。
+    fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<String>, AiError>>;
     /// 錯字修正：prompt 用 [`correction_prompt`]，回應用 [`parse_fixes`] 解析。
     fn correct(&self, req: CorrectionRequest) -> BoxFuture<Result<Vec<Fix>, AiError>>;
 }
@@ -134,63 +120,47 @@ pub fn build_provider(profile: &AiProfile) -> Result<Arc<dyn AiProvider>, AiErro
     })
 }
 
-/// 所有 provider 共用的指示（system prompt）。對象包含裝置上的小模型，句子保持短而明確。
-pub(crate) fn system_prompt(n: usize, length: LengthPref) -> String {
-    let (lo, hi) = length.range();
+/// 關聯字詞的指示（system prompt），所有 provider 共用。對象包含裝置上的小模型，句子保持短而明確。
+pub(crate) fn system_prompt(n: usize) -> String {
+    let n = n.max(MIN_REQUESTED);
     format!(
-        "你是中文輸入法的續寫助手，預測使用者接下來要打的字。\n\
-         規則：\n\
-         1. 續寫接在目前這句的最後一個字之後，先補完目前的詞或句子。\n\
-         2. 不要開新話題，不要回覆或評論已輸入的內容。\n\
-         3. 不要重複已輸入的文字，開頭不要加省略號。\n\
-         4. 使用繁體中文，每個續寫約 {lo} 到 {hi} 個字。\n\
-         5. 第 1 個是最可能的接續，第 2 個以後才換說法或換方向。\n\
-         只輸出一個 JSON 字串陣列，包含 {n} 個彼此不同的續寫，不要任何說明。"
+        "你是中文輸入法的關聯詞助手。使用者的文字還沒打完，列出最可能接在最後一個字後面的短詞。\
+         每個 1 到 4 個字，只寫要接上去的部分。使用繁體中文與台灣用語，不要標點。\
+         只輸出 {n} 個不同的詞的 JSON 字串陣列。\n\
+         例子：\n\
+         「今天下午的會議」→ [\"室\",\"記錄\",\"時間\",\"改期\",\"取消\"]\n\
+         「麻煩你」→ [\"了\",\"幫我\",\"確認\",\"看一下\",\"處理\"]"
     )
 }
 
-/// 使用者訊息：有學習範例時先列範例，有可能用到的詞時接著列詞；然後是稍早的內容（沒有就省略整段），最後是目前正在寫的這句
-/// （目前這段加上組字中的文字）。分成兩段，是為了讓模型只接在目前這句後面。
+/// 使用者訊息：有學習範例時先列範例，再來是稍早的內容（沒有就省略整段），最後是目前正在寫的這句
+/// （目前這段加上組字中的文字），格式和指示中的例子相同。
 pub(crate) fn user_prompt(req: &CompletionRequest) -> String {
     let mut out = String::new();
     if !req.examples.is_empty() {
-        out.push_str("使用者在類似情境的寫法（參考用詞與風格）：\n");
-        for (prefix, text) in req.examples.iter().take(MAX_EXAMPLES) {
-            // 不用「…」表示前面還有字：模型會模仿，讓續寫也以省略號開頭。
+        out.push_str("使用者在類似情境接的詞（參考用詞）：\n");
+        for (prefix, text) in &req.examples {
+            // 不用「…」表示前面還有字：模型會模仿，讓輸出也以省略號開頭。
             out.push_str(&format!("「{prefix}」之後接「{text}」\n"));
         }
         out.push('\n');
     }
-    if !req.vocab.is_empty() {
-        out.push_str("可能用到的詞：");
-        out.push_str(&req.vocab.join("、"));
-        out.push_str("\n\n");
-    }
     if !req.background.is_empty() {
-        out.push_str("稍早的內容（只供參考主題與語氣，不要接在它後面）：\n");
+        out.push_str("稍早的內容（只供參考主題，不要接在它後面）：\n");
         out.push_str(&req.background);
         out.push_str("\n\n");
     }
-    out.push_str("目前正在寫的這句（續寫要接在最後面）：\n");
-    if req.context.is_empty() && req.preedit.is_empty() && !req.background.is_empty() {
-        // 游標在新一段的開頭：留空會和「先補完目前的詞或句子」「不要接在它後面」矛盾。
-        out.push_str("（新的一段，從頭寫，延續稍早的主題）");
-    } else {
-        out.push_str(&req.context);
-        out.push_str(&req.preedit);
-    }
+    out.push_str(&format!("「{}{}」→", req.context, req.preedit));
     out
 }
 
-/// 解析模型輸出的續寫清單。優先找 JSON 字串陣列；失敗就逐行解析（去掉編號、項目符號與引號）。
-/// 模型常把已輸入的文字重寫一次再續寫：開頭和已輸入文字（`typed` = 上下文＋組字中文字）
-/// 結尾重疊的部分會去掉，見 [`strip_echo`]；開頭的省略號也去掉，見 [`trim_ellipsis`]。
-pub(crate) fn parse_candidates(raw: &str, typed: &str, preedit: &str) -> Vec<Suggestion> {
+/// 解析模型輸出的清單。優先找 JSON 字串陣列；失敗就逐行解析（去掉編號、項目符號與引號）。
+pub(crate) fn parse_candidates(raw: &str) -> Vec<String> {
     let from_json = match (raw.find('['), raw.rfind(']')) {
         (Some(s), Some(e)) if s < e => serde_json::from_str::<Vec<String>>(&raw[s..=e]).ok(),
         _ => None,
     };
-    let items = from_json.unwrap_or_else(|| {
+    from_json.unwrap_or_else(|| {
         raw.lines()
             .map(|l| {
                 l.trim()
@@ -204,109 +174,140 @@ pub(crate) fn parse_candidates(raw: &str, typed: &str, preedit: &str) -> Vec<Sug
             })
             .filter(|l| !l.is_empty() && !l.starts_with('[') && !l.starts_with(']'))
             .collect()
-    });
-    items
-        .into_iter()
-        .map(|t| {
-            let text = strip_echo(trim_ellipsis(&t), typed, preedit);
-            Suggestion::new(trim_ellipsis(text))
-        })
-        .filter(|s| !s.text.is_empty())
-        .collect()
+    })
 }
 
-/// 錯字修正的（指示, 使用者訊息）。位置從 1 起編號，每個位置附前後各 3 字，方便模型對照上下文。
-pub(crate) fn correction_prompt(req: &CorrectionRequest) -> (String, String) {
-    let system = "你是中文輸入法的錯字檢查助手。使用者正在輸入一句話，下面列出可能打錯的位置與可以換成的候選。\
-                  依上下文判斷每個位置原本的字是否正確，只有確定打錯時才換成候選中的一個；原本就對的位置不要列出。\
-                  另附使用者自己常打錯的字（以前改過）與當時的前後字，只是參考：情境相近時較可能又打錯，\
-                  但仍要依句意判斷，句子通順時不要改。\
-                  請只輸出一個 JSON 陣列，例如 [{\"i\":1,\"to\":\"在\"}]，i 是位置編號、to 是換成的候選；\
-                  沒有錯字時輸出 []，不要任何說明。"
-        .to_string();
-    let chars: Vec<char> = req.composed.chars().collect();
-    let mut user = String::new();
-    if !req.context.is_empty() {
-        user.push_str(&format!("之前輸入的文字：\n{}\n\n", req.context));
-    }
-    user.push_str(&format!(
-        "正在輸入的句子：\n{}\n\n可能打錯的位置：\n",
-        req.composed
-    ));
-    for (n, slot) in req.slots.iter().enumerate() {
-        let end = (slot.start + slot.text.chars().count()).min(chars.len());
-        let start = slot.start.min(end);
-        let left: String = chars[start.saturating_sub(3)..start].iter().collect();
-        let right: String = chars[end..(end + 3).min(chars.len())].iter().collect();
-        let alts: Vec<&str> = slot.alts.iter().map(|a| a.text.as_str()).collect();
-        user.push_str(&format!(
-            "{}. 「{}」（{left}【{}】{right}），候選：{}\n",
-            n + 1,
-            slot.text,
-            slot.text,
-            alts.join("、")
-        ));
-    }
-    if !req.habits.is_empty() {
-        user.push_str("\n使用者常打錯的字：\n");
-        for (from, h) in &req.habits {
-            let mut line = format!("- 常把「{}」打成「{from}」", h.to);
-            let seen: Vec<String> = h
-                .contexts
-                .iter()
-                .rev()
-                .take(MAX_HABIT_NEIGHBORS)
-                .map(|(b, a)| {
-                    let c = |x: &Option<char>| x.map_or(String::new(), String::from);
-                    format!("{}【{from}】{}", c(b), c(a))
-                })
-                .collect();
-            if !seen.is_empty() {
-                line.push_str(&format!("，例如：{}", seen.join("、")));
-            }
-            user.push_str(&line);
-            user.push('\n');
-        }
-    }
-    (system, user)
-}
-
-/// 解析模型回的修正清單：找第一個 `[` 到最後一個 `]` 之間的 JSON 陣列。
-/// 編號不存在、`to` 不在該位置的候選中、和原本的字相同，或同一位置的第二個修正都丟掉；
-/// 格式錯誤時回傳空的。
-pub(crate) fn parse_fixes(raw: &str, slots: &[FixSlot]) -> Vec<Fix> {
-    let items = match (raw.find('['), raw.rfind(']')) {
-        (Some(s), Some(e)) if s < e => {
-            serde_json::from_str::<Vec<serde_json::Value>>(&raw[s..=e]).unwrap_or_default()
-        }
-        _ => Vec::new(),
+/// 把模型列的詞整理成可以直接接在 `typed`（已輸入的文字）後面的詞，保留順序：
+/// 去掉和已輸入結尾重疊的部分（[`strip_echo`]）與前後的標點、空白；中間還有標點、
+/// 超過 [`MAX_WORD_CHARS`] 字、空的或重複的丟掉；含簡體字的，以及本身或接在已輸入結尾後是大陸用語的
+/// （已輸入「視」、模型回「頻」）也丟掉。
+pub fn clean_candidates(
+    raw: Vec<String>,
+    typed: &str,
+    index: &AssocIndex,
+    filter: &WordFilter,
+) -> Vec<String> {
+    let forms_mainland = |text: &str| {
+        let tails = typed.char_indices().rev().take(TAIL_CHARS);
+        // 只看大陸用語：已輸入的文字本來就有簡體字時，不因此丟掉後面的詞。
+        tails
+            .map(|(i, _)| format!("{}{text}", &typed[i..]))
+            .any(|word| filter.check(&word) == Err(Skip::Mainland))
     };
-    let mut out: Vec<Fix> = Vec::new();
-    for item in items {
-        let (Some(i), Some(to)) = (item["i"].as_u64(), item["to"].as_str()) else {
-            continue;
-        };
-        let Some(slot) = (i as usize).checked_sub(1).and_then(|i| slots.get(i)) else {
-            continue;
-        };
-        if to == slot.text
-            || !slot.alts.iter().any(|a| a.text == to)
-            || out.iter().any(|f| f.start == slot.start)
+    let trim = |t: &str| -> String { t.trim_matches(|c: char| !c.is_alphanumeric()).to_string() };
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let text = trim(strip_echo(&trim(&item), typed, index));
+        if !text.is_empty()
+            && text.chars().all(char::is_alphanumeric)
+            && text.chars().count() <= MAX_WORD_CHARS
+            && !out.contains(&text)
+            && filter.check(&text).is_ok()
+            && !forms_mainland(&text)
         {
-            continue;
+            out.push(text);
         }
-        out.push(Fix {
-            start: slot.start,
-            from: slot.text.clone(),
-            to: to.to_string(),
-            source: FixSource::Ai,
-        });
     }
     out
 }
 
+/// 去掉 `text` 開頭與已輸入文字結尾最長的重疊。只重疊 1 個字時，可能是剛好同字的正常接續，
+/// 所以那個字要自成一個詞、而且 `text` 整個是詞庫的詞才去掉：已輸入「我想要訂」、模型回「訂位」時
+/// 剩「位」；已輸入「開會」、模型回「會議」時不可剩「議」。
+fn strip_echo<'a>(text: &'a str, typed: &str, index: &AssocIndex) -> &'a str {
+    let overlap = typed
+        .char_indices()
+        .map(|(i, _)| &typed[i..])
+        .find(|suffix| text.starts_with(suffix))
+        .unwrap_or("");
+    let echoed = match overlap.chars().count() {
+        0 => false,
+        1 => index.last_word(typed) == overlap && index.contains(text),
+        _ => true,
+    };
+    if echoed { &text[overlap.len()..] } else { text }
+}
+
+/// 錯字修正的（指示, 使用者訊息）：整句校對，有相關的常打錯的字時當成例子附在指示最後。
+pub(crate) fn correction_prompt(req: &CorrectionRequest) -> (String, String) {
+    let mut system = "你是繁體中文校對。使用者給你一個句子，把同音或音近的錯別字改正後輸出整句。\
+                      大多數句子沒有錯字，這時原樣輸出。不可增刪字、不可換說法、不可改標點。\
+                      只輸出句子，不要說明。\n\
+                      常見的錯：\n\
+                      - 「在」表示地點或正在進行；「再」表示又一次或之後才做。\n\
+                      - 動詞後面說明程度用「得」；名詞前面用「的」。\n\
+                      例子：\n\
+                      「我門一起去」→ 我們一起去\n\
+                      「他在公司上班」→ 他在公司上班\n\
+                      「等一下在說」→ 等一下再說\n\
+                      「他再學校讀書」→ 他在學校讀書\n\
+                      「她寫的很慢」→ 她寫得很慢\n\
+                      「我的書不見了」→ 我的書不見了\n\
+                      「請再說一次」→ 請再說一次\n\
+                      「你先坐一下」→ 你先坐一下"
+        .to_string();
+    // 習慣也寫成例子。寫成「常把「在」打成「再」」時，實測 Apple 內建模型會拒答，或連用對的「再」也改掉。
+    for (from, h) in &req.habits {
+        for (before, after) in h.contexts.iter().rev().take(MAX_HABIT_NEIGHBORS) {
+            // 前後都沒有字的看不出情境，不寫。
+            if before.is_none() && after.is_none() {
+                continue;
+            }
+            let c = |x: &Option<char>| x.map_or(String::new(), String::from);
+            let (b, a) = (c(before), c(after));
+            system.push_str(&format!("\n「{b}{from}{a}」→ {b}{}{a}", h.to));
+        }
+    }
+    (system, format!("「{}」→", req.composed))
+}
+
+/// 比對模型校對後的整句與原句 `composed`，回傳要修正的位置。
+/// 字數不同或改動超過 [`MAX_CHANGED_CHARS`] 個字時全部不採用；改動不在任何位置上，或改成的字詞
+/// 不在該位置的候選中時，忽略那一處。
+pub(crate) fn parse_fixes(raw: &str, composed: &str, slots: &[FixSlot]) -> Vec<Fix> {
+    let from: Vec<char> = composed.chars().collect();
+    let Some(to) = corrected_sentence(raw, from.len()) else {
+        return Vec::new();
+    };
+    if from.iter().zip(&to).filter(|(a, b)| a != b).count() > MAX_CHANGED_CHARS {
+        return Vec::new();
+    }
+    slots
+        .iter()
+        .filter_map(|slot| {
+            let end = slot.start + slot.text.chars().count();
+            let text: String = to.get(slot.start..end)?.iter().collect();
+            (text != slot.text && slot.alts.iter().any(|a| a.text == text)).then(|| Fix {
+                start: slot.start,
+                from: slot.text.clone(),
+                to: text,
+                source: FixSource::Ai,
+            })
+        })
+        .collect()
+}
+
+/// 模型輸出中校對後的句子（第一個有內容的行），字數要剛好是 `len`。模型有時會照例子的格式加上「原句」→、
+/// 引號或句號：字數不對時才去掉這些再比，原句自己的引號與標點不會被誤刪。
+fn corrected_sentence(raw: &str, len: usize) -> Option<Vec<char>> {
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("```"))?;
+    let answer = line.rsplit('→').next().unwrap_or(line).trim();
+    let bare = answer
+        .strip_prefix('「')
+        .and_then(|s| s.strip_suffix('」'))
+        .unwrap_or(answer);
+    [line, answer, bare]
+        .into_iter()
+        .flat_map(|s| [s, s.strip_suffix('。').unwrap_or(s)])
+        .map(|s| s.chars().collect::<Vec<char>>())
+        .find(|s| s.len() == len)
+}
+
 /// 去掉開頭的空白與省略號（`…`、`⋯`、兩個以上的 `.`）。模型有時用省略號表示「接在前面之後」，
-/// 帶入後會變成多出來的符號；學習紀錄寫入與讀檔時也用它清理。
+/// 學習紀錄寫入與讀檔時用它清理。
 pub fn trim_ellipsis(text: &str) -> &str {
     let mut rest = text;
     loop {
@@ -319,22 +320,6 @@ pub fn trim_ellipsis(text: &str) -> &str {
     }
 }
 
-/// 去掉候選開頭與已輸入文字結尾最長的重疊。至少 2 個字才去掉，避免剛好同字的正常續寫
-/// （例如已輸入「好」、續寫「好的」）被切掉；重疊剛好是整段組字中文字時，1 個字也去掉。
-fn strip_echo<'a>(text: &'a str, typed: &str, preedit: &str) -> &'a str {
-    let overlap = typed
-        .char_indices()
-        .map(|(i, _)| &typed[i..])
-        .find(|suffix| text.starts_with(suffix))
-        .unwrap_or("");
-    let chars = overlap.chars().count();
-    if chars >= 2 || (!preedit.is_empty() && overlap == preedit) {
-        &text[overlap.len()..]
-    } else {
-        text
-    }
-}
-
 /// 測試用 provider：延遲一段時間後回傳固定結果，並記錄收到的請求。
 #[cfg(test)]
 pub(crate) mod mock {
@@ -344,7 +329,7 @@ pub(crate) mod mock {
 
     pub struct MockProvider {
         pub delay: Duration,
-        pub result: Result<Vec<Suggestion>, AiError>,
+        pub result: Result<Vec<String>, AiError>,
         pub calls: Arc<Mutex<Vec<CompletionRequest>>>,
         /// 錯字修正回傳的結果（預設沒有修正）與收到的請求。
         pub fixes: Result<Vec<Fix>, AiError>,
@@ -355,7 +340,7 @@ pub(crate) mod mock {
         pub fn new(delay_ms: u64, texts: &[&str]) -> Self {
             Self {
                 delay: Duration::from_millis(delay_ms),
-                result: Ok(texts.iter().map(|t| Suggestion::new(*t)).collect()),
+                result: Ok(texts.iter().map(|t| t.to_string()).collect()),
                 calls: Arc::default(),
                 fixes: Ok(Vec::new()),
                 corrections: Arc::default(),
@@ -364,7 +349,7 @@ pub(crate) mod mock {
     }
 
     impl AiProvider for MockProvider {
-        fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<Suggestion>, AiError>> {
+        fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<String>, AiError>> {
             self.calls.lock().unwrap().push(req);
             let delay = self.delay;
             let result = self.result.clone();
@@ -390,67 +375,83 @@ pub(crate) mod mock {
 mod tests {
     use super::*;
 
-    fn texts(v: Vec<Suggestion>) -> Vec<String> {
-        v.into_iter().map(|s| s.text).collect()
-    }
-
     #[test]
     fn parses_json_array_with_surrounding_text() {
-        let raw = "好的：\n```json\n[\"去公園散步\", \"一起出去玩\"]\n```";
-        assert_eq!(
-            texts(parse_candidates(raw, "", "")),
-            ["去公園散步", "一起出去玩"]
-        );
+        let raw = "好的：\n```json\n[\"室\", \"記錄\"]\n```";
+        assert_eq!(parse_candidates(raw), ["室", "記錄"]);
     }
 
     #[test]
     fn falls_back_to_lines() {
-        let raw = "1. 「去公園散步」\n2、一起出去玩\n- \"吃飯\",\n\n";
-        assert_eq!(
-            texts(parse_candidates(raw, "", "")),
-            ["去公園散步", "一起出去玩", "吃飯"]
-        );
+        let raw = "1. 「室」\n2、記錄\n- \"時間\",\n\n";
+        assert_eq!(parse_candidates(raw), ["室", "記錄", "時間"]);
     }
 
     #[test]
     fn truncated_json_falls_back_to_lines() {
         // max_tokens 截斷時沒有結尾的 ]。
-        let raw = "[\n\"去公園散步\",\n\"一起出";
+        let raw = "[\n\"記錄\",\n\"時";
+        assert_eq!(parse_candidates(raw), ["記錄", "時"]);
+    }
+
+    fn index() -> AssocIndex {
+        AssocIndex::from_dictionary(&crate::engine::bopomofo::Dictionary::parse(
+            "ㄅ 我 -2.5\nㄅ 想要 -3.9\nㄅ 訂 -4.2\nㄅ 位 -3.1\nㄅ 訂位 -5.5\n\
+             ㄅ 開會 -4.5\nㄅ 會 -2.6\nㄅ 議 -3.4\nㄅ 會議 -3.7\n",
+        ))
+    }
+
+    fn clean(raw: &[&str], typed: &str) -> Vec<String> {
+        let filter = WordFilter::parse("視頻\n視頻會議\n短信\n", "边\n软\n");
+        let raw = raw.iter().map(|t| t.to_string()).collect();
+        clean_candidates(raw, typed, &index(), &filter)
+    }
+
+    /// 簡體字與大陸用語（本身是，或接在已輸入的字後面才是）丟掉，其他照常。
+    #[test]
+    fn clean_drops_simplified_and_mainland_words() {
+        assert_eq!(clean(&["那边", "短信", "那邊"], "客戶"), ["那邊"]);
+        assert_eq!(clean(&["頻", "視頻", "窗", "野"], "他看視"), ["窗", "野"]);
+        assert_eq!(clean(&["會議", "很多"], "這個視頻"), ["很多"]);
+        assert_eq!(clean(&["更新"], "这个软"), ["更新"], "已輸入的簡體字不影響");
+    }
+
+    #[test]
+    fn clean_drops_duplicates_punctuation_and_long_items() {
         assert_eq!(
-            texts(parse_candidates(raw, "", "")),
-            ["去公園散步", "一起出"]
+            clean(
+                &[
+                    "時間",
+                    "時間",
+                    "…改期。",
+                    "「取消」",
+                    "好，謝謝",
+                    "",
+                    "，",
+                    "一二三四五六",
+                    "一二三四五六七"
+                ],
+                "今天下午的會議"
+            ),
+            ["時間", "改期", "取消", "一二三四五六"]
         );
     }
 
     #[test]
-    fn strips_repeated_preedit() {
-        let raw = r#"["我們去公園", "出去玩"]"#;
+    fn clean_strips_echoed_text() {
         assert_eq!(
-            texts(parse_candidates(raw, "今天我們", "我們")),
-            ["去公園", "出去玩"]
-        );
-        // 1 個字的組字中文字也去掉。
-        let raw = r#"["我們去公園"]"#;
-        assert_eq!(texts(parse_candidates(raw, "今天我", "我")), ["們去公園"]);
-    }
-
-    #[test]
-    fn strips_echoed_context() {
-        let typed = "這是一個實驗旨在測試功能。也許";
-        let raw = r#"["這是一個實驗旨在測試功能。也許這會很有用。", "測試功能。也許結果會令人驚訝。", "我們可以從中獲得數據。", "這是一個實驗旨在測試功能。也許"]"#;
-        assert_eq!(
-            texts(parse_candidates(raw, typed, "")),
-            ["這會很有用。", "結果會令人驚訝。", "我們可以從中獲得數據。"]
+            clean(&["會議室", "的會議記錄", "會議"], "下午的會議"),
+            ["室", "記錄"]
         );
     }
 
     #[test]
-    fn strips_leading_ellipsis() {
-        let raw = r#"["…知識更重要", "...知識更重要要想像力", "⋯ 想像力比知識", "知識。……", "…"]"#;
-        assert_eq!(
-            texts(parse_candidates(raw, "想像力比", "")),
-            ["知識更重要", "知識更重要要想像力", "知識", "知識。……"]
-        );
+    fn single_char_echo_is_stripped_only_when_it_forms_a_word() {
+        assert_eq!(clean(&["訂位"], "我想要訂"), ["位"]);
+        // 「訂好」不是詞庫的詞：當成正常的接續。
+        assert_eq!(clean(&["訂好"], "我想要訂"), ["訂好"]);
+        // 「會」是「開會」的一部分，不可剩下「議」。
+        assert_eq!(clean(&["會議"], "開會"), ["會議"]);
     }
 
     #[test]
@@ -460,13 +461,6 @@ mod tests {
         assert_eq!(trim_ellipsis("好…的"), "好…的");
     }
 
-    #[test]
-    fn keeps_single_char_overlap_with_context() {
-        // 已輸入「好」，續寫「好的」是正常的，不去掉。
-        let raw = r#"["好的，沒問題"]"#;
-        assert_eq!(texts(parse_candidates(raw, "你說好", "")), ["好的，沒問題"]);
-    }
-
     fn correction_request() -> CorrectionRequest {
         use crate::engine::{Alt, AltKind};
         let alt = |t: &str| Alt {
@@ -474,7 +468,6 @@ mod tests {
             kind: AltKind::Homophone,
         };
         CorrectionRequest {
-            context: "昨天".into(),
             composed: "我再家裡".into(),
             slots: vec![
                 FixSlot {
@@ -493,12 +486,11 @@ mod tests {
     }
 
     #[test]
-    fn correction_prompt_lists_habits_with_neighbors() {
+    fn correction_prompt_asks_for_whole_sentence_and_appends_habits() {
         let mut req = correction_request();
-        assert!(
-            !correction_prompt(&req).1.contains("常打錯"),
-            "沒有習慣就不列"
-        );
+        let (system, user) = correction_prompt(&req);
+        assert_eq!(user, "「我再家裡」→");
+        assert!(system.ends_with("「你先坐一下」→ 你先坐一下"), "{system}");
         req.habits = vec![(
             '再',
             Habit {
@@ -509,47 +501,79 @@ mod tests {
                 cloud_ok: true,
             },
         )];
-        let user = correction_prompt(&req).1;
-        assert!(
-            user.contains("- 常把「在」打成「再」，例如：【再】說、我【再】家"),
-            "{user}"
-        );
-    }
-
-    #[test]
-    fn correction_prompt_numbers_slots_with_neighbors() {
-        let (system, user) = correction_prompt(&correction_request());
-        assert!(system.contains("JSON"), "{system}");
-        assert!(user.starts_with("之前輸入的文字：\n昨天"), "{user}");
-        assert!(
-            user.contains("1. 「再」（我【再】家裡），候選：在、載"),
-            "{user}"
-        );
-        assert!(
-            user.contains("2. 「家」（我再【家】裡），候選：加"),
-            "{user}"
-        );
-    }
-
-    #[test]
-    fn parse_fixes_keeps_only_listed_candidates() {
-        let req = correction_request();
-        let raw = r#"好的：```json
-[{"i":1,"to":"在"},{"i":1,"to":"載"},{"i":2,"to":"家"},{"i":2,"to":"佳"},{"i":9,"to":"在"},{"x":1}]
-```"#;
-        let fixes = parse_fixes(raw, &req.slots);
+        let (with_habits, user) = correction_prompt(&req);
+        assert_eq!(user, "「我再家裡」→");
         assert_eq!(
-            fixes,
-            [Fix {
-                start: 1,
-                from: "再".into(),
-                to: "在".into(),
-                source: FixSource::Ai,
-            }]
+            with_habits.strip_prefix(&system),
+            Some("\n「再說」→ 在說\n「我再家」→ 我在家")
         );
-        assert!(parse_fixes("[]", &req.slots).is_empty());
-        assert!(parse_fixes("沒有錯字", &req.slots).is_empty());
-        assert!(parse_fixes("[{\"i\":1,", &req.slots).is_empty());
+    }
+
+    fn fixes(raw: &str, composed: &str, slots: &[FixSlot]) -> Vec<(usize, String)> {
+        parse_fixes(raw, composed, slots)
+            .into_iter()
+            .map(|f| (f.start, f.to))
+            .collect()
+    }
+
+    #[test]
+    fn parse_fixes_compares_whole_sentence() {
+        let req = correction_request();
+        let want = [Fix {
+            start: 1,
+            from: "再".into(),
+            to: "在".into(),
+            source: FixSource::Ai,
+        }];
+        for raw in [
+            "我在家裡",
+            "\n我在家裡\n\n（把再改成在）",
+            "「我在家裡」",
+            "我在家裡。",
+            "「我再家裡」→ 我在家裡",
+            "```\n我在家裡\n```",
+        ] {
+            assert_eq!(parse_fixes(raw, "我再家裡", &req.slots), want, "{raw}");
+        }
+        for raw in [
+            "",
+            "我再家裡",     // 沒有改
+            "我在家",       // 字數不同
+            "我現在在家裡", // 字數不同
+            "他在佳哩",     // 改動太多
+            "我才家裡",     // 不在候選中
+        ] {
+            assert!(parse_fixes(raw, "我再家裡", &req.slots).is_empty(), "{raw}");
+        }
+        // 沒有列為可修正位置的改動（裡→里）忽略，其他照收。
+        assert_eq!(
+            fixes("我在家里", "我再家裡", &req.slots),
+            [(1, "在".into())]
+        );
+    }
+
+    #[test]
+    fn parse_fixes_keeps_original_punctuation_and_matches_word_slots() {
+        use crate::engine::{Alt, AltKind};
+        let slot = |start: usize, text: &str, to: &str| FixSlot {
+            start,
+            text: text.into(),
+            alts: vec![Alt {
+                text: to.into(),
+                kind: AltKind::Homophone,
+            }],
+        };
+        // 原句自己的引號與句號要算進位置。
+        let slots = [slot(2, "再", "在")];
+        assert_eq!(
+            fixes("「我在家。」", "「我再家。」", &slots),
+            [(2, "在".into())]
+        );
+        assert_eq!(fixes("我在", "「我再家。」", &slots), []);
+        // 注音的位置可能是多字詞：整個詞要在候選中。
+        let slots = [slot(1, "知到", "知道")];
+        assert_eq!(fixes("我知道了", "我知到了", &slots), [(1, "知道".into())]);
+        assert_eq!(fixes("我直到了", "我知到了", &slots), []);
     }
 
     fn profile(toml: &str) -> AiProfile {
@@ -575,90 +599,32 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_states_count_order_and_length() {
-        assert_eq!(
-            system_prompt(3, LengthPref::Balanced),
-            "你是中文輸入法的續寫助手，預測使用者接下來要打的字。\n\
-             規則：\n\
-             1. 續寫接在目前這句的最後一個字之後，先補完目前的詞或句子。\n\
-             2. 不要開新話題，不要回覆或評論已輸入的內容。\n\
-             3. 不要重複已輸入的文字，開頭不要加省略號。\n\
-             4. 使用繁體中文，每個續寫約 3 到 10 個字。\n\
-             5. 第 1 個是最可能的接續，第 2 個以後才換說法或換方向。\n\
-             只輸出一個 JSON 字串陣列，包含 3 個彼此不同的續寫，不要任何說明。"
-        );
-        assert!(system_prompt(3, LengthPref::Short).contains("每個續寫約 2 到 6 個字"));
-        assert!(system_prompt(3, LengthPref::Long).contains("每個續寫約 15 到 40 個字"));
+    fn system_prompt_states_count_and_shows_examples() {
+        // 少於例子的個數時照例子要 5 個，比較多時照要求。
+        for (n, asked) in [(3, 5), (7, 7)] {
+            let p = system_prompt(n);
+            let count = format!("只輸出 {asked} 個不同的詞的 JSON 字串陣列。\n例子：\n");
+            assert!(p.contains(&count), "{p}");
+        }
+        let p = system_prompt(3);
+        assert!(p.contains("「麻煩你」→ [\"了\",\"幫我\""), "{p}");
     }
 
     #[test]
-    fn user_prompt_without_background_has_only_current_sentence() {
-        let req = CompletionRequest {
-            context: "今天天氣很好，".into(),
-            preedit: "我們".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            user_prompt(&req),
-            "目前正在寫的這句（續寫要接在最後面）：\n今天天氣很好，我們"
-        );
-    }
-
-    #[test]
-    fn user_prompt_puts_background_in_its_own_section() {
-        let req = CompletionRequest {
-            background: "昨天下雨\n路很滑".into(),
+    fn user_prompt_lists_examples_and_background_before_input() {
+        let mut req = CompletionRequest {
             context: "今天".into(),
             preedit: "天氣".into(),
             ..Default::default()
         };
+        assert_eq!(user_prompt(&req), "「今天天氣」→");
+        req.background = "昨天下雨\n路很滑".into();
+        req.examples = vec![("昨天天氣".into(), "很好".into())];
         assert_eq!(
             user_prompt(&req),
-            "稍早的內容（只供參考主題與語氣，不要接在它後面）：\n昨天下雨\n路很滑\n\n\
-             目前正在寫的這句（續寫要接在最後面）：\n今天天氣"
-        );
-    }
-
-    #[test]
-    fn user_prompt_marks_new_paragraph_when_current_sentence_is_empty() {
-        let req = CompletionRequest {
-            background: "昨天下雨".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            user_prompt(&req),
-            "稍早的內容（只供參考主題與語氣，不要接在它後面）：\n昨天下雨\n\n\
-             目前正在寫的這句（續寫要接在最後面）：\n（新的一段，從頭寫，延續稍早的主題）"
-        );
-    }
-
-    #[test]
-    fn prompt_lists_examples_before_input() {
-        let req = CompletionRequest {
-            context: "天氣很好，".into(),
-            examples: vec![("天氣很好，".into(), "我們去公園".into())],
-            ..Default::default()
-        };
-        let p = user_prompt(&req);
-        assert!(p.contains("類似情境"), "{p}");
-        assert!(p.contains("「天氣很好，」之後接「我們去公園」"), "{p}");
-        assert!(!p.contains('…'), "{p}");
-        assert!(p.ends_with("天氣很好，"), "{p}");
-    }
-
-    #[test]
-    fn prompt_lists_vocab_after_examples() {
-        let req = CompletionRequest {
-            context: "我想買台積".into(),
-            examples: vec![("我想買".into(), "股票".into())],
-            vocab: vec!["台積電".into(), "台泥".into()],
-            ..Default::default()
-        };
-        assert_eq!(
-            user_prompt(&req),
-            "使用者在類似情境的寫法（參考用詞與風格）：\n「我想買」之後接「股票」\n\n\
-             可能用到的詞：台積電、台泥\n\n\
-             目前正在寫的這句（續寫要接在最後面）：\n我想買台積"
+            "使用者在類似情境接的詞（參考用詞）：\n「昨天天氣」之後接「很好」\n\n\
+             稍早的內容（只供參考主題，不要接在它後面）：\n昨天下雨\n路很滑\n\n\
+             「今天天氣」→"
         );
     }
 }

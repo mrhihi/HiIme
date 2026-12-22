@@ -39,7 +39,7 @@ const NOT_RUNNING: &str = "HiIme 輸入法沒有在執行：請先切換到 HiIm
 pub trait ControlHandler: Send + Sync {
     /// 設定存檔後套用到現存的 session；回傳要顯示的錯誤，沒有則為 `None`。
     fn reload(&self) -> Option<String>;
-    /// 學習紀錄已清除：丟掉各 session 進行中的回合與建議。
+    /// 學習紀錄已清除：丟掉各 session 進行中的回合並收起清單。
     fn learning_cleared(&self);
     /// 把 API key 寫進 Keychain（帳號 `hiime`）；回傳錯誤訊息，成功則為 `None`。
     fn save_api_key(&self, service: String, key: String) -> Option<String>;
