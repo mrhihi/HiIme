@@ -26,9 +26,9 @@ cargo xtask check          # fmt、clippy、test、cargo deny 授權檢查
 ```sh
 cargo xtask build                  # 產出 build/HiIme.app（只含目前機器的架構；--debug 為開發版）
 cargo xtask install                # 建置並安裝到 ~/Library/Input Methods，結束舊的 HiIme 行程並請系統重新讀取登錄資料（--skip-build 不重建）
-cargo xtask uninstall              # 移除 ~/Library 與 /Library/Input Methods 的 HiIme（後者用 sudo）及 pkg 收據；--purge 一併刪設定檔與 Keychain 的 API key，-y 略過確認
+cargo xtask uninstall              # 移除 ~/Library 與 /Library/Input Methods（舊版 pkg，用 sudo）的 HiIme 及 pkg 收據；--purge 一併刪設定檔與 Keychain 的 API key，-y 略過確認
 cargo xtask check                  # fmt、clippy、test、cargo deny 授權檢查
-cargo xtask publish                # 打包 build/HiIme-<版本>-<架構>.pkg（安裝到 /Library/Input Methods），詢問是否也裝到 ~/Library
+cargo xtask publish                # 打包 build/HiIme-<版本>-<架構>.pkg（安裝到 ~/Library/Input Methods），詢問是否同時裝到這台 Mac
 cargo xtask clean                  # 清除 build/ 與 Cargo 輸出目錄
 cargo xtask push -m "訊息"         # commit 所有變更並推送到 GitHub（mrhihi/HiIme）；不帶 -m 只推送已 commit 的內容
 cargo xtask version                # 目前版本、依 commit 建議的下個版本與 release 指令
@@ -36,9 +36,16 @@ cargo xtask release 0.1.1          # 也接受 patch / minor / major；--install
 ```
 
 - 簽章：自動使用鑰匙圈裡的 Apple Development 身分，重建後 Keychain 的「永遠允許」不會失效；`HIIME_SIGN_IDENTITY` 可指定身分（`-` 為 ad-hoc），找不到時退回 ad-hoc。
-- pkg 設定 `HIIME_INSTALLER_IDENTITY`（Developer ID Installer）才會簽章，否則 Gatekeeper 會警告。
-- pkg 裝在 `/Library/Input Methods`（所有使用者），`install` 裝在 `~/Library/Input Methods`（只有自己）；兩處都有時系統清單會出現兩份，留一份即可。
+- pkg 設定 `HIIME_INSTALLER_IDENTITY`（Developer ID Installer）才會簽章；沒簽章的 pkg 雙擊會被 Gatekeeper 擋下，請用下面的終端機指令安裝。
+- pkg 和 `install` 都裝在 `~/Library/Input Methods`（只有自己），不需要管理員權限；同一台 Mac 的其他使用者要各自安裝。
+- 0.3.0（含）以前的 pkg 裝在 `/Library/Input Methods`（所有使用者）。升級前先移除舊版（`cargo xtask uninstall`，或用管理員權限刪除 `/Library/Input Methods/HiIme.app`），否則系統清單會出現兩份。
 - 版本號存在 `Cargo.toml` 的 `[workspace.package]`、`Cargo.lock` 與 `macos/HiIme/Info.plist`，由 `release` 一起更新。
+
+用終端機安裝 pkg（不用 sudo）：
+
+```sh
+installer -pkg HiIme-<版本>-<架構>.pkg -target CurrentUserHomeDirectory
+```
 
 第一次安裝後：
 

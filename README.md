@@ -26,9 +26,9 @@ Requires macOS 13 or later, the Xcode Command Line Tools (`swiftc`, `codesign`) 
 ```sh
 cargo xtask build                  # build build/HiIme.app (current architecture only; --debug for a dev build)
 cargo xtask install                # build and install to ~/Library/Input Methods, stop the old HiIme process and re-register it (--skip-build skips the build)
-cargo xtask uninstall              # remove HiIme from ~/Library and /Library/Input Methods (the latter with sudo) and the pkg receipt; --purge also deletes the config and the API keys in Keychain, -y skips confirmation
+cargo xtask uninstall              # remove HiIme from ~/Library and /Library/Input Methods (old pkg installs, with sudo) and the pkg receipts; --purge also deletes the config and the API keys in Keychain, -y skips confirmation
 cargo xtask check                  # fmt, clippy, tests, cargo deny license check
-cargo xtask publish                # package build/HiIme-<version>-<arch>.pkg (installs to /Library/Input Methods); asks whether to also install to ~/Library
+cargo xtask publish                # package build/HiIme-<version>-<arch>.pkg (installs to ~/Library/Input Methods); asks whether to also install it on this Mac
 cargo xtask clean                  # remove build/ and the Cargo output directory
 cargo xtask push -m "message"      # commit all changes and push to GitHub (mrhihi/HiIme); without -m, push only what is committed
 cargo xtask version                # current version, suggested next version based on commits, and the release command
@@ -37,9 +37,16 @@ cargo xtask release 0.1.1          # also accepts patch / minor / major; --insta
 
 - `release` runs the checks, bumps the version, builds the pkg, commits, pushes, tags `v<version>` and creates a GitHub Release with the pkg attached.
 - Signing: the app is signed with the Apple Development identity found in your keychain, so Keychain "Always Allow" grants survive rebuilds. Set `HIIME_SIGN_IDENTITY` to choose an identity (`-` for ad-hoc). If none is found, the build falls back to ad-hoc signing.
-- The pkg is signed only when `HIIME_INSTALLER_IDENTITY` (a Developer ID Installer identity) is set; otherwise Gatekeeper warns when opening it.
-- The pkg installs to `/Library/Input Methods` (all users); `install` installs to `~/Library/Input Methods` (current user only). If both exist, the system list shows two copies; keep one.
+- The pkg is signed only when `HIIME_INSTALLER_IDENTITY` (a Developer ID Installer identity) is set. Gatekeeper blocks an unsigned pkg on double-click; install it with the terminal command below instead.
+- The pkg and `install` both install to `~/Library/Input Methods` (current user only) and need no administrator rights. Other users of the same Mac each install their own copy.
+- Pkgs up to 0.3.0 installed to `/Library/Input Methods` (all users). Remove that copy before upgrading (`cargo xtask uninstall`, or delete `/Library/Input Methods/HiIme.app` with administrator rights); otherwise the system list shows two copies.
 - The version lives in `[workspace.package]` of `Cargo.toml`, in `Cargo.lock` and in `macos/HiIme/Info.plist`; `release` updates all of them.
+
+To install the pkg from the terminal (no sudo):
+
+```sh
+installer -pkg HiIme-<version>-<arch>.pkg -target CurrentUserHomeDirectory
+```
 
 After the first install:
 

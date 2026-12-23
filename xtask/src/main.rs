@@ -19,7 +19,6 @@ const BRANCH: &str = "main";
 const APP_NAME: &str = "HiIme";
 /// 設定 App 的執行檔與 bundle 名稱（在 HiIme.app/Contents/Applications/ 裡）。
 const SETTINGS_NAME: &str = "HiImeSettings";
-const BUNDLE_ID: &str = "org.hiime.inputmethod.HiIme";
 /// 與 Info.plist 的 LSMinimumSystemVersion 一致；Rust 與 Swift 的目標版本要相同才能連結。
 const DEPLOYMENT_TARGET: &str = "13.0";
 const INFO_PLIST: &str = "macos/HiIme/Info.plist";
@@ -32,11 +31,11 @@ const USAGE: &str = "\
 
   build    [--debug]                          建置 build/HiIme.app
   install  [--skip-build]                     建置並安裝到 ~/Library/Input Methods，結束舊的 HiIme 行程
-  uninstall [--purge] [-y | --yes]            移除 ~/Library 與 /Library/Input Methods 的 HiIme（後者用 sudo）
-                                              及 pkg 收據；--purge 一併刪除設定檔與 Keychain 的 API key
+  uninstall [--purge] [-y | --yes]            移除 ~/Library 與 /Library/Input Methods 的 HiIme 及 pkg 收據
+                                              （/Library 的是舊版 pkg 裝的，用 sudo）；--purge 一併刪除設定檔與 Keychain 的 API key
   check                                       fmt、clippy、test、cargo-deny 授權檢查
-  publish  [--skip-build]                     打包成 pkg 安裝檔（安裝到 /Library/Input Methods）
-           [--install | --no-install]         是否同時安裝到 ~/Library/Input Methods（未指定則詢問）
+  publish  [--skip-build]                     打包成 pkg 安裝檔（安裝到 ~/Library/Input Methods，不需管理員權限）
+           [--install | --no-install]         是否同時安裝到這台 Mac（未指定則詢問）
   clean                                       清除 build/ 與 Cargo 輸出目錄
   push     [-m <訊息>]                        推送到 GitHub；帶 -m 會先 commit 所有變更
   version                                     顯示目前與建議的下個版本
@@ -427,8 +426,9 @@ fn stop_running_app() {
 
 // ---------------------------------------------------------------- uninstall
 
+/// 0.3.0（含）以前的 pkg 裝在這裡；現在的 pkg 裝到家目錄。
 const SYSTEM_INPUT_METHODS: &str = "/Library/Input Methods";
-/// 與 make_pkg 的 `--identifier` 一致。
+/// pkg 的識別碼，也是安裝收據的名稱。
 const PKG_ID: &str = "org.hiime.inputmethod.HiIme.pkg";
 /// Keychain 一般密碼項目的帳號（與 Swift 的 `Keychain.account`、核心的設定一致）。
 const KEYCHAIN_ACCOUNT: &str = "hiime";
@@ -449,10 +449,17 @@ fn uninstall(purge: bool, yes: bool) -> Result {
     let system_app = fs::symlink_metadata(&system_app)
         .is_ok()
         .then_some(system_app);
-    let receipt = Command::new("pkgutil")
-        .args(["--pkg-info", PKG_ID])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    // 收據記在安裝的 volume：現在的 pkg 在家目錄，舊版 pkg 在 `/`。
+    let has_receipt = |volume: &Path| {
+        Command::new("pkgutil")
+            .arg("--volume")
+            .arg(volume)
+            .args(["--pkg-info", PKG_ID])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let user_receipt = has_receipt(&home);
+    let system_receipt = has_receipt(Path::new("/"));
     let config_dir = home.join("Library/Application Support").join(APP_NAME);
     let config_dir = (purge && fs::symlink_metadata(&config_dir).is_ok()).then_some(config_dir);
     let services = if purge {
@@ -462,11 +469,14 @@ fn uninstall(purge: bool, yes: bool) -> Result {
     };
 
     let mut plan: Vec<String> = user_items.iter().map(|p| p.display().to_string()).collect();
+    if user_receipt {
+        plan.push(format!("pkg 收據 {PKG_ID}（家目錄）"));
+    }
     if let Some(app) = &system_app {
         plan.push(format!("{}（sudo）", app.display()));
     }
-    if receipt {
-        plan.push(format!("pkg 收據 {PKG_ID}（sudo）"));
+    if system_receipt {
+        plan.push(format!("舊版 pkg 收據 {PKG_ID}（sudo）"));
     }
     if let Some(dir) = &config_dir {
         plan.push(format!("{}（設定檔）", dir.display()));
@@ -497,11 +507,17 @@ fn uninstall(purge: bool, yes: bool) -> Result {
         remove_if_exists(path)?;
         println!("✓ 已刪除 {}", path.display());
     }
+    if user_receipt {
+        run(Command::new("pkgutil")
+            .arg("--volume")
+            .arg(&home)
+            .args(["--forget", PKG_ID]))?;
+    }
     if let Some(app) = &system_app {
         run(Command::new("sudo").args(["rm", "-rf", "--"]).arg(app))?;
         println!("✓ 已刪除 {}", app.display());
     }
-    if receipt {
+    if system_receipt {
         run(Command::new("sudo").args(["pkgutil", "--forget", PKG_ID]))?;
     }
     if let Some(dir) = &config_dir {
@@ -624,7 +640,7 @@ fn is_removable(path: &Path, root: &Path) -> bool {
 
 // ---------------------------------------------------------------- publish
 
-/// 打包成 pkg：安裝到 /Library/Input Methods（輸入法的標準位置，安裝時要管理員密碼），
+/// 打包成 pkg：安裝到目前使用者的 ~/Library/Input Methods（不需要管理員權限），
 /// 安裝後結束舊的 HiIme 行程。
 fn publish(skip_build: bool, install: Option<bool>) -> Result<PathBuf> {
     let app = if skip_build {
@@ -637,7 +653,10 @@ fn publish(skip_build: bool, install: Option<bool>) -> Result<PathBuf> {
 
     let install = match install {
         Some(answer) => answer,
-        None => confirm("要同時安裝到 ~/Library/Input Methods 嗎？", false)?,
+        None => confirm(
+            "要同時安裝到這台 Mac 的 ~/Library/Input Methods 嗎？",
+            false,
+        )?,
     };
     if install {
         install_app(&app)?;
@@ -660,8 +679,8 @@ fn make_pkg(app: &Path) -> Result<PathBuf> {
         .arg(app)
         .arg(staging.join(format!("{APP_NAME}.app"))))?;
 
-    // 不可重定位：否則 Installer 找到同 bundle id 的其他副本（例如 ~/Library/Input Methods 裡的
-    // 開發版）時會改去更新那份，而不是裝到 /Library/Input Methods。
+    // 不可重定位：否則 Installer 找到同 bundle id 的其他副本（例如 build/ 裡的）時會改去更新
+    // 那份，而不是裝到 ~/Library/Input Methods。
     run(Command::new("pkgbuild")
         .arg("--analyze")
         .arg("--root")
@@ -678,31 +697,62 @@ fn make_pkg(app: &Path) -> Result<PathBuf> {
     )?;
     run(Command::new("chmod").arg("755").arg(&postinstall))?;
 
-    let mut cmd = Command::new("pkgbuild");
-    cmd.arg("--root")
+    let component_pkg = work.join(COMPONENT_PKG);
+    run(Command::new("pkgbuild")
+        .arg("--root")
         .arg(&staging)
         .arg("--component-plist")
         .arg(&component)
         .arg("--scripts")
         .arg(&scripts)
-        .args([
-            "--identifier",
-            &format!("{BUNDLE_ID}.pkg"),
-            "--version",
-            &version.to_string(),
-        ])
-        .args(["--install-location", "/Library/Input Methods"]);
+        .args(["--identifier", PKG_ID, "--version", &version.to_string()])
+        // 相對於安裝的 volume；distribution 限定家目錄，所以實際是 ~/Library/Input Methods。
+        .args(["--install-location", "/Library/Input Methods"])
+        .arg(&component_pkg))?;
+
+    // 單獨的 component pkg 只能裝到系統，要包一層 distribution 才能指定裝到家目錄。
+    let distribution = work.join("distribution.xml");
+    write(&distribution, &distribution_xml(&version))?;
+    let mut cmd = Command::new("productbuild");
+    cmd.arg("--distribution")
+        .arg(&distribution)
+        .arg("--package-path")
+        .arg(&work);
     match env::var("HIIME_INSTALLER_IDENTITY").map(|s| s.trim().to_string()) {
         Ok(identity) if !identity.is_empty() => {
             cmd.args(["--sign", &identity]);
         }
         _ => println!(
-            "⚠ 未設定 HIIME_INSTALLER_IDENTITY，pkg 不簽章（Gatekeeper 會警告，需右鍵開啟）"
+            "⚠ 未設定 HIIME_INSTALLER_IDENTITY，pkg 不簽章，雙擊會被 Gatekeeper 擋下；\
+             請用 installer -pkg <pkg> -target CurrentUserHomeDirectory 安裝"
         ),
     }
     run(cmd.arg(&pkg))?;
     remove_if_exists(&work)?;
     Ok(pkg)
+}
+
+const COMPONENT_PKG: &str = "component.pkg";
+
+/// 只允許裝到目前使用者的家目錄，Installer 就不會要求管理員密碼。
+fn distribution_xml(version: &Version) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>{APP_NAME}</title>
+    <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+    <options customize="never" require-scripts="false" hostArchitectures="{arch}"/>
+    <choices-outline>
+        <line choice="default"/>
+    </choices-outline>
+    <choice id="default" title="{APP_NAME}">
+        <pkg-ref id="{PKG_ID}"/>
+    </choice>
+    <pkg-ref id="{PKG_ID}" version="{version}">{COMPONENT_PKG}</pkg-ref>
+</installer-gui-script>
+"#,
+        arch = swift_arch()
+    )
 }
 
 // ---------------------------------------------------------------- push
@@ -1515,7 +1565,7 @@ fn profile(debug: bool) -> &'static str {
     if debug { "debug" } else { "release" }
 }
 
-/// swiftc `-target` 用的架構名稱。
+/// swiftc `-target` 與 pkg 的 hostArchitectures 用的架構名稱。
 fn swift_arch() -> &'static str {
     match env::consts::ARCH {
         "aarch64" => "arm64",
