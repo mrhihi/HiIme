@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::{
     AiError, AiProvider, BoxFuture, CompletionRequest, CorrectionRequest, correction_prompt,
-    parse_candidates, parse_fixes, system_prompt, user_prompt,
+    parse_candidates, parse_fixes, parse_segments, segment_prompt, system_prompt, user_prompt,
 };
 use crate::config::AiProfile;
 use crate::engine::Fix;
@@ -111,6 +111,15 @@ impl AiProvider for Claude {
                 &req.composed,
                 &req.slots,
             ))
+        })
+    }
+
+    fn segment(&self, sentence: String) -> BoxFuture<Result<Vec<String>, AiError>> {
+        let (system, user) = segment_prompt(&sentence);
+        let sent = self.send(self.body_for(system, user));
+        Box::pin(async move {
+            let (status, text) = sent.await?;
+            parse_segments(&response_text(status, &text)?, &sentence)
         })
     }
 }

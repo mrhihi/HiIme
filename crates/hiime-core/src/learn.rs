@@ -9,18 +9,19 @@
 //! - 另有統計（[`LearnStats`]），從上次清除起累計，和紀錄一起存檔。
 //! - 錯字修正用的已知詞語（[`LearnStore::phrases`]）：讀檔時由被選取過或自己打過的紀錄建立，之後每次記錄
 //!   點選／自行輸入只加入該筆的片段（不隨紀錄筆數變慢）；淘汰紀錄時不移除，清除時才清空。
-//! - 常修正的錯字（[`LearnStore::record_fix`]）：一對字「原字→改成的字」與套用、拒絕的次數，
-//!   以及套用時的情境（前一字、後一字，最近 [`MAX_FIX_CONTEXTS`] 個）。
-//!   套用至少 [`MIN_FIX_ACCEPTS`] 次、套用多於拒絕，而且反方向那一對沒有更多淨次數時才生效
-//!   （[`LearnStore::habits`]）；拒絕只記在已有的字對上。最多 [`MAX_FIX_PAIRS`] 對，保留天數同紀錄。
+//! - 常修正的錯字（[`LearnStore::record_fix`]）：一個詞組「再家→在家」（怎麼取見
+//!   [`crate::correct::fix_phrase`]）與它自己的套用、拒絕次數。
+//!   套用至少 [`MIN_FIX_ACCEPTS`] 次、套用多於拒絕，而且反方向的詞組沒有更多淨次數時才生效
+//!   （[`LearnStore::habits`]）。最多 [`MAX_FIX_PHRASES`] 個，保留天數同紀錄。
+//!   舊版的 `fix_pairs` 只記前後各一字，常切在詞中間，讀檔時略過、下次存檔就不再保留。
 //! - 自動選字（[`LearnStore::record_picks`]）：每個「輸入法 id＋碼（讀音）」一組，記原預設與各字送出的次數。
 //!   第一次明確選了非預設的字才建立，之後接受預設也計次。次數最多的非預設字滿 [`MIN_PICKS`] 次、而且多於
 //!   原預設時取代預設（[`LearnStore::preferred`]），同次數取最近用的。任一字到 [`MAX_PICKS`] 次就整組減半，
 //!   歸零的刪掉，沒有非預設字時整組刪掉，所以改回常用原預設後很快就換得回來。
 //!   最多 [`MAX_PICK_GROUPS`] 組（丟最久沒用的），保留天數同紀錄。
 //! - 存檔：設定檔旁的 `learning.bin`，內容是版本位元組 + 24 bytes nonce + XChaCha20-Poly1305
-//!   加密的 JSON（`{entries, stats, fix_pairs, picks}`；舊版只有 entries 陣列，讀入時統計為 0；
-//!   沒有 fix_pairs、picks 時當作沒有）。金鑰 32 bytes 存在 macOS Keychain；非 macOS 或拿不到金鑰時只放記憶體。
+//!   加密的 JSON（`{entries, stats, fix_phrases, picks}`；舊版只有 entries 陣列，讀入時統計為 0；
+//!   沒有 fix_phrases、picks 時當作沒有）。金鑰 32 bytes 存在 macOS Keychain；非 macOS 或拿不到金鑰時只放記憶體。
 //!
 //! 時間由呼叫端傳入（unix 秒），方便測試。字數一律以字元（char）計。
 
@@ -48,12 +49,10 @@ const NONCE_LEN: usize = 24;
 /// 有異動後多久寫檔：存檔不走按鍵路徑，累積一段時間再寫。
 const SAVE_DELAY: Duration = Duration::from_secs(30);
 const DAY_SECS: u64 = 24 * 60 * 60;
-/// 常修正的錯字最多記幾對。
-pub const MAX_FIX_PAIRS: usize = 1000;
+/// 常修正的錯字最多記幾個詞組。
+pub const MAX_FIX_PHRASES: usize = 1000;
 /// 常修正的錯字至少套用幾次才生效。
 pub const MIN_FIX_ACCEPTS: u32 = 2;
-/// 每對常修正的錯字最多記幾個情境。
-pub const MAX_FIX_CONTEXTS: usize = 16;
 /// 非預設的字至少送出幾次才取代預設。
 pub const MIN_PICKS: u32 = 3;
 /// 一組中任一字到幾次就整組減半。
@@ -91,25 +90,48 @@ impl Entry {
     }
 }
 
-/// 常修正的錯字：`from` 被改成 `to` 的次數。
+/// 使用者改寫的詞組能不能用；可以時回傳改的是第幾個字，否則回傳原因。
+pub fn check_phrase(from: &str, to: &str) -> Result<usize, String> {
+    if from.chars().count() != to.chars().count() {
+        return Err("兩邊字數要一樣".into());
+    }
+    let Some((at, _, _)) = char_change(from, to) else {
+        return Err("兩邊要剛好差一個中文字；差更多字請用「新增規則」".into());
+    };
+    if from.chars().count() < 2 {
+        return Err("至少要 2 個字；只有一個字會每次都改，真的要這樣請用「新增規則」".into());
+    }
+    Ok(at)
+}
+
+/// 常修正的錯字：詞組 `from` 被改成 `to` 的次數。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct FixPair {
-    from: char,
-    to: char,
+struct FixPhrase {
+    from: String,
+    to: String,
     accepted: u32,
     rejected: u32,
     last_used: u64,
-    /// 套用時的（前一字, 後一字），句首句尾是 `None`；新的在後。
-    #[serde(default)]
-    contexts: Vec<(Option<char>, Option<char>)>,
-    /// 能否附給雲端 profile（同 [`Entry`] 的 `cloud_ok`）；舊檔沒有這個欄位，當成 `false`。
-    #[serde(default)]
+    /// 見 [`Habit::mark_only`]。
+    mark_only: bool,
+    /// 能否附給雲端 profile（同 [`Entry`] 的 `cloud_ok`）。
     cloud_ok: bool,
 }
 
-impl FixPair {
+impl FixPhrase {
     fn net(&self) -> i64 {
         i64::from(self.accepted) - i64::from(self.rejected)
+    }
+
+    fn habit(&self) -> Habit {
+        Habit {
+            from: self.from.clone(),
+            to: self.to.clone(),
+            accepted: self.accepted,
+            rejected: self.rejected,
+            mark_only: self.mark_only,
+            cloud_ok: self.cloud_ok,
+        }
     }
 }
 
@@ -200,7 +222,7 @@ struct FileData {
     #[serde(default)]
     stats: LearnStats,
     #[serde(default)]
-    fix_pairs: Vec<FixPair>,
+    fix_phrases: Vec<FixPhrase>,
     #[serde(default)]
     picks: PickGroups,
 }
@@ -210,7 +232,7 @@ struct FileData {
 struct FileDataRef<'a> {
     entries: &'a [Entry],
     stats: &'a LearnStats,
-    fix_pairs: &'a [FixPair],
+    fix_phrases: &'a [FixPhrase],
     picks: &'a PickGroups,
 }
 
@@ -234,8 +256,10 @@ pub struct LearnStore {
     /// 錯字修正用的已知詞語（見模組說明）。
     phrases: PhraseSet,
     /// 常修正的錯字，與其中已生效的（每次異動後重建）。
-    fix_pairs: Vec<FixPair>,
+    fix_phrases: Vec<FixPhrase>,
     habits: FixHabits,
+    /// 見 [`LearnStore::clears`]。
+    clears: u64,
     /// 自動選字的紀錄，與其中已取代預設的字（輸入法 id → 快照，每次異動後重建）。
     picks: PickGroups,
     preferred: HashMap<String, Arc<Preferred>>,
@@ -254,8 +278,9 @@ impl LearnStore {
             dirty: false,
             save_scheduled: false,
             phrases: PhraseSet::default(),
-            fix_pairs: Vec::new(),
+            fix_phrases: Vec::new(),
             habits: FixHabits::default(),
+            clears: 0,
             picks: PickGroups::new(),
             preferred: HashMap::new(),
         }
@@ -278,7 +303,7 @@ impl LearnStore {
         {
             s.entries = data.entries;
             s.stats = data.stats;
-            s.fix_pairs = data.fix_pairs;
+            s.fix_phrases = data.fix_phrases;
             s.rebuild_habits();
             s.picks = data.picks;
             s.rebuild_preferred();
@@ -353,79 +378,114 @@ impl LearnStore {
         &self.habits
     }
 
-    /// 記一次修字：句子從 `from` 改成 `to`（`accepted`）或提示了卻沒有採用（`!accepted`）。
-    /// 兩邊要等長且只差一個漢字（見 [`char_change`]），否則忽略；套用時記下那個字的前一字、後一字
-    /// 當情境。拒絕只記在已有的字對上。`cloud_ok` 為 `false`（在不可用雲端的 App 中記錄）時，
-    /// 這對之後一直不附給雲端 profile。
-    pub fn record_fix(&mut self, from: &str, to: &str, accepted: bool, cloud_ok: bool, now: u64) {
-        let Some((at, a, b)) = char_change(from, to) else {
-            return;
-        };
-        let chars: Vec<char> = from.chars().collect();
-        let context = (
-            at.checked_sub(1).map(|i| chars[i]),
-            chars.get(at + 1).copied(),
-        );
-        let i = match self.fix_pairs.iter().position(|p| p.from == a && p.to == b) {
-            Some(i) => i,
-            None if accepted => {
-                self.fix_pairs.push(FixPair {
-                    from: a,
-                    to: b,
-                    accepted: 0,
-                    rejected: 0,
-                    last_used: now,
-                    contexts: Vec::new(),
-                    cloud_ok,
-                });
-                self.fix_pairs.len() - 1
-            }
-            None => return,
-        };
-        let p = &mut self.fix_pairs[i];
-        if accepted {
-            p.accepted += 1;
-            p.contexts.retain(|c| *c != context);
-            p.contexts.push(context);
-            if p.contexts.len() > MAX_FIX_CONTEXTS {
-                p.contexts.remove(0);
-            }
-        } else {
-            p.rejected += 1;
-        }
+    /// 記一次套用的修正，`phrase` 是 [`crate::correct::fix_phrase`] 取出的詞組（次數不看）。`cloud_ok`
+    /// 為 `false`（在不可用雲端的 App 中記錄）時，這個詞組之後一直不附給雲端 profile。
+    pub fn record_fix(&mut self, phrase: &Habit, cloud_ok: bool, now: u64) {
+        let known = self
+            .fix_phrases
+            .iter()
+            .position(|p| p.from == phrase.from && p.to == phrase.to);
+        let i = known.unwrap_or_else(|| {
+            self.fix_phrases.push(FixPhrase {
+                from: phrase.from.clone(),
+                to: phrase.to.clone(),
+                accepted: 0,
+                rejected: 0,
+                last_used: now,
+                mark_only: phrase.mark_only,
+                cloud_ok,
+            });
+            self.fix_phrases.len() - 1
+        });
+        let p = &mut self.fix_phrases[i];
+        p.accepted += 1;
         p.last_used = now;
+        p.mark_only &= phrase.mark_only;
         p.cloud_ok &= cloud_ok;
         self.dirty = true;
         self.prune(now);
         self.rebuild_habits();
     }
 
+    /// 提示了（或自動改了）句子 `from` → `to` 卻沒有採用：符合的詞組各記一次拒絕，沒記過的不管。
+    pub fn reject_fix(&mut self, from: &str, to: &str, phrases: &PhraseSet, now: u64) {
+        let Some((at, _, b)) = char_change(from, to) else {
+            return;
+        };
+        let chars: Vec<char> = from.chars().collect();
+        for p in &mut self.fix_phrases {
+            if p.habit().covers(&chars, at, b, phrases) {
+                p.rejected += 1;
+                p.last_used = now;
+                self.dirty = true;
+            }
+        }
+        self.rebuild_habits();
+    }
+
+    /// 刪掉一個常修正的詞組並立即存檔；沒有時什麼都不做。
+    pub fn remove_fix(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let before = self.fix_phrases.len();
+        self.fix_phrases.retain(|p| p.from != from || p.to != to);
+        if self.fix_phrases.len() == before {
+            return Ok(());
+        }
+        self.dirty = true;
+        self.rebuild_habits();
+        self.save()
+    }
+
+    /// 使用者改寫一個常修正的詞組並立即存檔，次數保留；和已有的詞組相同時合併。沒有這個詞組時（剛過期或
+    /// 被清除）什麼都不做。
+    pub fn edit_fix(&mut self, old: (&str, &str), new: (&str, &str)) -> Result<(), String> {
+        let at = check_phrase(new.0, new.1)?;
+        if old == new {
+            return Ok(());
+        }
+        let found = |p: &FixPhrase, (from, to): (&str, &str)| p.from == from && p.to == to;
+        let Some(i) = self.fix_phrases.iter().position(|p| found(p, old)) else {
+            return Ok(());
+        };
+        let mut p = self.fix_phrases.remove(i);
+        (p.from, p.to) = (new.0.to_string(), new.1.to_string());
+        // 使用者在改的字後面補了字，就不再是句尾的詞組。
+        p.mark_only &= at + 1 == new.0.chars().count();
+        if let Some(q) = self.fix_phrases.iter_mut().find(|q| found(q, new)) {
+            q.accepted += p.accepted;
+            q.rejected += p.rejected;
+            q.last_used = q.last_used.max(p.last_used);
+            q.mark_only &= p.mark_only;
+            q.cloud_ok &= p.cloud_ok;
+        } else {
+            self.fix_phrases.push(p);
+        }
+        self.dirty = true;
+        self.rebuild_habits();
+        self.save()
+    }
+
     fn rebuild_habits(&mut self) {
         let mut habits = FixHabits::default();
-        for p in &self.fix_pairs {
+        for p in &self.fix_phrases {
             if p.accepted < MIN_FIX_ACCEPTS || p.net() <= 0 {
                 continue;
             }
-            // 兩個方向都學過（再→在、在→再）時只留淨次數較多的，避免互相改來改去。
+            // 兩個方向都學過時只留淨次數較多的，避免互相改來改去。
             let reverse = self
-                .fix_pairs
+                .fix_phrases
                 .iter()
                 .find(|q| q.from == p.to && q.to == p.from)
-                .map_or(i64::MIN, FixPair::net);
+                .map_or(i64::MIN, FixPhrase::net);
             if reverse < p.net() {
-                habits.insert(
-                    p.from,
-                    Habit {
-                        to: p.to,
-                        contexts: p.contexts.clone(),
-                        accepted: p.accepted,
-                        rejected: p.rejected,
-                        cloud_ok: p.cloud_ok,
-                    },
-                );
+                habits.insert(p.habit());
             }
         }
         self.habits = habits;
+    }
+
+    /// 清除過幾次。背景斷詞開始前後不同，表示中間清除過，結果不該再寫入。
+    pub fn clears(&self) -> u64 {
+        self.clears
     }
 
     /// 記一次送出的字（詞）（見模組說明）；`ime` 是輸入法 id，不同字根表分開記。
@@ -577,8 +637,9 @@ impl LearnStore {
         self.entries.clear();
         self.stats = LearnStats::default();
         self.phrases = PhraseSet::default();
-        self.fix_pairs.clear();
+        self.fix_phrases.clear();
         self.habits = FixHabits::default();
+        self.clears += 1;
         self.picks.clear();
         self.preferred.clear();
         self.dirty = true;
@@ -594,7 +655,7 @@ impl LearnStore {
         let bytes = encrypt(
             &self.entries,
             &self.stats,
-            &self.fix_pairs,
+            &self.fix_phrases,
             &self.picks,
             key,
         )?;
@@ -621,14 +682,14 @@ impl LearnStore {
             });
             self.entries.truncate(self.max_entries);
         }
-        let pairs_before = self.fix_pairs.len();
-        self.fix_pairs.retain(|p| p.last_used >= keep_after);
-        if self.fix_pairs.len() > MAX_FIX_PAIRS {
-            self.fix_pairs
+        let pairs_before = self.fix_phrases.len();
+        self.fix_phrases.retain(|p| p.last_used >= keep_after);
+        if self.fix_phrases.len() > MAX_FIX_PHRASES {
+            self.fix_phrases
                 .sort_by(|a, b| b.net().cmp(&a.net()).then(b.last_used.cmp(&a.last_used)));
-            self.fix_pairs.truncate(MAX_FIX_PAIRS);
+            self.fix_phrases.truncate(MAX_FIX_PHRASES);
         }
-        if self.entries.len() != before || self.fix_pairs.len() != pairs_before {
+        if self.entries.len() != before || self.fix_phrases.len() != pairs_before {
             self.dirty = true;
             self.rebuild_habits();
         }
@@ -718,14 +779,14 @@ fn common_suffix(prefix: &str, typed: &[char]) -> usize {
 fn encrypt(
     entries: &[Entry],
     stats: &LearnStats,
-    fix_pairs: &[FixPair],
+    fix_phrases: &[FixPhrase],
     picks: &PickGroups,
     key: &[u8; 32],
 ) -> Result<Vec<u8>, String> {
     let data = FileDataRef {
         entries,
         stats,
-        fix_pairs,
+        fix_phrases,
         picks,
     };
     let json = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
@@ -754,7 +815,7 @@ fn decrypt(bytes: &[u8], key: &[u8; 32]) -> Option<FileData> {
         StoredData::Legacy(entries) => Some(FileData {
             entries,
             stats: LearnStats::default(),
-            fix_pairs: Vec::new(),
+            fix_phrases: Vec::new(),
             picks: PickGroups::new(),
         }),
     }
@@ -830,6 +891,21 @@ mod tests {
         // 很久沒用的分數較低。
         let old = s.lookup("今天天氣很好", NOW + 365 * DAY_SECS)[0].score;
         assert!(old < s.lookup("今天天氣很好", NOW)[0].score);
+    }
+
+    #[test]
+    fn removed_fix_stays_removed_after_reload() {
+        let path = temp_path("remove-fix");
+        let mut s = LearnStore::open_with_key(path.clone(), Some(KEY));
+        learn(&mut s, "再家", "在家", 3);
+        learn(&mut s, "跑的快", "跑得快", 3);
+        s.remove_fix("再家", "在家").unwrap();
+        let back = LearnStore::open_with_key(path.clone(), Some(KEY));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        for s in [&s, &back] {
+            assert!(!s.habits().is_active("再", "在"));
+            assert!(s.habits().is_active("的", "得"), "其他的留著");
+        }
     }
 
     #[test]
@@ -1137,101 +1213,137 @@ mod tests {
         s.habits().is_active(from, to)
     }
 
+    fn phrase(from: &str, to: &str) -> Habit {
+        Habit {
+            from: from.into(),
+            to: to.into(),
+            ..Default::default()
+        }
+    }
+
+    fn learn(s: &mut LearnStore, from: &str, to: &str, n: usize) {
+        for _ in 0..n {
+            s.record_fix(&phrase(from, to), true, NOW);
+        }
+    }
+
     #[test]
-    fn fix_pairs_become_active_after_two_accepts() {
+    fn fix_phrases_become_active_after_two_accepts() {
         let mut s = LearnStore::in_memory();
-        s.record_fix("再", "在", true, true, NOW);
-        assert!(!active(&s, "再", "在"), "一次還不算");
-        s.record_fix("我再", "我在", true, true, NOW);
-        assert!(active(&s, "再", "在"), "詞裡只差一個字也記成同一對");
-        // 拒絕多到不再多於套用就失效。
-        s.record_fix("再", "在", false, true, NOW);
-        assert!(active(&s, "再", "在"));
-        s.record_fix("再", "在", false, true, NOW);
+        learn(&mut s, "再家", "在家", 1);
+        learn(&mut s, "再學校", "在學校", 1);
+        assert!(!active(&s, "再", "在"), "不同詞組分開算，各一次還不算");
+        learn(&mut s, "再家", "在家", 1);
+        assert_eq!(s.habits().all().len(), 1);
+        // 拒絕只算在句子裡有的詞組，多到不再少於套用就失效。
+        s.reject_fix("我再學校", "我在學校", &PhraseSet::default(), NOW);
+        s.reject_fix("我再家裡", "我在家裡", &PhraseSet::default(), NOW);
+        assert_eq!(s.habits().all()[0].rejected, 1);
+        s.reject_fix("我再家裡", "我在家裡", &PhraseSet::default(), NOW);
         assert!(!active(&s, "再", "在"));
+        s.reject_fix("他得", "他的", &PhraseSet::default(), NOW);
+        assert_eq!(s.fix_phrases.len(), 2, "沒記過的拒絕不新增");
     }
 
     #[test]
-    fn fix_pairs_ignore_unrelated_changes_and_unknown_rejections() {
+    fn edited_phrase_keeps_counts_and_merges() {
         let mut s = LearnStore::in_memory();
-        for (from, to) in [("想信", "相心"), ("再", "在家"), ("a", "b"), ("再", "再")] {
-            s.record_fix(from, to, true, true, NOW);
+        learn(&mut s, "我再家", "我在家", 3);
+        learn(&mut s, "再家", "在家", 2);
+        s.edit_fix(("我再家", "我在家"), ("他再家", "他在家"))
+            .unwrap();
+        assert_eq!(s.habits().all()[0].from, "他再家");
+        assert_eq!(s.habits().all()[0].accepted, 3);
+        s.edit_fix(("他再家", "他在家"), ("再家", "在家")).unwrap();
+        assert_eq!(s.habits().all().len(), 1);
+        assert_eq!(s.habits().all()[0].accepted, 5);
+        for (from, to) in [
+            ("再家", "在家裡"),
+            ("再家", "再家"),
+            ("再加", "在家"),
+            ("再", "在"),
+        ] {
+            assert!(
+                s.edit_fix(("再家", "在家"), (from, to)).is_err(),
+                "{from}→{to}"
+            );
         }
-        s.record_fix("的", "得", false, true, NOW);
-        assert!(s.fix_pairs.is_empty());
-    }
-
-    #[test]
-    fn fix_pairs_remember_neighbors_as_context() {
-        let mut s = LearnStore::in_memory();
-        s.record_fix("我再家", "我在家", true, true, NOW);
-        s.record_fix("再說", "在說", true, true, NOW); // 這裡是句首：沒有前一字
-        let h = s.habits();
-        assert!(h.fits('再', '在', Some('我'), Some('家')));
-        assert!(h.fits('再', '在', None, Some('說')));
-        assert!(
-            !h.fits('再', '在', Some('我'), Some('說')),
-            "前後字要是同一次的"
-        );
-        // 情境最多留 MAX_FIX_CONTEXTS 個，舊的先丟。
-        for c in "一二三四五六七八九十甲乙丙丁戊己庚".chars() {
-            s.record_fix(&format!("{c}再"), &format!("{c}在"), true, true, NOW);
-        }
-        assert!(!s.habits().fits('再', '在', Some('我'), Some('家')));
-        assert!(s.habits().fits('再', '在', Some('庚'), None));
-    }
-
-    #[test]
-    fn fix_pair_cloud_flag_sticks_once_false() {
-        let mut s = LearnStore::in_memory();
-        s.record_fix("我再家", "我在家", true, true, NOW);
-        s.record_fix("我再家", "我在家", true, false, NOW);
-        s.record_fix("我再家", "我在家", true, true, NOW);
-        assert!(!s.habits().all()[0].1.cloud_ok);
-    }
-
-    #[test]
-    fn reverse_pair_with_more_net_wins() {
-        let mut s = LearnStore::in_memory();
-        for _ in 0..2 {
-            s.record_fix("再", "在", true, true, NOW);
-        }
+        s.edit_fix(("沒有", "有沒"), ("再說", "在說")).unwrap();
+        assert_eq!(s.fix_phrases.len(), 1, "沒有的不新增");
+        // 句尾的詞組補上後面的字，就可以直接改。
+        let end = Habit {
+            mark_only: true,
+            ..phrase("明天在", "明天再")
+        };
         for _ in 0..3 {
-            s.record_fix("在", "再", true, true, NOW);
+            s.record_fix(&end, true, NOW);
         }
+        s.edit_fix(("明天在", "明天再"), ("明天在說", "明天再說"))
+            .unwrap();
+        assert!(
+            s.habits()
+                .all()
+                .iter()
+                .any(|h| h.to == "明天再說" && h.is_proven())
+        );
+    }
+
+    #[test]
+    fn fix_phrase_flags_combine() {
+        let mut s = LearnStore::in_memory();
+        let end = Habit {
+            mark_only: true,
+            ..phrase("明天在", "明天再")
+        };
+        s.record_fix(&end, true, NOW);
+        s.record_fix(&end, false, NOW);
+        s.record_fix(&end, true, NOW);
+        let h = s.habits().all()[0].clone();
+        assert!(!h.cloud_ok, "一次不能上雲就一直不能");
+        assert!(h.mark_only && !h.is_proven());
+    }
+
+    #[test]
+    fn reverse_phrase_with_more_net_wins() {
+        let mut s = LearnStore::in_memory();
+        learn(&mut s, "再說", "在說", 2);
+        learn(&mut s, "在說", "再說", 3);
         assert!(active(&s, "在", "再") && !active(&s, "再", "在"));
     }
 
     #[test]
-    fn fix_pairs_round_trip_clear_and_old_files() {
-        let path = temp_path("fix-pairs");
+    fn fix_phrases_round_trip_clear_and_old_files() {
+        let path = temp_path("fix-phrases");
         let mut s = LearnStore::open_with_key(path.clone(), Some(KEY));
-        s.record_fix("再", "在", true, true, NOW);
-        s.record_fix("再", "在", true, true, NOW);
+        learn(&mut s, "再家", "在家", 2);
         s.save().unwrap();
         let mut back = LearnStore::open_with_key(path.clone(), Some(KEY));
-        assert_eq!(back.fix_pairs, s.fix_pairs);
-        assert!(active(&back, "再", "在"), "讀檔後重建生效的字對");
+        assert_eq!(back.fix_phrases, s.fix_phrases);
+        assert!(active(&back, "再", "在"), "讀檔後重建生效的詞組");
         back.clear().unwrap();
-        assert!(back.fix_pairs.is_empty() && back.habits().is_empty());
+        assert!(back.fix_phrases.is_empty() && back.habits().is_empty());
+        assert_eq!(back.clears(), 1);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-        // 沒有 fix_pairs 的舊檔照樣讀得到。
-        let path = temp_path("fix-pairs-old");
+        // 舊版只記前後各一字的 fix_pairs 不要，其他紀錄照樣讀得到。
+        let path = temp_path("fix-phrases-old");
         let entry = r#"{"prefix":"天氣很好","text":"出去玩","accepted":1,"typed":0,"rejected":0,"last_used":1800000000,"cloud_ok":true}"#;
-        write_encrypted(&path, &format!(r#"{{"entries":[{entry}]}}"#));
+        let pair = r#"{"from":"再","to":"在","accepted":5,"rejected":0,"last_used":1800000000,"contexts":[["天","家"]],"cloud_ok":true}"#;
+        write_encrypted(
+            &path,
+            &format!(r#"{{"entries":[{entry}],"fix_pairs":[{pair}]}}"#),
+        );
         let old = LearnStore::open_with_key(path.clone(), Some(KEY));
         assert_eq!(old.len(), 1);
-        assert!(old.fix_pairs.is_empty());
+        assert!(old.fix_phrases.is_empty() && old.habits().is_empty());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
-    fn fix_pairs_expire_with_retention() {
+    fn fix_phrases_expire_with_retention() {
         let mut s = LearnStore::in_memory();
-        s.record_fix("再", "在", true, true, NOW);
-        s.record_fix("再", "在", true, true, NOW);
+        learn(&mut s, "再家", "在家", 2);
         s.set_limits(100, 1, NOW + 2 * DAY_SECS);
-        assert!(s.fix_pairs.is_empty() && s.habits().is_empty());
+        assert!(s.fix_phrases.is_empty() && s.habits().is_empty());
     }
 
     #[test]
@@ -1341,7 +1453,10 @@ mod tests {
         assert_eq!(preferred(&back, "cin:a", "x"), None);
         // 沒有 picks 的舊檔照樣讀得到。
         let entry = r#"{"prefix":"天氣很好","text":"出去玩","accepted":1,"typed":0,"rejected":0,"last_used":1800000000}"#;
-        write_encrypted(&path, &format!(r#"{{"entries":[{entry}],"fix_pairs":[]}}"#));
+        write_encrypted(
+            &path,
+            &format!(r#"{{"entries":[{entry}],"fix_phrases":[]}}"#),
+        );
         let old = LearnStore::open_with_key(path.clone(), Some(KEY));
         assert_eq!(old.len(), 1);
         assert!(old.picks.is_empty());

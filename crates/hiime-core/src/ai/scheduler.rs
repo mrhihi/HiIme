@@ -55,6 +55,11 @@ impl Scheduler {
         }
     }
 
+    /// 給不必排程的背景請求用（學習修正時斷詞）。
+    pub fn provider(&self) -> Arc<dyn AiProvider> {
+        self.provider.clone()
+    }
+
     /// 取消進行中的請求，等 debounce 後送出新請求。逾時會回報 [`AiError::Timeout`]。
     pub fn schedule(&mut self, generation: u64, req: CompletionRequest) {
         self.cancel();

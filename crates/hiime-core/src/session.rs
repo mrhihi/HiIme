@@ -55,6 +55,9 @@
 //! - 套用後句子沒變就不再重新判斷。
 //! - 標示只留對引擎目前可修正位置仍成立的修正（修正不成立而另一個選擇成立時改標另一個）：候選窗關閉後
 //!   （改選成同一個字詞時句子沒變，但該位置已固定）、AI 修正合併後、按 Tab 與 Enter 時都會重新檢查。
+//! - 學習修正（套用、改選、刪掉重打）：句子送出後才學，那時後面的字都打完了。在背景請 AI 把送出的句子斷詞
+//!   （`use_ai` 開啟且有可用的 AI profile），不能用、逾時或結果不對時用詞庫斷詞，再取出詞組記下
+//!   （[`crate::correct::fix_phrase`]）。清掉沒送出的不學；拒絕當下就記。
 //! - Enter 或 Esc 處理修正時會取消進行中的 AI 修正請求。有未完成的符號或字根時，Esc 照舊先交給引擎清掉它們。
 //!
 //! 自動選字（計次規則見 [`crate::learn`]）：
@@ -79,8 +82,8 @@ use crate::assoc::{AssocIndex, TAIL_CHARS, is_common};
 use crate::config::{AiProfile, Config, DEFAULT_CONTEXT_CHARS, ProviderKind};
 use crate::context::{ContextCache, split_context};
 use crate::correct::{
-    AutoRule, Choice, FixHabits, Habit, PhraseSet, auto_fixes, char_pair, local_fixes,
-    parse_auto_rules,
+    AutoRule, Choice, FixHabits, Habit, PhraseSet, auto_fixes, char_change, char_pair, fix_phrase,
+    local_fixes, parse_auto_rules, split_words,
 };
 use crate::engine::{Engine, EngineResponse, Fix, Key, Preferred};
 use crate::learn::{Hit, LearnStore, MAX_TEXT_CHARS, MIN_COMMON_CHARS, Signal, clip, save_later};
@@ -278,12 +281,26 @@ pub struct Session {
     backspace: bool,
     /// 刪掉組好句子最後一個字之前的句子：接著在同一個位置打了另一個字，就記成常修正的錯字。
     retype: Option<String>,
+    /// 使用者修過、等句子送出後要學的字。
+    pending: Vec<PendingFix>,
     /// 自動改過、還沒送出的字（`from` 是原本的，`to` 是改成的；位置在 `base` 中）。
     auto: Vec<Fix>,
     /// 最新一次錯字修正請求的 generation 與當時組好的句子。
     correct_generation: u64,
     correct_for: String,
 }
+
+/// 使用者修過的一個字，等句子送出後才學。
+struct PendingFix {
+    /// 在組好的句子中的位置；前面增減字時跟著移動（見 [`Session::move_pending`]）。
+    at: usize,
+    /// 原本打的字與改成的字。
+    wrong: char,
+    right: char,
+}
+
+/// 學習修正時，等 AI 斷詞的上限。在背景執行，不用 profile 給即時建議的逾時。
+const SEGMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Session {
     pub fn new(
@@ -324,6 +341,7 @@ impl Session {
             dismissed: String::new(),
             backspace: false,
             retype: None,
+            pending: Vec::new(),
             auto: Vec::new(),
             correct_generation: 0,
             correct_for: String::new(),
@@ -368,6 +386,10 @@ impl Session {
     pub fn set_app(&mut self, app: &str, secure: bool) {
         self.finish_episode();
         self.text_before = None;
+        if self.app != app || self.secure != secure {
+            // 在別的 App 修的字不帶過去：那裡的隱私規則可能不同。
+            self.pending.clear();
+        }
         self.app = app.to_string();
         self.secure = secure;
         self.clear_suggestions();
@@ -498,6 +520,7 @@ impl Session {
         self.fix_selected = None;
         self.dismissed.clear();
         self.retype = None;
+        self.pending.clear();
         self.auto.clear();
         self.cancel_correction();
     }
@@ -532,7 +555,7 @@ impl Session {
         self.base = self.engine.composed_text();
         for f in &back {
             if let Some(original) = applied(&before, f) {
-                self.learn_fix(&original, &before, false);
+                self.reject_fix(&original, &before);
             }
         }
         self.fixes.clear();
@@ -637,6 +660,7 @@ impl Session {
     /// 上下文快取不動。
     pub fn discard_learning(&mut self) {
         self.episode = None;
+        self.pending.clear();
         self.clear_suggestions();
     }
 
@@ -765,7 +789,7 @@ impl Session {
         let r = self.engine.handle_key(key);
         self.learn_picks();
         if let Some((before, after)) = self.engine.take_reselection() {
-            self.learn_fix(&before, &after, true);
+            self.note_fix(&before, &after);
         }
         let r = if r.consumed {
             // Backspace 後組字區空了，或設定不列時收起清單。
@@ -916,7 +940,7 @@ impl Session {
                     .filter_map(|(_, f)| applied(&self.base, f))
                     .collect();
                 for after in shown {
-                    self.learn_fix(&self.base, &after, false);
+                    self.reject_fix(&self.base, &after);
                 }
                 self.fixes.clear();
                 self.fix_selected = None;
@@ -943,10 +967,11 @@ impl Session {
             Some(choice.fix)
         };
         if let Some(after) = other.and_then(|o| applied(&self.base, &o)) {
-            self.learn_fix(&self.base, &after, false);
+            self.reject_fix(&self.base, &after);
         }
         if let Some(after) = applied(&self.base, &fix) {
-            self.learn_fix(&self.base, &after, true);
+            let before = self.base.clone();
+            self.note_fix(&before, &after);
         }
         let delta = fix.to.chars().count() as isize - fix.from.chars().count() as isize;
         for c in &mut self.fixes {
@@ -1017,6 +1042,7 @@ impl Session {
     /// `show` 為假時（送出句子、Esc、Backspace 要收起時、失焦）只收起清單，不列新的。
     fn on_text(&mut self, commit: &str, show: bool) {
         if !commit.is_empty() {
+            self.learn_pending(commit);
             self.context
                 .record(&self.app, commit, self.secure, Instant::now());
             if let Some(text) = &mut self.text_before {
@@ -1026,6 +1052,7 @@ impl Session {
         let composed = self.engine.composed_text();
         let changed = composed != self.base;
         let old = std::mem::replace(&mut self.base, composed);
+        self.move_pending(&old);
         if changed {
             self.watch_retype(&old, commit.is_empty());
             self.update_fixes();
@@ -1065,7 +1092,7 @@ impl Session {
         }
         // 自動改字：不用按 Tab 直接改（改過的位置固定，不會再改或再標示）。不算使用者修字，不學。
         let learned = self.config.correction.auto_learned && self.learning_on();
-        let auto = auto_fixes(&self.base, &slots, &rules, &habits, learned);
+        let auto = auto_fixes(&self.base, &slots, &rules, &habits, &self.phrases, learned);
         if !auto.is_empty() {
             let r = self.engine.apply_fixes(&auto);
             self.engine.take_reselection();
@@ -1100,19 +1127,19 @@ impl Session {
         // 的 App 中學到的。
         let cloud = self.ai.as_ref().is_some_and(|ai| ai.profile.is_cloud());
         let share = !cloud || self.config.privacy.learning_to_cloud;
-        let relevant: Vec<(char, Habit)> = habits
+        let relevant: Vec<Habit> = habits
             .all()
             .into_iter()
-            .filter(|(_, h)| share && (!cloud || h.cloud_ok))
-            .filter(|(from, h)| {
-                slots.iter().any(|s| {
-                    s.alts
-                        .iter()
-                        .any(|a| char_pair(&s.text, &a.text) == Some((*from, h.to)))
-                })
+            .filter(|h| share && (!cloud || h.cloud_ok))
+            .filter(|h| {
+                let pair = char_pair(&h.from, &h.to);
+                let mut alts = slots
+                    .iter()
+                    .flat_map(|s| s.alts.iter().map(move |a| (s, a)));
+                alts.any(|(s, a)| char_pair(&s.text, &a.text) == pair)
             })
             .take(MAX_HABIT_HINTS)
-            .map(|(from, h)| (from, h.clone()))
+            .cloned()
             .collect();
         let req = CorrectionRequest {
             composed: self.base.clone(),
@@ -1276,18 +1303,105 @@ impl Session {
         self.save_learning();
     }
 
-    /// 記一次修字：句子從 `from` 改成 `to`（見 [`LearnStore::record_fix`]）；學習關閉或排除的
+    /// 提示了（或自動改了）`from` → `to` 卻沒有採用（見 [`LearnStore::reject_fix`]）；學習關閉或排除的
     /// App／欄位時不記。
-    fn learn_fix(&self, from: &str, to: &str, accepted: bool) {
-        if !self.learning_on() || char_pair(from, to).is_none() {
+    fn reject_fix(&self, from: &str, to: &str) {
+        if !self.learning_on() {
             return;
         }
-        let cloud_ok = !self.config.privacy.cloud_disabled_apps.contains(&self.app);
         self.learn
             .lock()
             .unwrap()
-            .record_fix(from, to, accepted, cloud_ok, unix_now());
+            .reject_fix(from, to, &self.phrases, unix_now());
         self.save_learning();
+    }
+
+    /// 使用者把句子從 `from` 改成 `to`（只差一個漢字才算），等句子送出後再學。同一個位置改了好幾次時
+    /// 只算最初到最後，改回原本的字就不算。錯字修正關閉時沒有詞庫可以斷詞，不學。
+    fn note_fix(&mut self, from: &str, to: &str) {
+        let Some((at, mut wrong, right)) = char_change(from, to) else {
+            return;
+        };
+        if !self.config.correction.enabled || !self.learning_on() {
+            return;
+        }
+        if let Some(i) = self.pending.iter().position(|p| p.at == at) {
+            let old = self.pending.remove(i);
+            if old.right == wrong {
+                wrong = old.wrong;
+            }
+        }
+        if wrong != right {
+            self.pending.push(PendingFix { at, wrong, right });
+        }
+    }
+
+    /// 組好的句子從 `old` 變成 `self.base`：修過的字跟著前面增減的字移動，被刪掉的不學。
+    fn move_pending(&mut self, old: &str) {
+        let old: Vec<char> = old.chars().collect();
+        let new: Vec<char> = self.base.chars().collect();
+        if old.len() == new.len() {
+            return; // 只換字：位置不變，送出時再看是不是改成的字。
+        }
+        let same = |(a, b): &(&char, &char)| a == b;
+        let head = old.iter().zip(&new).take_while(same).count();
+        let most = old.len().min(new.len()) - head;
+        let tail = old.iter().rev().zip(new.iter().rev());
+        let tail = tail.take(most).take_while(same).count();
+        self.pending.retain_mut(|p| {
+            if p.at >= old.len() - tail {
+                p.at = p.at + new.len() - old.len();
+                return true;
+            }
+            p.at < head
+        });
+    }
+
+    /// 送出了 `commit`（`self.base` 還是送出前組好的句子）：學還留在裡面的修正，整句只斷詞一次。
+    fn learn_pending(&mut self, commit: &str) {
+        let mut pending = std::mem::take(&mut self.pending);
+        let base: Vec<char> = self.base.chars().collect();
+        let sent: Vec<char> = commit.chars().collect();
+        pending.retain(|p| base.get(p.at) == Some(&p.right) && sent.starts_with(&base[..=p.at]));
+        if pending.is_empty() || !self.learning_on() {
+            return;
+        }
+        let cloud_ok = !self.config.privacy.cloud_disabled_apps.contains(&self.app);
+        let ai = self.ai.as_ref().filter(|_| self.config.correction.use_ai);
+        let ai = ai.map(|a| a.scheduler.provider());
+        let sentence = commit.to_string();
+        let (store, phrases) = (self.learn.clone(), self.phrases.clone());
+        let clears = store.lock().unwrap().clears();
+        let record = move |store: &Mutex<LearnStore>, phrases: &PhraseSet, words: &[String]| {
+            let mut store = store.lock().unwrap();
+            // 斷詞期間清除了學習紀錄：不要再寫回去。
+            if store.clears() != clears {
+                return;
+            }
+            for p in &pending {
+                if let Some(h) = fix_phrase(words, p.at, p.wrong, phrases) {
+                    store.record_fix(&h, cloud_ok, unix_now());
+                }
+            }
+        };
+        match (ai, &self.ai_runtime) {
+            (Some(ai), Some((runtime, _))) => {
+                let handle = runtime.clone();
+                runtime.spawn(async move {
+                    let words = ai.segment(sentence.clone());
+                    let words = match tokio::time::timeout(SEGMENT_TIMEOUT, words).await {
+                        Ok(Ok(words)) => words,
+                        _ => split_words(&sentence, &phrases),
+                    };
+                    record(&store, &phrases, &words);
+                    save_later(&store, &handle);
+                });
+            }
+            _ => {
+                record(&store, &phrases, &split_words(&sentence, &phrases));
+                self.save_learning();
+            }
+        }
     }
 
     /// 組好的句子從 `old` 變成 `self.base` 時，認出「刪掉最後一個字、在同一個位置打另一個字」：
@@ -1312,7 +1426,8 @@ impl Session {
             && shrunk_by_one(&before, old)
             && shrunk_by_one(new, old)
         {
-            self.learn_fix(&before, new, true);
+            let new = new.to_string();
+            self.note_fix(&before, &new);
         }
     }
 
@@ -2885,6 +3000,14 @@ mod tests {
         ))
     }
 
+    fn typo(from: &str, to: &str) -> Habit {
+        Habit {
+            from: from.into(),
+            to: to.into(),
+            ..Default::default()
+        }
+    }
+
     fn toy_phrases() -> Arc<PhraseSet> {
         Arc::new(PhraseSet::from_dictionary(&toy_dict()))
     }
@@ -3097,6 +3220,117 @@ mod tests {
     }
 
     #[test]
+    fn fixes_are_learned_from_the_sent_sentence() {
+        let phrases = |s: &Session| -> Vec<(String, String)> {
+            let store = s.learn.lock().unwrap();
+            let all = store.habits().all();
+            all.iter().map(|h| (h.from.clone(), h.to.clone())).collect()
+        };
+        // 改選「果→菓」之後才打「日」：學到的詞組有後面的字。
+        let mut s = fixing_session("");
+        for _ in 0..2 {
+            type_keys(&mut s, "ab ");
+            s.handle_key(Key::Down, NONE);
+            s.handle_key(Key::Select(1), NONE);
+            type_keys(&mut s, "a ");
+            assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "菓日");
+        }
+        assert_eq!(phrases(&s), [("果日".into(), "菓日".into())]);
+        // 改了又改回來、或清掉沒送出：不學。
+        let mut s = fixing_session("");
+        for _ in 0..2 {
+            type_keys(&mut s, "ab ");
+            s.handle_key(Key::Down, NONE);
+            s.handle_key(Key::Select(1), NONE);
+            s.handle_key(Key::Down, NONE);
+            s.handle_key(Key::Select(0), NONE);
+            type_keys(&mut s, "a ");
+            assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "果日");
+            type_keys(&mut s, "ab ");
+            s.handle_key(Key::Down, NONE);
+            s.handle_key(Key::Select(1), NONE);
+            s.reset();
+        }
+        assert!(phrases(&s).is_empty());
+    }
+
+    /// 只學、也只請 AI 斷真正送出的文字：修好後刪掉重打、換 App 都不算；失焦送出算；前面插字時跟著移動。
+    #[tokio::test(start_paused = true)]
+    async fn only_sent_fixes_are_learned() {
+        let (mut s, _, _) = ai_fixing_session(vec![], "");
+        let mock = MockProvider::new(100, &[]);
+        let sent = mock.segmented.clone();
+        let profile = s.config.profiles["p"].clone();
+        s.ai = s.start_ai("p".into(), profile, Arc::new(mock));
+        let fix = |s: &mut Session| {
+            type_keys(s, "a ab ");
+            s.handle_key(Key::Down, NONE);
+            s.handle_key(Key::Select(1), NONE);
+        };
+        let wait = || tokio::time::sleep(Duration::from_millis(200));
+        // 修好的字刪掉，再打別的才送出。
+        fix(&mut s);
+        s.handle_key(Key::Backspace, NONE);
+        s.handle_key(Key::Backspace, NONE);
+        type_keys(&mut s, "a a ");
+        assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "日日");
+        // 還沒送出就換 App。
+        fix(&mut s);
+        s.set_app("com.other", false);
+        s.flush();
+        wait().await;
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(s.learn.lock().unwrap().habits().is_empty());
+        // 失焦送出，同一句兩個修正只斷詞一次；修好後在最前面插字。
+        let (mut s, _, _) = ai_fixing_session(vec![], "");
+        let mock = MockProvider::new(100, &[]);
+        let sent = mock.segmented.clone();
+        let profile = s.config.profiles["p"].clone();
+        s.ai = s.start_ai("p".into(), profile, Arc::new(mock));
+        for _ in 0..2 {
+            fix(&mut s);
+            fix(&mut s);
+            for _ in 0..4 {
+                s.handle_key(Key::Left, NONE);
+            }
+            type_keys(&mut s, "a ");
+            assert_eq!(s.flush(), "日日菓日菓");
+            wait().await;
+        }
+        assert_eq!(*sent.lock().unwrap(), ["日日菓日菓", "日日菓日菓"]);
+        assert!(habit(&s, "果", "菓"));
+    }
+
+    /// AI 斷詞決定詞組；結果不對時用詞庫斷詞；斷詞期間清除學習紀錄就不寫入。
+    #[tokio::test(start_paused = true)]
+    async fn ai_words_decide_the_learned_phrase() {
+        let run = |segments: &'static str, clear: bool| async move {
+            let (mut s, _, _) = ai_fixing_session(vec![], "");
+            let mut mock = MockProvider::new(100, &[]);
+            mock.segments = segments.into();
+            let profile = s.config.profiles["p"].clone();
+            s.ai = s.start_ai("p".into(), profile, Arc::new(mock));
+            for _ in 0..2 {
+                type_keys(&mut s, "a ab ");
+                s.handle_key(Key::Down, NONE);
+                s.handle_key(Key::Select(1), NONE);
+                type_keys(&mut s, "a ");
+                assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "日菓日");
+                if clear {
+                    s.learn.lock().unwrap().clear().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let store = s.learn.lock().unwrap();
+            let all = store.habits().all();
+            all.iter().map(|h| h.to.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(run("日/菓日", false).await, ["菓日"]);
+        assert_eq!(run("日/菓", false).await, ["日菓日"], "漏字：用詞庫");
+        assert!(run("日/菓日", true).await.is_empty());
+    }
+
+    #[test]
     fn applied_fixes_become_habits_and_are_tagged() {
         let mut s = fixing_session("");
         fix_and_send(&mut s);
@@ -3121,7 +3355,7 @@ mod tests {
             s.learn
                 .lock()
                 .unwrap()
-                .record_fix("日東", "菓東", true, true, unix_now());
+                .record_fix(&typo("日東", "菓東"), true, unix_now());
         }
         let r = type_keys(&mut s, "a abc ");
         assert_eq!(r.engine.preedit, "日東");
@@ -3144,7 +3378,8 @@ mod tests {
             type_keys(&mut s, "ab ");
             s.handle_key(Key::Down, NONE);
             s.handle_key(Key::Select(1), NONE);
-            assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "菓");
+            type_keys(&mut s, "a ");
+            assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "菓日");
         }
         assert!(habit(&s, "果", "菓"));
         // 刪掉最後一個字再打：「日木」→「日」→「日火」。
@@ -3204,7 +3439,7 @@ mod tests {
             s.learn
                 .lock()
                 .unwrap()
-                .record_fix("日東", "菓東", true, true, unix_now());
+                .record_fix(&typo("日東", "菓東"), true, unix_now());
         }
         assert!(
             type_keys(&mut s, "a abc ")
@@ -3226,7 +3461,7 @@ mod tests {
             s.learn
                 .lock()
                 .unwrap()
-                .record_fix(from, to, true, true, unix_now());
+                .record_fix(&typo(from, to), true, unix_now());
         }
         type_keys(&mut s, "a c ");
         tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -3234,8 +3469,8 @@ mod tests {
         // 「果→菓」和這句的位置無關，不附。
         let habits = &calls[0].habits;
         assert_eq!(habits.len(), 1);
-        assert_eq!((habits[0].0, habits[0].1.to), ('木', '火'));
-        assert_eq!(habits[0].1.contexts, [(Some('日'), None)]);
+        assert_eq!(habits[0].from, "日木");
+        assert_eq!(habits[0].to, "日火");
     }
 
     fn auto(start: usize, len: usize, from: &str) -> AutoMark {
@@ -3286,16 +3521,16 @@ mod tests {
                 s.learn
                     .lock()
                     .unwrap()
-                    .record_fix("日木", "日火", true, true, unix_now());
+                    .record_fix(&typo("日木", "日火"), true, unix_now());
             }
         };
-        // 沒開啟：只標示。
-        let mut s = fixing_session("");
+        // 關閉：只標示。
+        let mut s = fixing_session("auto_learned = false");
         learn(&s, 3);
         let r = type_keys(&mut s, "a c ");
         assert!(r.auto.is_empty() && r.marks.len() == 1);
-        // 開啟但只套用 2 次：只標示。
-        let mut s = fixing_session("auto_learned = true");
+        // 預設開啟，但只套用 2 次：只標示。
+        let mut s = fixing_session("");
         learn(&s, 2);
         assert!(type_keys(&mut s, "a c ").auto.is_empty());
         s.handle_key(Key::Enter, NONE);

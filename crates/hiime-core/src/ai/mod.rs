@@ -48,13 +48,12 @@ pub struct CorrectionRequest {
     pub composed: String,
     /// 可修正的位置（都有候選），依位置排序。
     pub slots: Vec<FixSlot>,
-    /// 和這些位置有關的、使用者自己常修正的錯字（原字, 改成的字與情境），最多 [`MAX_HABIT_HINTS`] 個。
-    pub habits: Vec<(char, Habit)>,
+    /// 和這些位置有關的、使用者自己常修正的詞組，最多 [`MAX_HABIT_HINTS`] 個。
+    pub habits: Vec<Habit>,
 }
 
-/// [`CorrectionRequest::habits`] 的筆數上限，與每個習慣列出的前後字上限。
+/// [`CorrectionRequest::habits`] 的筆數上限。
 pub const MAX_HABIT_HINTS: usize = 10;
-const MAX_HABIT_NEIGHBORS: usize = 3;
 /// 校對結果和原句最多可以差幾個字，超過就當成模型在改寫，全部不採用。
 const MAX_CHANGED_CHARS: usize = 2;
 /// 錯字修正固定用的溫度：校對要穩定的結果，不用 profile 給關聯字詞的溫度。
@@ -106,6 +105,8 @@ pub trait AiProvider: Send + Sync {
     fn complete(&self, req: CompletionRequest) -> BoxFuture<Result<Vec<String>, AiError>>;
     /// 錯字修正：prompt 用 [`correction_prompt`]，回應用 [`parse_fixes`] 解析。
     fn correct(&self, req: CorrectionRequest) -> BoxFuture<Result<Vec<Fix>, AiError>>;
+    /// 把句子斷詞（學習修正時取詞組用）：prompt 用 [`segment_prompt`]，回應用 [`parse_segments`] 解析。
+    fn segment(&self, sentence: String) -> BoxFuture<Result<Vec<String>, AiError>>;
 }
 
 /// 依 profile 建立 provider。Apple 以外的 provider 必須指定 `model`。
@@ -247,18 +248,45 @@ pub(crate) fn correction_prompt(req: &CorrectionRequest) -> (String, String) {
                       「你先坐一下」→ 你先坐一下"
         .to_string();
     // 習慣也寫成例子。寫成「常把「在」打成「再」」時，實測 Apple 內建模型會拒答，或連用對的「再」也改掉。
-    for (from, h) in &req.habits {
-        for (before, after) in h.contexts.iter().rev().take(MAX_HABIT_NEIGHBORS) {
-            // 前後都沒有字的看不出情境，不寫。
-            if before.is_none() && after.is_none() {
-                continue;
-            }
-            let c = |x: &Option<char>| x.map_or(String::new(), String::from);
-            let (b, a) = (c(before), c(after));
-            system.push_str(&format!("\n「{b}{from}{a}」→ {b}{}{a}", h.to));
-        }
+    for h in &req.habits {
+        system.push_str(&format!("\n「{}」→ {}", h.from, h.to));
     }
     (system, format!("「{}」→", req.composed))
+}
+
+/// 斷詞的（指示, 使用者訊息）。
+pub(crate) fn segment_prompt(sentence: &str) -> (String, String) {
+    let system = "你是繁體中文斷詞工具。使用者給你一個句子，在詞和詞之間加上「/」後輸出整句。\n\
+                  不可增刪字、不可換字、不可改標點。合起來才有意思的字不要切開。只輸出句子，不要說明。\n\
+                  例子：\n\
+                  「我每天坐公車上班」→ 我/每天/坐/公車/上班\n\
+                  「他已經把報告寫完了」→ 他/已經/把/報告/寫完/了\n\
+                  「明天在家休息」→ 明天/在家/休息\n\
+                  「你說得很清楚」→ 你/說/得/很/清楚\n\
+                  「我們的會議改到下週」→ 我們/的/會議/改到/下週";
+    (system.to_string(), format!("「{sentence}」→"))
+}
+
+/// 解析斷詞結果。去掉「/」後要和原句完全相同，也不能有超過 [`MAX_WORD_CHARS`] 字的詞（多半是沒斷開）；
+/// 小模型偶爾會漏字，這時算解析失敗，由呼叫端改用詞庫斷詞。
+pub(crate) fn parse_segments(raw: &str, sentence: &str) -> Result<Vec<String>, AiError> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty());
+    let line = line.unwrap_or_default();
+    let answer = line.rsplit('→').next().unwrap_or(line).trim();
+    let bare = answer
+        .strip_prefix('「')
+        .and_then(|s| s.strip_suffix('」'))
+        .unwrap_or(answer);
+    [line, answer, bare]
+        .into_iter()
+        .map(|s| -> Vec<String> {
+            let words = s.split('/').filter(|w| !w.is_empty());
+            words.map(String::from).collect()
+        })
+        .find(|words| {
+            words.concat() == sentence && words.iter().all(|w| w.chars().count() <= MAX_WORD_CHARS)
+        })
+        .ok_or_else(|| AiError::Parse(raw.to_string()))
 }
 
 /// 比對模型校對後的整句與原句 `composed`，回傳要修正的位置。
@@ -334,6 +362,10 @@ pub(crate) mod mock {
         /// 錯字修正回傳的結果（預設沒有修正）與收到的請求。
         pub fixes: Result<Vec<Fix>, AiError>,
         pub corrections: Arc<Mutex<Vec<CorrectionRequest>>>,
+        /// 斷詞時模型的輸出（預設空的，會解析失敗）。
+        pub segments: String,
+        /// 收到的斷詞句子。
+        pub segmented: Arc<Mutex<Vec<String>>>,
     }
 
     impl MockProvider {
@@ -344,6 +376,8 @@ pub(crate) mod mock {
                 calls: Arc::default(),
                 fixes: Ok(Vec::new()),
                 corrections: Arc::default(),
+                segments: String::new(),
+                segmented: Arc::default(),
             }
         }
     }
@@ -363,6 +397,16 @@ pub(crate) mod mock {
             self.corrections.lock().unwrap().push(req);
             let delay = self.delay;
             let result = self.fixes.clone();
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                result
+            })
+        }
+
+        fn segment(&self, sentence: String) -> BoxFuture<Result<Vec<String>, AiError>> {
+            let delay = self.delay;
+            self.segmented.lock().unwrap().push(sentence.clone());
+            let result = parse_segments(&self.segments, &sentence);
             Box::pin(async move {
                 tokio::time::sleep(delay).await;
                 result
@@ -491,22 +535,40 @@ mod tests {
         let (system, user) = correction_prompt(&req);
         assert_eq!(user, "「我再家裡」→");
         assert!(system.ends_with("「你先坐一下」→ 你先坐一下"), "{system}");
-        req.habits = vec![(
-            '再',
-            Habit {
-                to: '在',
-                contexts: vec![(Some('我'), Some('家')), (None, Some('說'))],
-                accepted: 2,
-                rejected: 0,
-                cloud_ok: true,
-            },
-        )];
+        let habit = |from: &str, to: &str| Habit {
+            from: from.into(),
+            to: to.into(),
+            ..Default::default()
+        };
+        req.habits = vec![habit("再說", "在說"), habit("再家", "在家")];
         let (with_habits, user) = correction_prompt(&req);
         assert_eq!(user, "「我再家裡」→");
         assert_eq!(
             with_habits.strip_prefix(&system),
-            Some("\n「再說」→ 在說\n「我再家」→ 我在家")
+            Some("\n「再說」→ 在說\n「再家」→ 在家")
         );
+    }
+
+    #[test]
+    fn parse_segments_accepts_only_the_same_sentence() {
+        let ok = |raw: &str| parse_segments(raw, "明天在家").ok();
+        let want = Some(vec!["明天".to_string(), "在家".to_string()]);
+        assert_eq!(ok("明天/在家"), want);
+        assert_eq!(ok("「明天在家」→ 明天/在家\n說明"), want);
+        assert_eq!(ok("「明天/在家」"), want);
+        assert_eq!(ok("明天/在家/"), want);
+        assert_eq!(ok("明天/在"), None, "漏字");
+        // Apple 內建模型實際的回答：結尾多一個「/」、漏了「嗎」。
+        assert!(parse_segments("他/跑/得/快/", "他跑得很快").is_err());
+        assert!(parse_segments("你/可以/先/看/文件", "你可以先看文件嗎").is_err());
+        assert_eq!(ok("明天/再家"), None, "換字");
+        assert_eq!(ok(""), None);
+        assert!(
+            parse_segments("我們明天在家工作", "我們明天在家工作").is_err(),
+            "沒斷開"
+        );
+        let own = parse_segments("「好」/→/在", "「好」→在").unwrap();
+        assert_eq!(own.concat(), "「好」→在", "句子自己的引號與箭頭");
     }
 
     fn fixes(raw: &str, composed: &str, slots: &[FixSlot]) -> Vec<(usize, String)> {

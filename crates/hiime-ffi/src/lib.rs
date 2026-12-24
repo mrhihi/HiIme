@@ -868,6 +868,65 @@ pub fn learning_stats(config_path: String) -> LearningStats {
     }
 }
 
+/// 一個學到的常修正錯字（已生效的），記成詞組（例如「再家」→「在家」），列在設定視窗的規則表。
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize, serde::Deserialize)]
+pub struct LearnedFix {
+    pub from: String,
+    pub to: String,
+    pub accepted: u32,
+    pub rejected: u32,
+    /// 夠可靠，可以直接改（還要開啟「學到的常錯字直接改」）。
+    pub auto_ready: bool,
+}
+
+/// 已生效的常修正錯字，套用次數多的在前。
+#[uniffi::export]
+pub fn learned_fixes(config_path: String) -> Vec<LearnedFix> {
+    let store = learn_store(&config_path);
+    let store = store.lock().unwrap();
+    let all = store.habits().all().into_iter();
+    all.map(|h| LearnedFix {
+        from: h.from.clone(),
+        to: h.to.clone(),
+        accepted: h.accepted,
+        rejected: h.rejected,
+        auto_ready: h.is_proven(),
+    })
+    .collect()
+}
+
+/// 改寫一個學到的詞組（前後的空白不算）並立即存檔，次數保留。
+#[uniffi::export]
+pub fn edit_learned_fix(
+    config_path: String,
+    from: String,
+    to: String,
+    new_from: String,
+    new_to: String,
+) -> Result<(), HiImeError> {
+    learn_store(&config_path)
+        .lock()
+        .unwrap()
+        .edit_fix((&from, &to), (new_from.trim(), new_to.trim()))
+        .map_err(|e| HiImeError::Settings(format!("無法修改「{from}→{to}」：{e}")))
+}
+
+/// 改寫後的詞組不能用的原因；可以用時回傳 `None`。
+#[uniffi::export]
+pub fn check_learned_fix(from: String, to: String) -> Option<String> {
+    hiime_core::learn::check_phrase(from.trim(), to.trim()).err()
+}
+
+/// 刪掉一個學到的常修正錯字並立即存檔。
+#[uniffi::export]
+pub fn remove_learned_fix(config_path: String, from: String, to: String) -> Result<(), HiImeError> {
+    learn_store(&config_path)
+        .lock()
+        .unwrap()
+        .remove_fix(&from, &to)
+        .map_err(|e| HiImeError::Settings(format!("無法刪除學到的修正：{e}")))
+}
+
 /// 讀設定檔；不存在或格式錯誤時用預設值（不使用 AI），格式錯誤印到 stderr。
 fn load_config(path: &str) -> Config {
     read_config(Path::new(path)).unwrap_or_else(|e| {
@@ -1112,7 +1171,7 @@ pub struct CorrectionSettings {
     pub enabled: bool,
     /// 也用 AI 判斷（需要輸入法有綁定 AI profile）。
     pub use_ai: bool,
-    /// 學到的常修正錯字在情境吻合、套用夠多次又沒被拒絕過時直接改。
+    /// 學到的常修正詞組套用夠多次又沒被拒絕過時直接改。
     pub auto_learned: bool,
     /// 自己定義的自動改字，一行一組「錯的→對的」。
     pub auto_rules: Vec<String>,
@@ -2491,7 +2550,7 @@ mod tests {
             CorrectionSettings {
                 enabled: false,
                 use_ai: true,
-                auto_learned: false,
+                auto_learned: true,
                 auto_rules: Vec::new(),
             }
         );

@@ -22,6 +22,8 @@ final class SettingsModel: ObservableObject {
     @Published var settings: Settings
     @Published var drafts: [ProfileDraft]
     @Published var selection: UUID?
+    /// 正在編輯的學到的修正與新內容（「錯的→對的」），按「儲存」才改。
+    @Published var learnedEdits: [LearnedFix: String] = [:]
     @Published var cinStatus = ""
     @Published var saveError = ""
     let close: () -> Void
@@ -173,6 +175,16 @@ final class SettingsModel: ObservableObject {
             }
         } catch {
             errors.append("已儲存，但沒辦法通知輸入法套用：\(errorMessage(error))")
+        }
+        for (fix, line) in learnedEdits {
+            let (from, to) = splitRule(line)
+            do {
+                try remoteEditLearnedFix(configPath: hiimeConfigPath, from: fix.from, to: fix.to,
+                                         newFrom: from, newTo: to)
+                learnedEdits[fix] = nil
+            } catch {
+                errors.append("設定已儲存，但學到的詞沒有改成：\(errorMessage(error))")
+            }
         }
         if errors.isEmpty {
             close()
@@ -518,6 +530,9 @@ private func splitRule(_ line: String) -> (String, String) {
 
 private struct CorrectionPage: View {
     @ObservedObject var model: SettingsModel
+    /// 學到的常修正錯字：打開頁面與刪除後重讀。
+    @State private var learned: [LearnedFix] = []
+    @State private var learnedNote = ""
 
     var body: some View {
         let c = $model.settings.correction
@@ -529,13 +544,13 @@ private struct CorrectionPage: View {
             } header: {
                 Text("標示")
             } footer: {
-                Note("找同音字與近音字（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ）；字根表另外找同碼字，需要開啟該表的「整段組字」。Tab 選擇、Enter 套用、Esc 取消。AI 判斷需要輸入法有綁定 AI profile。學習開啟時會記住你常修正的錯字，之後在類似的句子裡標「常錯」。")
+                Note("找同音字與近音字（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ）；字根表另外找同碼字，需要開啟該表的「整段組字」。Tab 選擇、Enter 套用、Esc 取消。AI 判斷需要輸入法有綁定 AI profile。學習開啟時會記住你常修正的詞，之後句子裡出現時標「常錯」。")
             }
             Section {
                 Toggle("學到的常錯字直接改", isOn: c.autoLearned)
                     .disabled(!c.wrappedValue.enabled)
-                if c.wrappedValue.autoRules.isEmpty {
-                    Text("還沒有自己定義的規則").foregroundColor(.secondary)
+                if c.wrappedValue.autoRules.isEmpty && learned.isEmpty {
+                    Text("還沒有規則").foregroundColor(.secondary)
                 }
                 ForEach(c.wrappedValue.autoRules.indices, id: \.self) { i in
                     RuleRow(line: element(c.autoRules, i, default: "")) {
@@ -548,13 +563,113 @@ private struct CorrectionPage: View {
                     Label("新增規則", systemImage: "plus")
                 }
                 .disabled(!c.wrappedValue.enabled)
+                ForEach(learned, id: \.self) { fix in
+                    LearnedRow(fix: fix, status: status(fix),
+                               edit: $model.learnedEdits[fix], remove: { remove(fix) })
+                }
+                if !learnedNote.isEmpty {
+                    Note(learnedNote)
+                }
             } header: {
                 Text("自動改字（不用按 Tab）")
             } footer: {
-                Note("「學到的常錯字」要前後字和以前修過的一樣、套用 3 次以上又沒被拒絕過。自己定義的規則：組字區出現左邊這一段就直接換成右邊，兩邊字數要一樣；寫得越長越不會誤改，例如「我再家 → 我在家」只改這個情境，寫「再 → 在」則每個「再」都改。注音只能改成同音、近音字；字根表可以改成表中有的任何字。改過的字有虛線底線，Esc 復原。")
+                Note("標「學到的」是你常套用的修正。按鉛筆直接修改，次數會保留，按「儲存」後生效；按移除立即生效，不必按儲存。學到的以詞為單位（例如「再家 → 在家」），由 AI 斷詞，不能用時改用詞庫；同一個詞套用 3 次以上又沒被拒絕過才直接改。修在句尾、後面沒有字的只標示。自己定義的規則：組字區出現左邊這一段就直接換成右邊，兩邊字數要一樣；寫得越長越不會誤改，例如「我再家 → 我在家」只改這個情境，寫「再 → 在」則每個「再」都改。注音只能改成同音、近音字；字根表可以改成表中有的任何字。改過的字有虛線底線，Esc 復原。")
             }
         }
         .formStyle(.grouped)
+        .onAppear { refreshLearned() }
+        // 儲存後視窗還開著時（其他項目出錯），列出改好的詞。
+        .onChange(of: model.learnedEdits.count) { _ in refreshLearned() }
+    }
+
+    /// 這個修正現在會怎麼用。
+    private func status(_ fix: LearnedFix) -> String {
+        let settings = model.settings
+        if !settings.correction.enabled || !settings.privacy.learning { return "目前不使用" }
+        if fix.rejected > 0 { return "拒絕過 \(fix.rejected) 次，只標示" }
+        return fix.autoReady && settings.correction.autoLearned ? "直接改" : "只標示"
+    }
+
+    /// 學習紀錄在輸入法的記憶體裡，向輸入法取。
+    private func refreshLearned() {
+        do {
+            let fixes = try remoteLearnedFixes(configPath: hiimeConfigPath)
+            learned = fixes ?? []
+            learnedNote = fixes == nil ? "HiIme 輸入法沒有在執行，切換到 HiIme 打一個字後重新打開這一頁，就會列出學到的修正。" : ""
+        } catch {
+            learned = []
+            learnedNote = errorMessage(error)
+        }
+    }
+
+    private func remove(_ fix: LearnedFix) {
+        do {
+            try remoteRemoveLearnedFix(configPath: hiimeConfigPath, from: fix.from, to: fix.to)
+            model.learnedEdits[fix] = nil
+            refreshLearned()
+        } catch {
+            showAlert(errorMessage(error))
+        }
+    }
+}
+
+/// 一個學到的常修正錯字：詞組、次數與目前的用法。`edit` 不是 `nil` 時正在編輯，內容是「錯的→對的」。
+private struct LearnedRow: View {
+    let fix: LearnedFix
+    let status: String
+    @Binding var edit: String?
+    let remove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                if let line = edit {
+                    RuleFields(line: Binding(get: { line }, set: { edit = $0 }))
+                } else {
+                    Text(fix.from)
+                    Image(systemName: "arrow.right").foregroundColor(.secondary)
+                    Text(fix.to)
+                }
+                Text("學到的").font(.caption).foregroundColor(.secondary)
+                Spacer()
+                Text("套用 \(fix.accepted) 次・\(status)").font(.caption).foregroundColor(.secondary)
+                Button {
+                    edit = edit == nil ? "\(fix.from)→\(fix.to)" : nil
+                } label: {
+                    Image(systemName: edit == nil ? "pencil" : "arrow.uturn.backward").foregroundColor(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(edit == nil ? "修改這個詞" : "不改了")
+                RemoveButton(action: remove)
+            }
+            if let line = edit, let error = checkLearnedFix(from: splitRule(line).0, to: splitRule(line).1) {
+                Text(error).font(.caption).foregroundColor(.red)
+            }
+        }
+    }
+}
+
+/// 規則字串「錯的→對的」的左右兩個欄位。
+private struct RuleFields: View {
+    @Binding var line: String
+
+    var body: some View {
+        let from = Binding(get: { splitRule(line).0 }, set: { line = compose($0, splitRule(line).1) })
+        let to = Binding(get: { splitRule(line).1 }, set: { line = compose(splitRule(line).0, $0) })
+        TextField("錯的", text: from, prompt: Text("錯的，例如：我再家"))
+            .textFieldStyle(.roundedBorder)
+            .labelsHidden()
+            .multilineTextAlignment(.leading)
+        Image(systemName: "arrow.right").foregroundColor(.secondary)
+        TextField("對的", text: to, prompt: Text("對的，例如：我在家"))
+            .textFieldStyle(.roundedBorder)
+            .labelsHidden()
+            .multilineTextAlignment(.leading)
+    }
+
+    /// 兩邊都空時存成空字串（儲存時略過），否則存成「錯的→對的」。
+    private func compose(_ from: String, _ to: String) -> String {
+        from.isEmpty && to.isEmpty ? "" : "\(from)→\(to)"
     }
 }
 
@@ -565,20 +680,10 @@ private struct RuleRow: View {
 
     var body: some View {
         let parts = splitRule(line)
-        let from = Binding(get: { splitRule(line).0 }, set: { line = compose($0, splitRule(line).1) })
-        let to = Binding(get: { splitRule(line).1 }, set: { line = compose(splitRule(line).0, $0) })
         let error = line.trimmingCharacters(in: .whitespaces).isEmpty ? nil : checkAutoRules(lines: [line]).first
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                TextField("錯的", text: from, prompt: Text("錯的，例如：我再家"))
-                    .textFieldStyle(.roundedBorder)
-                    .labelsHidden()
-                    .multilineTextAlignment(.leading)
-                Image(systemName: "arrow.right").foregroundColor(.secondary)
-                TextField("對的", text: to, prompt: Text("對的，例如：我在家"))
-                    .textFieldStyle(.roundedBorder)
-                    .labelsHidden()
-                    .multilineTextAlignment(.leading)
+                RuleFields(line: $line)
                 RemoveButton(action: remove)
             }
             if let error, !(parts.0.isEmpty || parts.1.isEmpty) {
@@ -587,11 +692,6 @@ private struct RuleRow: View {
                     .foregroundColor(.red)
             }
         }
-    }
-
-    /// 兩邊都空時存成空字串（儲存時略過），否則存成「錯的→對的」。
-    private func compose(_ from: String, _ to: String) -> String {
-        from.isEmpty && to.isEmpty ? "" : "\(from)→\(to)"
     }
 }
 

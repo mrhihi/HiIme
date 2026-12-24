@@ -7,7 +7,8 @@ use std::sync::{Arc, OnceLock};
 
 use super::{
     AiError, AiProvider, BoxFuture, CORRECTION_TEMPERATURE, CompletionRequest, CorrectionRequest,
-    correction_prompt, parse_candidates, parse_fixes, system_prompt, user_prompt,
+    correction_prompt, parse_candidates, parse_fixes, parse_segments, segment_prompt,
+    system_prompt, user_prompt,
 };
 use crate::config::AiProfile;
 use crate::engine::Fix;
@@ -79,6 +80,17 @@ impl AiProvider for Apple {
             self.max_tokens,
         );
         Box::pin(async move { Ok(parse_fixes(&response.await?, &req.composed, &req.slots)) })
+    }
+
+    fn segment(&self, sentence: String) -> BoxFuture<Result<Vec<String>, AiError>> {
+        let (instructions, prompt) = segment_prompt(&sentence);
+        let response = self.model.respond(
+            instructions,
+            prompt,
+            CORRECTION_TEMPERATURE,
+            self.max_tokens,
+        );
+        Box::pin(async move { parse_segments(&response.await?, &sentence) })
     }
 }
 

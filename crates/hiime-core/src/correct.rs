@@ -16,12 +16,15 @@
 //!   修正中高出最多的，留作另一個選擇（[`Choice::alt`]）。只看詞語分數分不出該修哪個字
 //!   （「你知到」是「到→道」、「知到世界的盡頭」是「知→直」），交給使用者選。
 //! - 只看詞語分數判斷不了的錯字（例如「我再家裡」：「我再｜家裡」和「我｜在｜家裡」分數差不多）
-//!   留給 AI 判斷；但使用者自己常修正的錯字（[`FixHabits`]，例如常把「在」打成「再」），在記過的
-//!   情境中（換字處的前一字和後一字都和某次修正時相同）門檻放寬到 [`LEARNED_MIN_GAIN`]：換了不會明顯
-//!   更不通順就提示，和其他候選接近時也不放棄。情境不同時照一般門檻：只看詞語分數，常用字（在、的）
-//!   換進去分數常常反而變高，不看情境放寬會亂標（「再見了朋友」「做得很好」）；只看一邊也會亂標
-//!   （學了「我再家→我在家」後每個「我再…」都標）。
-//! - 自動改字（[`auto_fixes`]）：使用者定義的規則（[`AutoRule`]），以及可選的、情境吻合又套用夠多次的
+//!   留給 AI 判斷；但使用者自己常修正的錯字（[`FixHabits`]，記成詞組，例如「再家→在家」），句子中出現
+//!   那個詞組時門檻放寬到 [`LEARNED_MIN_GAIN`]：換了不會明顯更不通順就提示，和其他候選接近時也不放棄。
+//!   其他地方照一般門檻：只看詞語分數，常用字（在、的）換進去分數常常反而變高，一律放寬會亂標
+//!   （「再見了朋友」「做得很好」）。
+//! - 詞組怎麼取（[`fix_phrase`]）：依斷詞結果取改到的那個詞；它只有一個字，或換回錯字後也是個詞
+//!   （「哪邊」「那邊」）時，連同前後各一個詞一起取，才看得出該用哪個。斷詞由 AI 做
+//!   （[`crate::ai::segment_prompt`]），不能用時改用詞庫（[`split_words`]）。比對時詞組的頭尾
+//!   不能切穿句子裡的詞，除非改完明顯更通順（[`Habit::covers`]）。
+//! - 自動改字（[`auto_fixes`]）：使用者定義的規則（[`AutoRule`]），以及可選的、套用夠多次的
 //!   常修正錯字，不用按 Tab 就直接改。
 //!
 //! 每次組好的句子改變時在按鍵路徑上同步執行，只看組字區，查詢都是雜湊表。
@@ -47,9 +50,13 @@ pub const MIN_GAIN: f64 = 1.0;
 pub const NEAR_EXTRA: f64 = 0.5;
 /// 第一名和第二名候選的差距不到這個值就不修正。
 pub const TIE_GAP: f64 = 0.2;
-/// 常修正的錯字（[`FixHabits`]）在記過的情境中（前一字與後一字都相同）放寬的門檻：
-/// 換了之後不會明顯更不通順就提示（容許稍微變差）。
+/// 句子中出現常修正的詞組（[`FixHabits`]）時放寬的門檻：
+/// 換了不會明顯更不通順就提示。
 pub const LEARNED_MIN_GAIN: f64 = -0.5;
+
+/// 常修正的詞組切穿句子裡的詞時，換了要高出這麼多才算（見 [`Habit::covers`]）。用詞庫組出的句子實測：
+/// 打錯的句子漏改從 11.8% 降到 7.8%，沒錯的句子約 0.9% 被動到。
+const CUT_MIN_GAIN: f64 = 1.5;
 
 /// 兩個等長字詞只差一個字、而且兩邊都是漢字時，回傳那個字的位置與那一對字（原字, 新字）。
 /// 常修正的錯字以字為單位記錄與比對：注音的修正與改選是詞或整句，從中取出改掉的那個字。
@@ -73,80 +80,182 @@ pub fn char_pair(from: &str, to: &str) -> Option<(char, char)> {
     char_change(from, to).map(|(_, a, b)| (a, b))
 }
 
-/// 一個生效的常修正錯字：改成的字、記過的情境（改的時候的前一字、後一字），以及次數。
+/// 一個常修正的錯字，記成詞組：`from` 與 `to` 等長、只差一個字，例如「再家→在家」。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Habit {
-    pub to: char,
-    pub contexts: Vec<(Option<char>, Option<char>)>,
+    pub from: String,
+    pub to: String,
     pub accepted: u32,
     pub rejected: u32,
+    /// 只標示、不自動改：學的時候改的字後面沒有字，還沒打完的句子也會符合（「明天在→明天再」會誤改
+    /// 正要打的「明天在家」）。
+    pub mark_only: bool,
     /// 能否附給雲端 profile：只要有一次在不可用雲端的 App 中記錄就是 `false`。
     pub cloud_ok: bool,
+}
+
+impl Habit {
+    /// 套用至少 [`AUTO_MIN_ACCEPTS`] 次且沒被拒絕過：可以自動改。
+    pub fn is_proven(&self) -> bool {
+        self.accepted >= AUTO_MIN_ACCEPTS && self.rejected == 0 && !self.mark_only
+    }
+
+    /// 句子 `chars` 第 `at` 個字換成 `to`，是否正是這個詞組的修正：詞組的其他字也要相同，而且
+    /// 詞組的頭尾沒有切穿句子裡的詞（「以經→已經」不能動到「所以經常」）。錯字本身會打亂斷詞
+    /// （「我以經常常去」切成「以/經常」），所以切穿時再看改完是否明顯更通順（[`CUT_MIN_GAIN`]）。
+    pub fn covers(&self, chars: &[char], at: usize, to: char, phrases: &PhraseSet) -> bool {
+        let Some((i, a, b)) = char_change(&self.from, &self.to) else {
+            return false;
+        };
+        if b != to || at < i || chars.get(at) != Some(&a) {
+            return false;
+        }
+        let start = at - i;
+        let from: Vec<char> = self.from.chars().collect();
+        if !chars[start..].starts_with(&from) {
+            return false;
+        }
+        let end = start + from.len();
+        if word_range(chars, start, end, phrases) == (start, end) {
+            return true;
+        }
+        let total = |chars: &[char]| best_segmentation(chars, &|w: &str| phrases.score(w)).0;
+        let mut fixed = chars.to_vec();
+        fixed[at] = to;
+        total(&fixed) - total(chars) >= CUT_MIN_GAIN
+    }
+}
+
+/// 把 `chars[start..end]` 往兩邊補到詞庫斷詞的詞界。
+fn word_range(chars: &[char], start: usize, end: usize, phrases: &PhraseSet) -> (usize, usize) {
+    let (_, word_len) = best_segmentation(chars, &|w: &str| phrases.score(w));
+    let (mut from, mut to) = (start, end);
+    let mut i = 0;
+    while i < chars.len() {
+        let next = i + word_len[i];
+        if i < start && start < next {
+            from = i;
+        }
+        if i < end && end < next {
+            to = next;
+        }
+        i = next;
+    }
+    (from, to)
 }
 
 /// 學到的常修正錯字要自動改（[`crate::config::Correction::auto_learned`]）時，至少要套用幾次、
 /// 而且從沒被拒絕過。
 pub const AUTO_MIN_ACCEPTS: u32 = 3;
 
-/// 已生效的常修正錯字：原字 → 常被改成的字與情境（由學習紀錄依次數決定哪些生效）。
+/// 已生效的常修正錯字，依原字分組（由學習紀錄依次數決定哪些生效）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FixHabits(HashMap<char, Vec<Habit>>);
 
 impl FixHabits {
-    /// 加入（或換掉同一對的）`from → habit.to`。
-    pub fn insert(&mut self, from: char, habit: Habit) {
-        let habits = self.0.entry(from).or_default();
-        habits.retain(|h| h.to != habit.to);
-        habits.push(habit);
+    pub fn insert(&mut self, habit: Habit) {
+        if let Some((_, from, _)) = char_change(&habit.from, &habit.to) {
+            self.0.entry(from).or_default().push(habit);
+        }
     }
 
-    fn habit(&self, from: char, to: char) -> Option<&Habit> {
-        self.0.get(&from)?.iter().find(|h| h.to == to)
+    fn of(&self, from: char) -> impl Iterator<Item = &Habit> {
+        self.0.get(&from).into_iter().flatten()
     }
 
-    /// `from` 換成 `to` 是否正是一個生效的常修正錯字（只差一個字，見 [`char_change`]），不看情境。
+    /// `from` 換成 `to` 改的那對字是否常修正（只差一個字，見 [`char_change`]），不看前後文。
     pub fn is_active(&self, from: &str, to: &str) -> bool {
-        char_pair(from, to).is_some_and(|(a, b)| self.habit(a, b).is_some())
+        char_pair(from, to).is_some_and(|(a, b)| self.targets(a).contains(&b))
     }
 
-    /// 生效的 `from → to`，而且換字處的前一字與後一字都和某次記過的情境相同（句首句尾以外至少一邊有字）。
-    /// 只看一邊會亂標：學了「我再家→我在家」後，每個「我再…」都會被標。
-    pub fn fits(&self, from: char, to: char, before: Option<char>, after: Option<char>) -> bool {
-        (before.is_some() || after.is_some())
-            && self
-                .habit(from, to)
-                .is_some_and(|h| h.contexts.contains(&(before, after)))
+    /// 句子 `chars` 第 `at` 個字換成 `to`，是否符合某個常修正的詞組。
+    pub fn fits(&self, chars: &[char], at: usize, to: char, phrases: &PhraseSet) -> bool {
+        self.of(chars[at]).any(|h| h.covers(chars, at, to, phrases))
     }
 
-    /// 情境吻合（見 [`FixHabits::fits`]）、套用至少 [`AUTO_MIN_ACCEPTS`] 次且沒被拒絕過：可以自動改。
-    pub fn auto_ok(&self, from: char, to: char, before: Option<char>, after: Option<char>) -> bool {
-        self.fits(from, to, before, after)
-            && self
-                .habit(from, to)
-                .is_some_and(|h| h.accepted >= AUTO_MIN_ACCEPTS && h.rejected == 0)
+    /// 同 [`FixHabits::fits`]，而且那個詞組夠可靠（見 [`Habit::is_proven`]）：可以自動改。
+    pub fn auto_ok(&self, chars: &[char], at: usize, to: char, phrases: &PhraseSet) -> bool {
+        self.of(chars[at])
+            .any(|h| h.is_proven() && h.covers(chars, at, to, phrases))
     }
 
     /// `from` 常被改成的字。
     pub fn targets(&self, from: char) -> Vec<char> {
-        self.0
-            .get(&from)
-            .map_or_else(Vec::new, |hs| hs.iter().map(|h| h.to).collect())
+        let mut out = Vec::new();
+        for h in self.of(from) {
+            if let Some((_, to)) = char_pair(&h.from, &h.to)
+                && !out.contains(&to)
+            {
+                out.push(to);
+            }
+        }
+        out
     }
 
-    /// 全部生效的字對與情境（AI 判斷時當作使用者的習慣），依原字排序。
-    pub fn all(&self) -> Vec<(char, &Habit)> {
-        let mut out: Vec<(char, &Habit)> = self
-            .0
-            .iter()
-            .flat_map(|(&from, hs)| hs.iter().map(move |h| (from, h)))
-            .collect();
-        out.sort_by_key(|(from, h)| (*from, h.to));
+    /// 全部生效的詞組，套用次數多的在前。
+    pub fn all(&self) -> Vec<&Habit> {
+        let mut out: Vec<&Habit> = self.0.values().flatten().collect();
+        out.sort_by(|a, b| b.accepted.cmp(&a.accepted).then(a.from.cmp(&b.from)));
         out
     }
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+}
+
+/// 用詞庫斷詞（分數總和最高的切法，見 [`best_segmentation`]），AI 不能用時的替代。
+pub fn split_words(sentence: &str, phrases: &PhraseSet) -> Vec<String> {
+    let chars: Vec<char> = sentence.chars().collect();
+    let (_, word_len) = best_segmentation(&chars, &|w: &str| phrases.score(w));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        out.push(chars[i..i + word_len[i]].iter().collect());
+        i += word_len[i];
+    }
+    out
+}
+
+/// 從改好的句子 `words`（已斷詞）取出要記住的詞組（規則見模組說明）：第 `at` 個字原本打成 `wrong`。
+/// 前後的標點、英數不取；只有一個字又沒有前後文時看不出該怎麼用，回傳 `None`。次數由呼叫端填。
+pub fn fix_phrase(words: &[String], at: usize, wrong: char, phrases: &PhraseSet) -> Option<Habit> {
+    let mut start = 0;
+    let i = words.iter().position(|w| {
+        let end = start + w.chars().count();
+        let found = at < end;
+        if !found {
+            start = end;
+        }
+        found
+    })?;
+    let word = &words[i];
+    let single = word.chars().count() == 1;
+    let right: Vec<char> = words.concat().chars().collect();
+    let mut typed = right.clone();
+    typed[at] = wrong;
+    let mut end = start + word.chars().count();
+    let wrong_word: String = typed[start..end].iter().collect();
+    let mut mark_only = false;
+    if single || phrases.contains(&wrong_word) {
+        let han = |w: &&String| w.chars().all(|c| !c.is_ascii() && c.is_alphabetic());
+        let before = i.checked_sub(1).and_then(|k| words.get(k)).filter(han);
+        let after = words.get(i + 1).filter(han);
+        if single && before.is_none() && after.is_none() {
+            return None;
+        }
+        start -= before.map_or(0, |w| w.chars().count());
+        end += after.map_or(0, |w| w.chars().count());
+        mark_only = after.is_none();
+    }
+    // AI 和詞庫的切法不同時（「寄/出」與「寄出」）補到詞庫的詞界，之後比對時才對得上。
+    let (start, end) = word_range(&typed, start, end, phrases);
+    Some(Habit {
+        from: typed[start..end].iter().collect(),
+        to: right[start..end].iter().collect(),
+        mark_only,
+        ..Default::default()
+    })
 }
 
 /// 使用者自己定義的自動改字規則：組字區出現 `from` 這一段就換成 `to`（等長，見 [`AutoRule::parse`]）。
@@ -194,7 +303,7 @@ pub fn parse_auto_rules(lines: &[String]) -> Vec<AutoRule> {
         .collect()
 }
 
-/// 要自動改的字：使用者定義的規則，以及（`learned` 時）情境吻合、套用夠多次的常修正錯字
+/// 要自動改的字：使用者定義的規則，以及（`learned` 時）句子中出現、套用夠多次的常修正詞組
 /// （[`FixHabits::auto_ok`]）。每個改法都要能用該位置的候選做到（字根表可以換成表中有碼的字；
 /// 注音只能換成同音、近音詞），做不到的整條規則略過。依位置排序，不重疊。
 pub fn auto_fixes(
@@ -202,6 +311,7 @@ pub fn auto_fixes(
     slots: &[FixSlot],
     rules: &[AutoRule],
     habits: &FixHabits,
+    phrases: &PhraseSet,
     learned: bool,
 ) -> Vec<Fix> {
     let chars: Vec<char> = composed.chars().collect();
@@ -267,8 +377,7 @@ pub fn auto_fixes(
             let found = slot.alts.iter().find(|alt| {
                 char_change(&slot.text, &alt.text).is_some_and(|(i, a, b)| {
                     let at = slot.start + i;
-                    let before = at.checked_sub(1).map(|j| chars[j]);
-                    habits.auto_ok(a, b, before, chars.get(at + 1).copied())
+                    chars.get(at) == Some(&a) && habits.auto_ok(&chars, at, b, phrases)
                 })
             });
             if let Some(alt) = found {
@@ -371,7 +480,7 @@ pub fn local_fixes(
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| {
-                best_alt(&chars, slot, &score, habits).map(|(g, to)| (i, g, to))
+                best_alt(&chars, slot, &score, habits, phrases).map(|(g, to)| (i, g, to))
             })
             .collect();
         let Some(&(i, _, to)) = ranked.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
@@ -384,7 +493,9 @@ pub fn local_fixes(
         let displaced: Vec<(usize, f64, &str)> = ranked
             .iter()
             .copied()
-            .filter(|&(j, _, _)| j != i && best_alt(&chars, open[j], &score, habits).is_none())
+            .filter(|&(j, _, _)| {
+                j != i && best_alt(&chars, open[j], &score, habits, phrases).is_none()
+            })
             .collect();
         let alt = displaced
             .iter()
@@ -409,6 +520,7 @@ fn best_alt<'a>(
     slot: &'a FixSlot,
     score: &impl Fn(&str) -> Option<f64>,
     habits: &FixHabits,
+    phrases: &PhraseSet,
 ) -> Option<(f64, &'a str)> {
     let len = slot.text.chars().count();
     let end = slot.start + len;
@@ -438,12 +550,10 @@ fn best_alt<'a>(
                 .enumerate()
                 .filter(|(_, (a, b))| a != b)
                 .all(|(i, _)| word_len[left.len() + i] >= 2);
-            // 常修正的錯字在記過的情境中才放寬：看換字處的前一字、後一字（可能在詞內或詞外）。
+            // 常修正的錯字要整個詞組都符合才放寬。
             let habit = char_change(&slot.text, &alt.text).is_some_and(|(i, a, b)| {
                 let at = slot.start + i;
-                let before = at.checked_sub(1).map(|j| chars[j]);
-                let after = chars.get(at + 1).copied();
-                habits.fits(a, b, before, after)
+                chars.get(at) == Some(&a) && habits.fits(chars, at, b, phrases)
             });
             let need = if habit {
                 LEARNED_MIN_GAIN
@@ -717,30 +827,65 @@ mod tests {
         assert_eq!(char_change("我再家", "我在家"), Some((1, '再', '在')));
     }
 
-    /// (原字, 改成的字, 前一字, 後一字)，套用 2 次。
-    fn habits(pairs: &[(char, char, Option<char>, Option<char>)]) -> FixHabits {
-        counted(pairs, 2, 0)
+    /// 詞組 `from` → `to`，套用 2 次。
+    fn habits(from: &str, to: &str) -> FixHabits {
+        counted(from, to, 2, 0)
     }
 
-    fn counted(
-        pairs: &[(char, char, Option<char>, Option<char>)],
-        accepted: u32,
-        rejected: u32,
-    ) -> FixHabits {
+    fn counted(from: &str, to: &str, accepted: u32, rejected: u32) -> FixHabits {
         let mut h = FixHabits::default();
-        for &(a, b, before, after) in pairs {
-            h.insert(
-                a,
-                Habit {
-                    to: b,
-                    contexts: vec![(before, after)],
-                    accepted,
-                    rejected,
-                    cloud_ok: true,
-                },
-            );
-        }
+        h.insert(Habit {
+            from: from.into(),
+            to: to.into(),
+            accepted,
+            rejected,
+            mark_only: false,
+            cloud_ok: true,
+        });
         h
+    }
+
+    fn words(text: &str) -> Vec<String> {
+        text.split('/').map(String::from).collect()
+    }
+
+    #[test]
+    fn fix_phrase_follows_word_boundaries() {
+        let p = scored(&[("哪邊", -5.0), ("那邊", -5.0)]);
+        let got = |text: &str, at: usize, wrong: char| {
+            fix_phrase(&words(text), at, wrong, &p).map(|h| (h.from, h.to, h.mark_only))
+        };
+        let want = |from: &str, to: &str, mark_only| Some((from.into(), to.into(), mark_only));
+        // 兩字以上的詞：只記那個詞。
+        assert_eq!(
+            got("我/明天/在家/工作", 3, '再'),
+            want("再家", "在家", false)
+        );
+        assert_eq!(got("我/已經/收到/信", 1, '以'), want("以經", "已經", false));
+        // 單字詞：連同前後的詞。
+        assert_eq!(
+            got("這個/下次/再/說/吧", 4, '在'),
+            want("下次在說", "下次再說", false)
+        );
+        // 換回錯字也是個詞：同樣要看前後。
+        assert_eq!(
+            got("客戶/那邊/有/問題", 2, '哪'),
+            want("客戶哪邊有", "客戶那邊有", false)
+        );
+        // 後面沒有字：只標示。標點、英數不算前後文。
+        assert_eq!(
+            got("那/就/明天/再/，", 4, '在'),
+            want("明天在", "明天再", true)
+        );
+        assert_eq!(got("再", 0, '在'), None);
+        assert_eq!(got("，/再/A", 1, '在'), None);
+    }
+
+    #[test]
+    fn split_words_uses_the_dictionary() {
+        let p = scored(&[("明天", -4.0), ("在家", -4.0), ("我", -3.0)]);
+        assert_eq!(split_words("我明天在家", &p), ["我", "明天", "在家"]);
+        assert!(split_words("", &p).is_empty());
     }
 
     #[test]
@@ -754,7 +899,7 @@ mod tests {
             &slots,
             &p,
             &PhraseSet::default(),
-            &habits(&[('再', '在', Some('我'), Some('家'))]),
+            &habits("我再家", "我在家"),
         );
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].fix.to, "在");
@@ -764,13 +909,13 @@ mod tests {
             &slots,
             &p,
             &PhraseSet::default(),
-            &habits(&[('在', '再', Some('我'), Some('家'))]),
+            &habits("我在家", "我再家"),
         );
         assert!(got.is_empty());
     }
 
     #[test]
-    fn habits_need_a_matching_neighbor() {
+    fn habits_need_the_whole_phrase() {
         let p = scored(&[
             ("我", -3.0),
             ("再", -3.0),
@@ -779,40 +924,20 @@ mod tests {
             ("他", -3.0),
         ]);
         let slots = [slot(1, "再", &[("在", SOUND)])];
-        let learned = |before, after| habits(&[('再', '在', before, after)]);
-        let got = |h: &FixHabits, text: &str| {
-            local_fixes(text, &slots, &p, &PhraseSet::default(), h).len()
+        let got = |from: &str, to: &str| {
+            let h = habits(from, to);
+            local_fixes("我再家", &slots, &p, &PhraseSet::default(), &h).len()
         };
-        assert_eq!(
-            got(&learned(Some('他'), Some('說')), "我再家"),
-            0,
-            "情境不同照一般門檻"
-        );
-        assert_eq!(
-            got(&learned(Some('我'), Some('說')), "我再家"),
-            0,
-            "只有前一字相同不算"
-        );
-        assert_eq!(
-            got(&learned(Some('他'), Some('家')), "我再家"),
-            0,
-            "只有後一字相同不算"
-        );
-        assert_eq!(
-            got(&learned(Some('我'), Some('家')), "我再家"),
-            1,
-            "前後字都相同"
-        );
-        assert_eq!(
-            got(&learned(None, None), "我再家"),
-            0,
-            "沒有情境（句首句尾）不算"
-        );
+        assert_eq!(got("我再家", "我在家"), 1);
+        assert_eq!(got("再家", "在家"), 1);
+        assert_eq!(got("他再家", "他在家"), 0, "前面不同");
+        assert_eq!(got("我再說", "我在說"), 0, "後面不同");
+        assert_eq!(got("再家裡", "在家裡"), 0, "句子比詞組短");
     }
 
     #[test]
     fn habits_do_not_fix_what_reads_clearly_worse() {
-        // 「再說」是詞：換成「在」明顯更不通順，即使在記過的情境中常修正也不提示。
+        // 「再說」是詞：換成「在」明顯更不通順，即使常修正也不提示。
         let p = scored(&[("再說", -3.0), ("再", -3.0), ("在", -3.0), ("說", -3.0)]);
         let slots = [slot(0, "再", &[("在", SOUND)])];
         let got = local_fixes(
@@ -820,7 +945,7 @@ mod tests {
             &slots,
             &p,
             &PhraseSet::default(),
-            &habits(&[('再', '在', None, Some('說'))]),
+            &habits("再說", "在說"),
         );
         assert!(got.is_empty());
     }
@@ -836,7 +961,7 @@ mod tests {
             &slots,
             &p,
             &PhraseSet::default(),
-            &habits(&[('木', '東', Some('日'), None)]),
+            &habits("日木", "日東"),
         );
         assert_eq!(got[0].fix.to, "東");
         // 注音的位置是詞：詞裡只差一個字、而且那對字是常修正的錯字才算。
@@ -848,7 +973,7 @@ mod tests {
             &slots,
             &p,
             &PhraseSet::default(),
-            &habits(&[('想', '相', None, Some('信'))]),
+            &habits("想信", "相信"),
         );
         assert_eq!(got[0].fix.to, "相信");
     }
@@ -873,30 +998,61 @@ mod tests {
             slot(1, "再", &[("在", SOUND)]),
             slot(3, "的", &[("地", SOUND)]), // 候選裡沒有「得」：做不到就略過
         ];
-        let got = auto_fixes("我再家的", &slots, &rules, &FixHabits::default(), false);
+        let got = auto_fixes(
+            "我再家的",
+            &slots,
+            &rules,
+            &FixHabits::default(),
+            &PhraseSet::default(),
+            false,
+        );
         let got: Vec<(usize, &str)> = got.iter().map(|f| (f.start, f.to.as_str())).collect();
         assert_eq!(got, [(1, "在")]);
         // 規則的前後字不吻合就不改。
-        assert!(auto_fixes("他再家", &slots, &rules, &FixHabits::default(), false).is_empty());
+        assert!(
+            auto_fixes(
+                "他再家",
+                &slots,
+                &rules,
+                &FixHabits::default(),
+                &PhraseSet::default(),
+                false
+            )
+            .is_empty()
+        );
         // 注音的位置是詞：詞裡落在規則範圍內的字換掉，其他不動。
         let rules = parse_auto_rules(&["想信→相信".into()]);
         let slots = [slot(0, "想信", &[("相信", NEAR)])];
-        let got = auto_fixes("想信你", &slots, &rules, &FixHabits::default(), false);
+        let got = auto_fixes(
+            "想信你",
+            &slots,
+            &rules,
+            &FixHabits::default(),
+            &PhraseSet::default(),
+            false,
+        );
         assert_eq!(got[0].to, "相信");
     }
 
     #[test]
     fn auto_fixes_from_habits_need_option_context_and_clean_record() {
         let slots = [slot(1, "再", &[("在", SOUND)])];
-        let ctx = [('再', '在', Some('我'), Some('家'))];
         let none: [AutoRule; 0] = [];
-        let count =
-            |h: &FixHabits, text: &str, on: bool| auto_fixes(text, &slots, &none, h, on).len();
-        assert_eq!(count(&counted(&ctx, 3, 0), "我再家", false), 0, "沒開啟");
-        assert_eq!(count(&counted(&ctx, 3, 0), "我再家", true), 1);
-        assert_eq!(count(&counted(&ctx, 3, 0), "他再家", true), 0, "情境不同");
-        assert_eq!(count(&counted(&ctx, 2, 0), "我再家", true), 0, "次數不夠");
-        assert_eq!(count(&counted(&ctx, 5, 1), "我再家", true), 0, "被拒絕過");
+        let learned = |accepted, rejected| counted("我再家", "我在家", accepted, rejected);
+        let count = |h: &FixHabits, text: &str, on: bool| {
+            auto_fixes(text, &slots, &none, h, &PhraseSet::default(), on).len()
+        };
+        assert_eq!(count(&learned(3, 0), "我再家", false), 0, "沒開啟");
+        assert_eq!(count(&learned(3, 0), "我再家", true), 1);
+        assert_eq!(count(&learned(3, 0), "他再家", true), 0, "詞組不同");
+        assert_eq!(count(&learned(2, 0), "我再家", true), 0, "次數不夠");
+        assert_eq!(count(&learned(5, 1), "我再家", true), 0, "被拒絕過");
+        let mut open = FixHabits::default();
+        open.insert(Habit {
+            mark_only: true,
+            ..learned(5, 0).all()[0].clone()
+        });
+        assert_eq!(count(&open, "我再家", true), 0, "只標示的");
     }
 
     #[test]

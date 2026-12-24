@@ -130,7 +130,7 @@ pub struct Correction {
     pub enabled: bool,
     /// 是否也用 AI 判斷；需要輸入法有綁定（可用的）AI profile，沒有時只用本機規則。
     pub use_ai: bool,
-    /// 學到的常修正錯字在情境吻合、套用夠多次又沒被拒絕過時，不用按 Tab 直接改。預設關閉。
+    /// 學到的常修正詞組套用夠多次又沒被拒絕過時，不用按 Tab 直接改。預設開啟（`enabled` 開啟時才有作用）。
     pub auto_learned: bool,
     /// 自己定義的自動改字，一行一組「錯的→對的」（兩邊等長，見 [`crate::correct::AutoRule`]）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -142,7 +142,7 @@ impl Default for Correction {
         Self {
             enabled: false,
             use_ai: true,
-            auto_learned: false,
+            auto_learned: true,
             auto_rules: Vec::new(),
         }
     }
@@ -592,7 +592,7 @@ bopomofo = "名稱 有空白"
             Correction {
                 enabled: false,
                 use_ai: true,
-                auto_learned: false,
+                auto_learned: true,
                 auto_rules: Vec::new(),
             }
         );
@@ -602,6 +602,16 @@ bopomofo = "名稱 有空白"
         assert!(!text.contains("correction"), "{text}");
         assert_eq!(c.words, Words::default());
         assert!(!text.contains("[words]"), "{text}");
+    }
+
+    /// 沒寫 `auto_learned` 時是開啟；寫明關閉的設定檔維持關閉，存檔再讀回也一樣。
+    #[test]
+    fn auto_learned_is_on_unless_turned_off() {
+        let c = Config::parse("[correction]\nenabled = true\n").unwrap();
+        assert!(c.correction.auto_learned);
+        let c = Config::parse("[correction]\nauto_learned = false\n").unwrap();
+        assert!(!c.correction.auto_learned);
+        assert_eq!(save_and_load(&c, "auto-learned-off").0, c);
     }
 
     #[test]

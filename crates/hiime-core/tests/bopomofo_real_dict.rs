@@ -129,3 +129,90 @@ fn associations_from_real_dictionary() {
         assert!(!single.contains(&fragment.to_string()), "{single:?}");
     }
 }
+
+/// 學到的詞組不動到剛好含有同樣字的正確句子，真正的錯字照樣改；學的那一句自己一定對得上。
+#[test]
+fn learned_phrases_respect_word_boundaries() {
+    use hiime_core::correct::{FixHabits, PhraseSet, auto_fixes, fix_phrase, local_fixes};
+    use hiime_core::engine::{Alt, AltKind, FixSlot};
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bpmf/mcbopomofo-data.txt");
+    let phrases = PhraseSet::from_dictionary(&Dictionary::load(&path).unwrap());
+    // (AI 斷好的句子, 原本打的字, 改成的字, 該改的句子, 不該改的句子)
+    type Case<'a> = (&'a str, char, char, &'a [&'a str], &'a [&'a str]);
+    let cases: [Case; 7] = [
+        (
+            "我/已經/收到/信/了",
+            '以',
+            '已',
+            &["他以經走了", "我以經常常去"],
+            &["所以經常這樣", "可以經過這裡"],
+        ),
+        (
+            "我/正在/開會",
+            '再',
+            '在',
+            &["他正再吃飯", "他正再說話"],
+            &["反正再說吧"],
+        ),
+        (
+            "他/在/公司/應該/很/忙",
+            '因',
+            '應',
+            &["你因該知道"],
+            &["原因該怎麼說"],
+        ),
+        (
+            "我們/明天/去/台北",
+            '門',
+            '們',
+            &["我門走吧"],
+            &["他在我門口等"],
+        ),
+        (
+            "我/明天/在家/工作",
+            '再',
+            '在',
+            &["他再家休息", "明天再家"],
+            &["他想再家教一年"],
+        ),
+        ("我們/再/開/一次/會", '在', '再', &[], &["我們在開會"]),
+        ("會議/紀錄/已/寄/出", '以', '已', &[], &[]),
+    ];
+    for (words, wrong, right, good, bad) in cases {
+        let words: Vec<String> = words.split('/').map(String::from).collect();
+        let sentence = words.concat();
+        let at = sentence.chars().position(|c| c == right).unwrap();
+        let mut habit = fix_phrase(&words, at, wrong, &phrases).unwrap();
+        println!("{} → {}", habit.from, habit.to);
+        habit.accepted = 3;
+        let mut habits = FixHabits::default();
+        habits.insert(habit);
+        let check = |text: &str| {
+            let start = text.chars().position(|c| c == wrong).unwrap();
+            let slots = [FixSlot {
+                start,
+                text: wrong.into(),
+                alts: vec![Alt {
+                    text: right.into(),
+                    kind: AltKind::Homophone,
+                }],
+            }];
+            let auto = auto_fixes(text, &slots, &[], &habits, &phrases, true).len();
+            let none = FixHabits::default();
+            let marked = |h| local_fixes(text, &slots, &phrases, &PhraseSet::default(), h);
+            (auto, marked(&habits) == marked(&none))
+        };
+        let typed: String = sentence
+            .chars()
+            .enumerate()
+            .map(|(i, c)| if i == at { wrong } else { c })
+            .collect();
+        for text in good.iter().copied().chain([typed.as_str()]) {
+            assert_eq!(check(text).0, 1, "{text}");
+        }
+        for text in bad {
+            assert_eq!(check(text), (0, true), "{text}");
+        }
+    }
+}

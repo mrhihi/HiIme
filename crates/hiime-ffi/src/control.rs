@@ -21,8 +21,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    HiImeError, LearningStats, ProfileSettings, ProfileTest, clear_learning, learning_stats,
-    test_profile,
+    HiImeError, LearnedFix, LearningStats, ProfileSettings, ProfileTest, clear_learning,
+    edit_learned_fix, learned_fixes, learning_stats, remove_learned_fix, test_profile,
 };
 
 /// 一般請求等回應的上限；測試 profile 另計（見 [`TEST_TIMEOUT`]）。
@@ -51,8 +51,24 @@ enum Request {
     Reload,
     ClearLearning,
     LearningStats,
-    SaveApiKey { service: String, key: String },
-    TestProfile { profile: ProfileSettings },
+    LearnedFixes,
+    RemoveLearnedFix {
+        from: String,
+        to: String,
+    },
+    EditLearnedFix {
+        from: String,
+        to: String,
+        new_from: String,
+        new_to: String,
+    },
+    SaveApiKey {
+        service: String,
+        key: String,
+    },
+    TestProfile {
+        profile: ProfileSettings,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -61,6 +77,7 @@ enum Reply {
     Done,
     Reloaded(Option<String>),
     Stats(LearningStats),
+    Fixes(Vec<LearnedFix>),
     Test(ProfileTest),
     Error(String),
 }
@@ -133,6 +150,22 @@ fn handle(req: Request, config_path: &str, handler: &dyn ControlHandler) -> Repl
             Err(e) => Reply::Error(e.to_string()),
         },
         Request::LearningStats => Reply::Stats(learning_stats(config_path.to_string())),
+        Request::LearnedFixes => Reply::Fixes(learned_fixes(config_path.to_string())),
+        Request::RemoveLearnedFix { from, to } => {
+            match remove_learned_fix(config_path.to_string(), from, to) {
+                Ok(()) => Reply::Done,
+                Err(e) => Reply::Error(e.to_string()),
+            }
+        }
+        Request::EditLearnedFix {
+            from,
+            to,
+            new_from,
+            new_to,
+        } => match edit_learned_fix(config_path.to_string(), from, to, new_from, new_to) {
+            Ok(()) => Reply::Done,
+            Err(e) => Reply::Error(e.to_string()),
+        },
         Request::SaveApiKey { service, key } => {
             if !service.starts_with(KEY_SERVICE_PREFIX) {
                 return Reply::Error(format!("不接受的 Keychain 服務名稱：{service}"));
@@ -216,6 +249,56 @@ pub fn remote_learning_stats(config_path: String) -> Result<Option<LearningStats
     match send(&config_path, &Request::LearningStats, TIMEOUT)? {
         None => Ok(None),
         Some(Reply::Stats(s)) => Ok(Some(s)),
+        Some(_) => Err(unexpected()),
+    }
+}
+
+/// 向輸入法取學到的常修正錯字；輸入法沒在執行時回傳 `None`。
+#[uniffi::export]
+pub fn remote_learned_fixes(config_path: String) -> Result<Option<Vec<LearnedFix>>, HiImeError> {
+    match send(&config_path, &Request::LearnedFixes, TIMEOUT)? {
+        None => Ok(None),
+        Some(Reply::Fixes(f)) => Ok(Some(f)),
+        Some(_) => Err(unexpected()),
+    }
+}
+
+/// 請輸入法刪掉一個學到的常修正錯字，立即生效。
+#[uniffi::export]
+pub fn remote_remove_learned_fix(
+    config_path: String,
+    from: String,
+    to: String,
+) -> Result<(), HiImeError> {
+    match send(
+        &config_path,
+        &Request::RemoveLearnedFix { from, to },
+        TIMEOUT,
+    )? {
+        None => Err(HiImeError::Settings(NOT_RUNNING.into())),
+        Some(Reply::Done) => Ok(()),
+        Some(_) => Err(unexpected()),
+    }
+}
+
+/// 請輸入法改寫一個學到的詞組，立即生效。
+#[uniffi::export]
+pub fn remote_edit_learned_fix(
+    config_path: String,
+    from: String,
+    to: String,
+    new_from: String,
+    new_to: String,
+) -> Result<(), HiImeError> {
+    let request = Request::EditLearnedFix {
+        from,
+        to,
+        new_from,
+        new_to,
+    };
+    match send(&config_path, &request, TIMEOUT)? {
+        None => Err(HiImeError::Settings(NOT_RUNNING.into())),
+        Some(Reply::Done) => Ok(()),
         Some(_) => Err(unexpected()),
     }
 }
@@ -305,6 +388,38 @@ mod tests {
         assert!(bad.is_err(), "只接受 HiIme 開頭的服務名稱");
         remote_clear_learning(config.clone()).unwrap();
         assert!(remote_learning_stats(config.clone()).unwrap().is_some());
+        // 其他測試共用同一份學習紀錄（可能同時清除），用少見的字、記完馬上讀。
+        let phrase = hiime_core::correct::Habit {
+            from: "甲鑫丙".into(),
+            to: "甲焱丙".into(),
+            ..Default::default()
+        };
+        let list = || remote_learned_fixes(config.clone()).unwrap().unwrap();
+        let edit = |to: &str| {
+            let (from, old) = (phrase.from.clone(), phrase.to.clone());
+            remote_edit_learned_fix(config.clone(), from, old, " 乙鑫丙".into(), to.into())
+        };
+        assert!(edit("乙焱").unwrap_err().to_string().contains("字數"));
+        let edited = (0..20).find_map(|_| {
+            {
+                let store = crate::learn_store(&config);
+                let mut store = store.lock().unwrap();
+                for _ in 0..3 {
+                    store.record_fix(&phrase, true, 4_000_000_000);
+                }
+            }
+            let before = list().into_iter().find(|f| f.from == phrase.from)?;
+            edit("乙焱丙 ").unwrap();
+            let all = list();
+            assert!(all.iter().all(|f| f.from != phrase.from));
+            Some((before, all.into_iter().find(|f| f.from == "乙鑫丙")?))
+        });
+        let (before, fix) = edited.expect("列出學到的修正與改寫後的");
+        assert_eq!((before.to.as_str(), before.rejected), ("甲焱丙", 0));
+        assert!(before.auto_ready && fix.auto_ready, "次數保留");
+        remote_remove_learned_fix(config.clone(), fix.from.clone(), fix.to.clone()).unwrap();
+        let left = remote_learned_fixes(config.clone()).unwrap().unwrap();
+        assert!(left.iter().all(|f| f.from != fix.from));
         assert_eq!(
             *fake.calls.lock().unwrap(),
             ["reload", "key HiIme Claude sk-1", "cleared"]
@@ -317,6 +432,7 @@ mod tests {
         let config = temp_config("absent");
         assert_eq!(remote_reload(config.clone()).unwrap(), None, "不需要套用");
         assert_eq!(remote_learning_stats(config.clone()).unwrap(), None);
+        assert_eq!(remote_learned_fixes(config.clone()).unwrap(), None);
         let err = remote_save_api_key(config.clone(), "HiIme X".into(), "k".into()).unwrap_err();
         assert!(err.to_string().contains("沒有在執行"), "{err}");
         // 清除學習紀錄改成刪檔。
