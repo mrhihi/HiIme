@@ -67,7 +67,7 @@ Sidebar pages:
 
 - **字根表 (Tables)**: the list of `.cin` tables. Import (shows how many entries loaded, or the error), rename, remove, and toggle "整段組字" (compose a whole phrase, send with Enter). Also shows the config file location.
 - **錯字修正 (Typo correction)**: mark likely typos, also ask AI, auto-correct learned typos, and your own auto-correct rules (one rule per row, wrong text on the left and correct text on the right; a malformed rule shows the reason below its row).
-- **詞語 (Words)**: built-in words (listed company short names from TWSE/TPEx and Taiwanese terms from OpenCC; they only appear as Bopomofo candidates and never change the default composition) and your own word file (`words.txt` next to the config file, one word per line, `#` for comments, an optional reading such as `台泥 ㄊㄞˊ-ㄋㄧˊ`). Import a text file, reveal the file in Finder, or reload after editing it. Mainland terms and words with simplified characters are skipped, with the reasons shown. Your words also take part in Bopomofo composition. Both kinds are known words for typo correction and appear in the related-word list; the word files are used only on this Mac and are never sent to AI.
+- **詞語 (Words)**: built-in words (listed company short names from TWSE/TPEx and Taiwanese terms from OpenCC; they only appear as Bopomofo candidates and do not change the default composition until you pick one often, see "Learning" below) and your own word file (`words.txt` next to the config file, one word per line, `#` for comments, an optional reading such as `台泥 ㄊㄞˊ-ㄋㄧˊ`). Import a text file, reveal the file in Finder, or reload after editing it. Mainland terms and words with simplified characters are skipped, with the reasons shown. Your words also take part in Bopomofo composition. Both kinds are known words for typo correction and appear in the related-word list; the word files are used only on this Mac and are never sent to AI.
 - **AI Profile**: add or remove AI profiles (Ollama, Claude, Apple's on-device model). "AI 補充數" (AI words) is the most words AI may add to the end of the list (default 3). Each profile has a Test button that sends the sample sentence 「我們明天去」 and shows the short words AI would add after it and the time taken. It warns when that time exceeds the timeout, because such results are dropped while typing.
 - **AI 綁定 (AI bindings)**: which profile Bopomofo and the tables use. "字根表（預設）" (tables, default) applies to every table, and each table can override it. Per-app overrides take priority.
 - **隱私 (Privacy)**: how long and how much context is kept, apps whose context is never recorded, whether cloud profiles are allowed, and apps that may not use cloud profiles.
@@ -165,7 +165,13 @@ Turn it on in Preferences → 錯字修正 (off by default). Characters in the c
 
 #### Learning
 
-HiIme records the words you pick and what you type next, so the related words get closer to how you write:
+Candidates you pick often become the default. Once you have picked a character or word at least 3 times for the same code or reading, and more often than the original default, it takes over; use the original more again and it switches back. The order of the candidate list and the number keys never change.
+
+- Tables: the learned default is highlighted in the candidate window and Space picks it. If it is on another page, the end of the line shows "Space" followed by the character. Codes with the wildcard `*` are not learned, and re-picking with ↓ still picks the first candidate.
+- Bopomofo: the learned character or word is composed directly. A learned single character does not change words that contain it (learning 她 leaves 他們 as it is).
+- Only text you actually send counts. Each table is counted separately. These counts are never sent to AI, and they follow the learning switch, the retention period and "清除學習紀錄" like the rest.
+
+HiIme also records the words you pick from the related-word list and what you type next, so the related words get closer to how you write:
 
 - What is recorded:
   - a word inserted from the list (Option+number or click), even a single character; words you do not pick are not recorded;

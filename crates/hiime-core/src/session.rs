@@ -57,6 +57,12 @@
 //!   （改選成同一個字詞時句子沒變，但該位置已固定）、AI 修正合併後、按 Tab 與 Enter 時都會重新檢查。
 //! - Enter 或 Esc 處理修正時會取消進行中的 AI 修正請求。有未完成的符號或字根時，Esc 照舊先交給引擎清掉它們。
 //!
+//! 自動選字（計次規則見 [`crate::learn`]）：
+//! - 引擎送出文字後（Enter、選字就送出、帶入關聯詞、失焦收尾）取出選了哪些字，學習開啟且不是排除的
+//!   App／欄位時計次。
+//! - 組字區是空的時候，處理按鍵前先把常選的字交給引擎；組字途中不換，句子才不會自己變。
+//!   學習關閉或排除的 App／欄位時給空的。
+//!
 //! 失焦收尾用 [`Session::flush`]：只送出組好的句子（不含未完成的符號或字根），記入上下文快取。
 
 use std::sync::{Arc, Mutex};
@@ -76,7 +82,7 @@ use crate::correct::{
     AutoRule, Choice, FixHabits, Habit, PhraseSet, auto_fixes, char_pair, local_fixes,
     parse_auto_rules,
 };
-use crate::engine::{Engine, EngineResponse, Fix, Key};
+use crate::engine::{Engine, EngineResponse, Fix, Key, Preferred};
 use crate::learn::{Hit, LearnStore, MAX_TEXT_CHARS, MIN_COMMON_CHARS, Signal, clip, save_later};
 use crate::words::WordFilter;
 
@@ -114,6 +120,8 @@ pub struct ListItem {
 pub struct SessionResponse {
     /// 引擎回應；帶入關聯詞時 `commit` 是組好的句子加上補上的部分。
     pub engine: EngineResponse,
+    /// 按 Space 會選的候選索引，見 [`Engine::default_candidate`]。
+    pub default_candidate: usize,
     /// 目前的關聯字詞（最多 [`MAX_SHOWN`] 個），第 N 個用 Option+N 帶入；空表示不顯示清單。
     pub suggestions: Vec<ListItem>,
     /// 組字區中自動改過的字（外殼加虛底線並列出「已改」，Esc 復原），依位置排序。
@@ -578,6 +586,7 @@ impl Session {
     /// 回傳外殼要送進 App 的文字。
     pub fn flush(&mut self) -> String {
         let text = self.engine.flush();
+        self.learn_picks();
         self.preedit.clear();
         self.cursor = 0;
         self.candidates_open = false;
@@ -749,7 +758,12 @@ impl Session {
             return self.respond(EngineResponse::pass());
         }
         self.backspace = key == Key::Backspace;
+        if self.preedit.is_empty() {
+            let preferred = self.preferred();
+            self.engine.set_preferred(preferred);
+        }
         let r = self.engine.handle_key(key);
+        self.learn_picks();
         if let Some((before, after)) = self.engine.take_reselection() {
             self.learn_fix(&before, &after, true);
         }
@@ -987,6 +1001,7 @@ impl Session {
         let item = self.suggestions.get(i)?.clone();
         self.learn_pick(&item);
         let commit = self.engine.flush() + &item.text;
+        self.learn_picks();
         self.preedit.clear();
         self.cursor = 0;
         self.candidates_open = false;
@@ -1239,6 +1254,28 @@ impl Session {
         }
     }
 
+    /// 常選的字；學習關閉或排除的 App／欄位時是空的。
+    fn preferred(&self) -> Arc<Preferred> {
+        if self.learning_on() {
+            self.learn.lock().unwrap().preferred(&self.ime)
+        } else {
+            Arc::default()
+        }
+    }
+
+    /// 引擎送出文字後：取出選了哪些字並計次。不學習時也要取出丟掉，免得之後算進別的 App。
+    fn learn_picks(&mut self) {
+        let picks = self.engine.take_picks();
+        if picks.is_empty() || !self.learning_on() {
+            return;
+        }
+        self.learn
+            .lock()
+            .unwrap()
+            .record_picks(&self.ime, &picks, unix_now());
+        self.save_learning();
+    }
+
     /// 記一次修字：句子從 `from` 改成 `to`（見 [`LearnStore::record_fix`]）；學習關閉或排除的
     /// App／欄位時不記。
     fn learn_fix(&self, from: &str, to: &str, accepted: bool) {
@@ -1378,6 +1415,7 @@ impl Session {
     fn respond(&self, engine: EngineResponse) -> SessionResponse {
         SessionResponse {
             engine,
+            default_candidate: self.engine.default_candidate(),
             suggestions: self.suggestions.clone(),
             auto: self.auto_marks(),
             marks: self.marks(),
@@ -3412,5 +3450,151 @@ mod tests {
         type_keys(&mut s, "a c ");
         tokio::time::sleep(Duration::from_millis(1000)).await;
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    // ---- 自動選字 ----
+
+    fn buffered_toy() -> Session {
+        let engine = CinEngine::new(CinTable::parse(TOY).unwrap()).buffered(true);
+        Session::new(Box::new(engine), "cin", Config::default(), None)
+    }
+
+    #[test]
+    fn frequent_pick_becomes_default() {
+        let mut s = session();
+        type_keys(&mut s, "ab2ab2");
+        assert_eq!(type_keys(&mut s, "ab ").engine.commit, "果", "還不到 3 次");
+        type_keys(&mut s, "ab2");
+        let r = type_keys(&mut s, "ab");
+        assert_eq!(r.engine.candidates, ["果", "菓"]);
+        assert_eq!(r.default_candidate, 1);
+        assert_eq!(s.handle_key(Key::Space, NONE).engine.commit, "菓");
+        // 別張表不受影響。
+        s.set_ime("cin:other");
+        assert_eq!(type_keys(&mut s, "ab ").engine.commit, "果");
+    }
+
+    /// 送出、失焦收尾、帶入關聯詞都計次，Esc 清掉的不計；同一次組字中不換預設。
+    #[test]
+    fn picks_count_when_text_is_sent() {
+        let ways: [fn(&mut Session); 3] = [
+            |s| assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "菓"),
+            |s| assert_eq!(s.flush(), "菓"),
+            |s| {
+                show(s, &["火"]);
+                let r = s.handle_key(Key::Char('1'), OPT);
+                assert_eq!(r.engine.commit, "菓火");
+            },
+        ];
+        for send in ways {
+            let mut s = buffered_toy();
+            for _ in 0..3 {
+                type_keys(&mut s, "ab2");
+                s.handle_key(Key::Esc, NONE);
+            }
+            assert_eq!(type_keys(&mut s, "ab").default_candidate, 0, "Esc 不計");
+            s.handle_key(Key::Esc, NONE);
+            for _ in 0..3 {
+                type_keys(&mut s, "ab2");
+                send(&mut s);
+            }
+            assert_eq!(type_keys(&mut s, "ab").default_candidate, 1);
+        }
+        let mut s = buffered_toy();
+        type_keys(&mut s, "ab2ab2ab2");
+        assert_eq!(type_keys(&mut s, "ab").default_candidate, 0, "還沒送出");
+    }
+
+    /// 學習關閉、排除的 App、密碼欄位時不記錄也不套用；之後在一般欄位也不會補記。
+    #[test]
+    fn picks_are_not_learned_or_used_when_learning_off() {
+        let cases = [
+            ("bank", true, Config::default()),
+            (
+                "pw",
+                false,
+                cin_config("[privacy]\napp_blocklist = [\"pw\"]"),
+            ),
+            ("x", false, cin_config("[privacy]\nlearning = false")),
+        ];
+        for (app, secure, config) in cases {
+            let mut s = session();
+            s.set_config(config);
+            s.set_app(app, secure);
+            type_keys(&mut s, "ab2ab2ab2");
+            assert_eq!(type_keys(&mut s, "ab ").engine.commit, "果", "{app}");
+            s.set_config(Config::default());
+            s.set_app("ok", false);
+            assert_eq!(type_keys(&mut s, "ab ").engine.commit, "果", "{app}");
+            type_keys(&mut s, "ab2ab2ab2");
+            assert_eq!(type_keys(&mut s, "ab").default_candidate, 1, "{app}");
+            s.handle_key(Key::Esc, NONE);
+            if secure {
+                s.set_app(app, true);
+                assert_eq!(type_keys(&mut s, "ab ").engine.commit, "果", "{app}");
+            }
+        }
+    }
+
+    /// 注音：選「她」3 次後直接組出「她」。改選過程學到的常錯字（他→她）和自動改字開著，也不會把它改回「他」。
+    #[test]
+    fn learned_bopomofo_default_survives_correction() {
+        use crate::engine::bopomofo::{BopomofoEngine, Dictionary};
+        let dict = Dictionary::parse("ㄊㄚ 他 -2.0\nㄊㄚ 她 -3.0\n");
+        let phrases = PhraseSet::from_dictionary(&dict);
+        let config = Config::parse("[correction]\nenabled = true\nauto_learned = true\n").unwrap();
+        let engine = Box::new(BopomofoEngine::new(dict));
+        let mut s = Session::new(engine, "bopomofo", config, None);
+        s.set_phrases(Arc::new(phrases));
+        for _ in 0..3 {
+            type_keys(&mut s, "w8  2");
+            assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "她");
+        }
+        let r = type_keys(&mut s, "w8 ");
+        assert_eq!(r.engine.preedit, "她");
+        assert!(r.auto.is_empty() && r.marks.is_empty());
+        assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "她");
+    }
+
+    /// 組字途中別的工作階段學會了新的預設：組字中的句子不變，下次組字才換。
+    #[test]
+    fn default_does_not_change_while_composing() {
+        let new = || {
+            use crate::engine::bopomofo::{BopomofoEngine, Dictionary};
+            let dict = Dictionary::parse("ㄊㄚ 他 -2.0\nㄊㄚ 她 -3.0\n");
+            let engine = Box::new(BopomofoEngine::new(dict));
+            Session::new(engine, "bopomofo", Config::default(), None)
+        };
+        let (mut a, mut b) = (new(), new());
+        b.set_learn_store(a.learn.clone());
+        assert_eq!(type_keys(&mut a, "w8 ").engine.preedit, "他");
+        for _ in 0..3 {
+            type_keys(&mut b, "w8  2");
+            b.handle_key(Key::Enter, NONE);
+        }
+        assert_eq!(type_keys(&mut a, "w8 ").engine.preedit, "他他");
+        assert_eq!(a.handle_key(Key::Enter, NONE).engine.commit, "他他");
+        assert_eq!(type_keys(&mut a, "w8 ").engine.preedit, "她");
+    }
+
+    /// 只當候選的「台泥」選 3 次後直接組出來；改選「尼」到不再比較少時換回「台尼」。
+    #[test]
+    fn candidate_word_becomes_default_and_changes_back() {
+        use crate::engine::bopomofo::{BopomofoEngine, Dictionary};
+        use crate::words::WordList;
+        let mut dict = Dictionary::parse("ㄊㄞˊ 台 -3.0\nㄋㄧˊ 尼 -4.0\nㄋㄧˊ 泥 -4.5\n");
+        dict.add_candidate_words(&WordList::parse("台泥\n", &WordFilter::default()));
+        let engine = Box::new(BopomofoEngine::new(dict));
+        let mut s = Session::new(engine, "bopomofo", Config::default(), None);
+        // 候選是「台泥、尼、泥」；每次先看預設組出什麼，再選第 `n` 個送出。
+        for (n, shown, sent) in [('1', "台尼", "台泥"), ('2', "台泥", "台尼")] {
+            for _ in 0..3 {
+                assert_eq!(type_keys(&mut s, "w96su6").engine.preedit, shown);
+                s.handle_key(Key::Down, NONE);
+                s.handle_key(Key::Char(n), NONE);
+                assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, sent);
+            }
+        }
+        assert_eq!(type_keys(&mut s, "w96su6").engine.preedit, "台尼");
     }
 }

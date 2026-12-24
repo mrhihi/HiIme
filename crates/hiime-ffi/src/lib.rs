@@ -90,6 +90,8 @@ pub struct ImeResponse {
     pub cursor_utf16: u32,
     /// 候選清單；空表示隱藏候選窗。
     pub candidates: Vec<String>,
+    /// 按 Space 會選的候選索引；大於 0 表示常選的字取代了第一個，外殼要標示出來。
+    pub default_candidate: u32,
     /// 目前的關聯字詞（最多 7 個，外殼顯示成下拉清單，第 N 個用 Option+N 帶入）；空表示不顯示清單。
     pub suggestions: Vec<ImeSuggestion>,
     /// 組字區中要標示的錯字修正（外殼在 preedit 中加上不同的底線），依位置排序。
@@ -1594,6 +1596,7 @@ impl From<SessionResponse> for ImeResponse {
             commit: r.engine.commit,
             preedit: r.engine.preedit,
             candidates: r.engine.candidates,
+            default_candidate: r.default_candidate as u32,
             suggestions: r
                 .suggestions
                 .into_iter()
@@ -2093,6 +2096,15 @@ mod tests {
             ImeResponse::from(SessionResponse::default()).focus_len_utf16,
             0
         );
+    }
+
+    #[test]
+    fn response_carries_default_candidate() {
+        let r = ImeResponse::from(SessionResponse {
+            default_candidate: 2,
+            ..Default::default()
+        });
+        assert_eq!(r.default_candidate, 2);
     }
 
     #[test]

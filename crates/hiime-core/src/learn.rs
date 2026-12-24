@@ -13,12 +13,18 @@
 //!   以及套用時的情境（前一字、後一字，最近 [`MAX_FIX_CONTEXTS`] 個）。
 //!   套用至少 [`MIN_FIX_ACCEPTS`] 次、套用多於拒絕，而且反方向那一對沒有更多淨次數時才生效
 //!   （[`LearnStore::habits`]）；拒絕只記在已有的字對上。最多 [`MAX_FIX_PAIRS`] 對，保留天數同紀錄。
+//! - 自動選字（[`LearnStore::record_picks`]）：每個「輸入法 id＋碼（讀音）」一組，記原預設與各字送出的次數。
+//!   第一次明確選了非預設的字才建立，之後接受預設也計次。次數最多的非預設字滿 [`MIN_PICKS`] 次、而且多於
+//!   原預設時取代預設（[`LearnStore::preferred`]），同次數取最近用的。任一字到 [`MAX_PICKS`] 次就整組減半，
+//!   歸零的刪掉，沒有非預設字時整組刪掉，所以改回常用原預設後很快就換得回來。
+//!   最多 [`MAX_PICK_GROUPS`] 組（丟最久沒用的），保留天數同紀錄。
 //! - 存檔：設定檔旁的 `learning.bin`，內容是版本位元組 + 24 bytes nonce + XChaCha20-Poly1305
-//!   加密的 JSON（`{entries, stats, fix_pairs}`；舊版只有 entries 陣列，讀入時統計為 0；
-//!   沒有 fix_pairs 時當作沒有）。金鑰 32 bytes 存在 macOS Keychain；非 macOS 或拿不到金鑰時只放記憶體。
+//!   加密的 JSON（`{entries, stats, fix_pairs, picks}`；舊版只有 entries 陣列，讀入時統計為 0；
+//!   沒有 fix_pairs、picks 時當作沒有）。金鑰 32 bytes 存在 macOS Keychain；非 macOS 或拿不到金鑰時只放記憶體。
 //!
 //! 時間由呼叫端傳入（unix 秒），方便測試。字數一律以字元（char）計。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,6 +36,7 @@ use tokio::runtime::Handle;
 
 use crate::ai::trim_ellipsis;
 use crate::correct::{FixHabits, Habit, PhraseSet, char_change};
+use crate::engine::{Pick, Preferred};
 
 pub const MAX_PREFIX_CHARS: usize = 12;
 pub const MIN_TEXT_CHARS: usize = 2;
@@ -47,6 +54,12 @@ pub const MAX_FIX_PAIRS: usize = 1000;
 pub const MIN_FIX_ACCEPTS: u32 = 2;
 /// 每對常修正的錯字最多記幾個情境。
 pub const MAX_FIX_CONTEXTS: usize = 16;
+/// 非預設的字至少送出幾次才取代預設。
+pub const MIN_PICKS: u32 = 3;
+/// 一組中任一字到幾次就整組減半。
+pub const MAX_PICKS: u32 = 10;
+/// 自動選字最多記幾組。
+pub const MAX_PICK_GROUPS: usize = 2000;
 
 /// 一筆紀錄的來源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +113,48 @@ impl FixPair {
     }
 }
 
+/// 自動選字的一組：同一個碼（讀音）送出過的字。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PickGroup {
+    /// 原預設：沒有學習時的字。
+    default: String,
+    /// （字, 次數），最近用的在後；原預設也在內。
+    counts: Vec<(String, u32)>,
+    last_used: u64,
+}
+
+impl PickGroup {
+    /// 取代原預設的字（見模組說明）。
+    fn preferred(&self) -> Option<&str> {
+        let count = |(_, n): &&(String, u32)| *n;
+        let default = self.counts.iter().find(|(t, _)| *t == self.default);
+        // 同次數時 max_by_key 取最後一個，也就是最近用的。
+        let (text, n) = self
+            .counts
+            .iter()
+            .filter(|(t, _)| *t != self.default)
+            .max_by_key(count)?;
+        (*n >= MIN_PICKS && *n > default.map_or(0, |(_, n)| *n)).then_some(text)
+    }
+
+    fn count(&mut self, text: &str) {
+        let n = match self.counts.iter().position(|(t, _)| t == text) {
+            Some(i) => self.counts.remove(i).1 + 1,
+            None => 1,
+        };
+        self.counts.push((text.to_string(), n));
+        if n >= MAX_PICKS {
+            for (_, n) in &mut self.counts {
+                *n /= 2;
+            }
+            self.counts.retain(|(_, n)| *n > 0);
+        }
+    }
+}
+
+/// 輸入法 id → 碼（讀音）→ 紀錄。
+type PickGroups = HashMap<String, HashMap<String, PickGroup>>;
+
 /// 查詢結果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
@@ -146,6 +201,8 @@ struct FileData {
     stats: LearnStats,
     #[serde(default)]
     fix_pairs: Vec<FixPair>,
+    #[serde(default)]
+    picks: PickGroups,
 }
 
 /// 存檔用：借用 store 的內容序列化，不複製紀錄（格式同 [`FileData`]）。
@@ -154,6 +211,7 @@ struct FileDataRef<'a> {
     entries: &'a [Entry],
     stats: &'a LearnStats,
     fix_pairs: &'a [FixPair],
+    picks: &'a PickGroups,
 }
 
 /// 讀檔時接受新舊兩種格式：舊版只有 entries 陣列。
@@ -178,6 +236,9 @@ pub struct LearnStore {
     /// 常修正的錯字，與其中已生效的（每次異動後重建）。
     fix_pairs: Vec<FixPair>,
     habits: FixHabits,
+    /// 自動選字的紀錄，與其中已取代預設的字（輸入法 id → 快照，每次異動後重建）。
+    picks: PickGroups,
+    preferred: HashMap<String, Arc<Preferred>>,
 }
 
 impl LearnStore {
@@ -195,6 +256,8 @@ impl LearnStore {
             phrases: PhraseSet::default(),
             fix_pairs: Vec::new(),
             habits: FixHabits::default(),
+            picks: PickGroups::new(),
+            preferred: HashMap::new(),
         }
     }
 
@@ -217,6 +280,8 @@ impl LearnStore {
             s.stats = data.stats;
             s.fix_pairs = data.fix_pairs;
             s.rebuild_habits();
+            s.picks = data.picks;
+            s.rebuild_preferred();
             s.dirty = s.normalize();
             for e in s.entries.iter().filter(|e| e.positive() > 0) {
                 s.phrases.add(&e.text);
@@ -363,6 +428,55 @@ impl LearnStore {
         self.habits = habits;
     }
 
+    /// 記一次送出的字（詞）（見模組說明）；`ime` 是輸入法 id，不同字根表分開記。
+    pub fn record_picks(&mut self, ime: &str, picks: &[Pick], now: u64) {
+        let mut changed = false;
+        for p in picks {
+            let known = self.picks.get(ime).is_some_and(|g| g.contains_key(&p.key));
+            if !known && (!p.explicit || p.text == p.default) {
+                continue;
+            }
+            let groups = self.picks.entry(ime.to_string()).or_default();
+            let group = groups.entry(p.key.clone()).or_insert_with(|| PickGroup {
+                default: String::new(),
+                counts: Vec::new(),
+                last_used: now,
+            });
+            // 換了字根表檔案或詞語檔後原預設可能不同，以現在的為準。
+            group.default.clone_from(&p.default);
+            group.count(&p.text);
+            group.last_used = now;
+            if group.counts.iter().all(|(t, _)| *t == group.default) {
+                groups.remove(&p.key);
+            }
+            changed = true;
+        }
+        if changed {
+            self.dirty = true;
+            self.prune(now);
+            self.rebuild_preferred();
+        }
+    }
+
+    /// `ime` 已取代預設的常選字。快照只在紀錄異動時重建，這裡只複製 `Arc`。
+    pub fn preferred(&self, ime: &str) -> Arc<Preferred> {
+        self.preferred.get(ime).cloned().unwrap_or_default()
+    }
+
+    fn rebuild_preferred(&mut self) {
+        self.preferred = self
+            .picks
+            .iter()
+            .map(|(ime, groups)| {
+                let preferred = groups
+                    .iter()
+                    .filter_map(|(key, g)| Some((key.clone(), g.preferred()?.to_string())))
+                    .collect();
+                (ime.clone(), Arc::new(preferred))
+            })
+            .collect();
+    }
+
     /// 記一個回合的統計：回合中顯示過本機／AI 的關聯詞，以及最後點選的來源
     /// （`Some(true)` 本機、`Some(false)` AI、`None` 沒有點選）。
     pub fn count_round(&mut self, local_shown: bool, ai_shown: bool, adopted_local: Option<bool>) {
@@ -465,6 +579,8 @@ impl LearnStore {
         self.phrases = PhraseSet::default();
         self.fix_pairs.clear();
         self.habits = FixHabits::default();
+        self.picks.clear();
+        self.preferred.clear();
         self.dirty = true;
         self.save()
     }
@@ -475,7 +591,13 @@ impl LearnStore {
         let Some((path, key)) = &self.disk else {
             return Ok(());
         };
-        let bytes = encrypt(&self.entries, &self.stats, &self.fix_pairs, key)?;
+        let bytes = encrypt(
+            &self.entries,
+            &self.stats,
+            &self.fix_pairs,
+            &self.picks,
+            key,
+        )?;
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -510,6 +632,37 @@ impl LearnStore {
             self.dirty = true;
             self.rebuild_habits();
         }
+        if self.prune_picks(keep_after) {
+            self.dirty = true;
+            self.rebuild_preferred();
+        }
+    }
+
+    /// 自動選字：丟掉 `keep_after` 之前的組，超過 [`MAX_PICK_GROUPS`] 時丟最久沒用的。回傳是否有丟。
+    fn prune_picks(&mut self, keep_after: u64) -> bool {
+        let count = |picks: &PickGroups| picks.values().map(HashMap::len).sum::<usize>();
+        let before = count(&self.picks);
+        for groups in self.picks.values_mut() {
+            groups.retain(|_, g| g.last_used >= keep_after);
+        }
+        let excess = count(&self.picks).saturating_sub(MAX_PICK_GROUPS);
+        if excess > 0 {
+            let mut oldest: Vec<(u64, String, String)> = Vec::new();
+            for (ime, groups) in &self.picks {
+                oldest.extend(
+                    groups
+                        .iter()
+                        .map(|(key, g)| (g.last_used, ime.clone(), key.clone())),
+                );
+            }
+            oldest.sort();
+            for (_, ime, key) in oldest.into_iter().take(excess) {
+                if let Some(groups) = self.picks.get_mut(&ime) {
+                    groups.remove(&key);
+                }
+            }
+        }
+        count(&self.picks) != before
     }
 }
 
@@ -566,12 +719,14 @@ fn encrypt(
     entries: &[Entry],
     stats: &LearnStats,
     fix_pairs: &[FixPair],
+    picks: &PickGroups,
     key: &[u8; 32],
 ) -> Result<Vec<u8>, String> {
     let data = FileDataRef {
         entries,
         stats,
         fix_pairs,
+        picks,
     };
     let json = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
     let mut nonce = [0u8; NONCE_LEN];
@@ -600,6 +755,7 @@ fn decrypt(bytes: &[u8], key: &[u8; 32]) -> Option<FileData> {
             entries,
             stats: LearnStats::default(),
             fix_pairs: Vec::new(),
+            picks: PickGroups::new(),
         }),
     }
 }
@@ -1084,5 +1240,127 @@ mod tests {
         assert_eq!(tail("一二", 5), "一二");
         assert_eq!(tail("", 5), "");
         assert_eq!(clip("短"), "短");
+    }
+
+    // ---- 自動選字 ----
+
+    fn pick(key: &str, text: &str, default: &str, explicit: bool) -> Pick {
+        Pick {
+            key: key.into(),
+            text: text.into(),
+            default: default.into(),
+            explicit,
+        }
+    }
+
+    /// 碼 `x`（原預設「甲」）明確選 `text` 共 `n` 次。
+    fn choose(s: &mut LearnStore, text: &str, n: usize) {
+        for _ in 0..n {
+            s.record_picks("cin:a", &[pick("x", text, "甲", true)], NOW);
+        }
+    }
+
+    fn preferred(s: &LearnStore, ime: &str, key: &str) -> Option<String> {
+        s.preferred(ime).get(key).cloned()
+    }
+
+    #[test]
+    fn pick_needs_three_times_and_more_than_default() {
+        let mut s = LearnStore::in_memory();
+        choose(&mut s, "丙", 2);
+        assert_eq!(preferred(&s, "cin:a", "x"), None);
+        choose(&mut s, "丙", 1);
+        assert_eq!(preferred(&s, "cin:a", "x").as_deref(), Some("丙"));
+        assert_eq!(preferred(&s, "cin:b", "x"), None, "不同表分開記");
+        // 接受原預設也計次；一樣多就換回來。
+        for _ in 0..3 {
+            s.record_picks("cin:a", &[pick("x", "甲", "甲", false)], NOW);
+        }
+        assert_eq!(preferred(&s, "cin:a", "x"), None);
+        choose(&mut s, "丙", 1);
+        assert_eq!(preferred(&s, "cin:a", "x").as_deref(), Some("丙"));
+    }
+
+    #[test]
+    fn picks_start_only_with_an_explicit_other_choice() {
+        let mut s = LearnStore::in_memory();
+        s.record_picks("cin:a", &[pick("x", "甲", "甲", true)], NOW);
+        s.record_picks("cin:a", &[pick("x", "丙", "甲", false)], NOW);
+        assert!(s.picks.is_empty() && !s.dirty);
+    }
+
+    #[test]
+    fn tied_picks_prefer_the_latest() {
+        let mut s = LearnStore::in_memory();
+        choose(&mut s, "乙", 3);
+        choose(&mut s, "丙", 3);
+        assert_eq!(preferred(&s, "cin:a", "x").as_deref(), Some("丙"));
+        choose(&mut s, "丙", 1);
+        choose(&mut s, "乙", 1);
+        assert_eq!(preferred(&s, "cin:a", "x").as_deref(), Some("乙"));
+    }
+
+    #[test]
+    fn halving_lets_the_default_come_back() {
+        let mut s = LearnStore::in_memory();
+        choose(&mut s, "乙", 1);
+        choose(&mut s, "丙", 10);
+        let counts = &s.picks["cin:a"]["x"].counts;
+        assert_eq!(*counts, [("丙".to_string(), 5)], "減半後歸零的刪掉");
+        choose(&mut s, "甲", 4);
+        assert_eq!(preferred(&s, "cin:a", "x").as_deref(), Some("丙"));
+        choose(&mut s, "甲", 1);
+        assert_eq!(preferred(&s, "cin:a", "x"), None);
+        // 一直用原預設：非預設字歸零後整組刪掉。
+        choose(&mut s, "甲", 30);
+        assert!(s.picks["cin:a"].is_empty());
+    }
+
+    /// 詞庫改了、原預設變成別的字：以現在的原預設為準，兩個方向都還換得過去。
+    #[test]
+    fn picks_follow_a_changed_default() {
+        let mut s = LearnStore::in_memory();
+        choose(&mut s, "丙", 4);
+        for _ in 0..5 {
+            s.record_picks("cin:a", &[pick("x", "甲", "丙", true)], NOW);
+        }
+        assert_eq!(preferred(&s, "cin:a", "x").as_deref(), Some("甲"));
+    }
+
+    #[test]
+    fn picks_round_trip_clear_and_old_files() {
+        let path = temp_path("picks");
+        let mut s = LearnStore::open_with_key(path.clone(), Some(KEY));
+        choose(&mut s, "丙", 3);
+        s.save().unwrap();
+        let mut back = LearnStore::open_with_key(path.clone(), Some(KEY));
+        assert_eq!(back.picks, s.picks);
+        assert_eq!(preferred(&back, "cin:a", "x").as_deref(), Some("丙"));
+        back.clear().unwrap();
+        assert!(back.picks.is_empty());
+        assert_eq!(preferred(&back, "cin:a", "x"), None);
+        // 沒有 picks 的舊檔照樣讀得到。
+        let entry = r#"{"prefix":"天氣很好","text":"出去玩","accepted":1,"typed":0,"rejected":0,"last_used":1800000000}"#;
+        write_encrypted(&path, &format!(r#"{{"entries":[{entry}],"fix_pairs":[]}}"#));
+        let old = LearnStore::open_with_key(path.clone(), Some(KEY));
+        assert_eq!(old.len(), 1);
+        assert!(old.picks.is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn picks_expire_and_are_capped() {
+        let mut s = LearnStore::in_memory();
+        choose(&mut s, "丙", 3);
+        s.set_limits(100, 1, NOW + 2 * DAY_SECS);
+        assert_eq!(preferred(&s, "cin:a", "x"), None);
+
+        s.record_picks("cin:a", &[pick("old", "丙", "甲", true)], NOW - 1);
+        let many: Vec<Pick> = (0..MAX_PICK_GROUPS)
+            .map(|i| pick(&i.to_string(), "丙", "甲", true))
+            .collect();
+        s.record_picks("cin:b", &many, NOW);
+        assert_eq!(s.picks["cin:b"].len(), MAX_PICK_GROUPS);
+        assert!(s.picks["cin:a"].is_empty(), "丟最久沒用的");
     }
 }

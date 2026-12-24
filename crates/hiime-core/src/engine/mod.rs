@@ -5,6 +5,12 @@
 //!
 //! 錯字修正：引擎以 [`Engine::fix_slots`] 列出組好句子中可修正的位置與候選，判斷由
 //! [`crate::correct`] 與 AI 負責，選定的修正再交回 [`Engine::apply_fixes`] 套用。
+//!
+//! 自動選字：引擎以 [`Engine::take_picks`] 回報送出了哪些字，計次由 [`crate::learn`] 負責，常選的字再以
+//! [`Engine::set_preferred`] 交回引擎當預設；候選清單的順序不變。
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 pub mod bopomofo;
 pub mod cin;
@@ -94,6 +100,22 @@ pub enum FixSource {
     Ai,
 }
 
+/// 送出的一個字（詞），給自動選字計次（見 [`crate::learn`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pick {
+    /// 字根表的碼，或注音的讀音（`-` 連接）。
+    pub key: String,
+    /// 送出的文字。
+    pub text: String,
+    /// 沒有學習時的預設。
+    pub default: String,
+    /// 使用者明確選的（選字鍵或候選窗），不是接受預設或錯字修正換的。
+    pub explicit: bool,
+}
+
+/// 常選的字：碼（讀音）→ 取代原預設的文字。
+pub type Preferred = HashMap<String, String>;
+
 /// 所有輸入引擎共用的最小介面。要求 `Send`：外殼經 FFI 把工作階段放在 Mutex 裡共用。
 pub trait Engine: Send {
     fn handle_key(&mut self, key: Key) -> EngineResponse;
@@ -134,6 +156,19 @@ pub trait Engine: Send {
     /// 呼叫端只看只差一個字的（注音改選詞時可能連帶改到別的字）。
     fn take_reselection(&mut self) -> Option<(String, String)> {
         None
+    }
+
+    /// 上次取出之後送出的字（詞），取出後清空。沒送出的（Esc 清掉、選了又改掉）不列入。
+    fn take_picks(&mut self) -> Vec<Pick> {
+        Vec::new()
+    }
+
+    /// 換成新的常選字。只在組字區是空的時候呼叫，組字途中句子才不會自己變。
+    fn set_preferred(&mut self, _preferred: Arc<Preferred>) {}
+
+    /// 目前候選清單中按 Space 會選的索引；沒有學到的預設時是 0。
+    fn default_candidate(&self) -> usize {
+        0
     }
 
     /// 候選窗的選字鍵，依序對應候選清單開頭；外殼用來標示候選與換算翻頁後的索引。

@@ -12,6 +12,9 @@
 //!   選定的詞會固定（pin），之後組句一律保留它，直到它涵蓋的讀音被刪除或被插入切開。
 //! - Tab 一律不吃。
 //!
+//! 自動選字：常選的詞（[`Engine::set_preferred`]）取代同一段讀音的第一名參與組句，候選清單的順序不變。
+//! 它沒有固定，仍可修正。送出時以 [`Engine::take_picks`] 回報每段讀音的結果。
+//!
 //! 錯字修正：組句結果中每個沒有被固定的詞都是可修正的位置，候選是
 //! - 同音詞：同一段讀音的其他詞，依分數取前 [`MAX_HOMOPHONES`] 個；
 //! - 近音詞：把其中一個音節換成近音（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ，見 [`fuzzy`]）後查到的詞，
@@ -26,7 +29,9 @@ pub mod fuzzy;
 pub use dict::{Dictionary, USER_WORD_SCORE};
 pub use fuzzy::Homophones;
 
-use super::{Alt, AltKind, Engine, EngineResponse, Fix, FixSlot, Key};
+use std::sync::Arc;
+
+use super::{Alt, AltKind, Engine, EngineResponse, Fix, FixSlot, Key, Pick, Preferred};
 use composer::{Composer, Symbol, daqian};
 use dict::Node;
 
@@ -48,6 +53,10 @@ pub struct BopomofoEngine {
     reselected: Option<(String, String)>,
     /// 用 [`Engine::apply_fixes`] 修正過的詞：修正後固定的詞，與修正前的詞和讀音（復原用）。
     fixed: Vec<(Node, String, Vec<String>)>,
+    /// 常選的詞（見 [`Engine::set_preferred`]）。
+    preferred: Arc<Preferred>,
+    /// 送出了、還沒取出的詞（見 [`Engine::take_picks`]）。
+    picks: Vec<Pick>,
 }
 
 impl BopomofoEngine {
@@ -61,9 +70,25 @@ impl BopomofoEngine {
             candidates: Vec::new(),
             reselected: None,
             fixed: Vec::new(),
+            preferred: Arc::default(),
+            picks: Vec::new(),
         }
     }
 
+    /// 目前的組句結果。
+    fn nodes(&self) -> Vec<Node> {
+        self.dict.walk(&self.readings, &self.pins, &self.preferred)
+    }
+
+    /// 送出整句：記下送出的詞並清除組字狀態（未完成的符號丟掉）。
+    fn finish(&mut self) -> String {
+        let nodes = self.nodes();
+        self.picks.extend(self.dict.picks(&self.readings, &nodes));
+        self.clear();
+        nodes.into_iter().map(|n| n.phrase).collect()
+    }
+
+    /// 清除組字狀態；已送出、還沒取出的 `picks` 保留。
     fn clear(&mut self) {
         self.composer.clear();
         self.readings.clear();
@@ -195,8 +220,7 @@ impl BopomofoEngine {
 
     fn nodes_with_offsets(&self) -> Vec<(usize, Node)> {
         let mut start = 0;
-        self.dict
-            .walk(&self.readings, &self.pins)
+        self.nodes()
             .into_iter()
             .map(|n| {
                 let at = start;
@@ -209,7 +233,7 @@ impl BopomofoEngine {
     fn response(&self, commit: String) -> EngineResponse {
         let mut preedit = String::new();
         let mut caret = 0;
-        for node in self.dict.walk(&self.readings, &self.pins) {
+        for node in self.nodes() {
             let chars = node.phrase.chars().count();
             if node.start + node.len <= self.cursor {
                 caret += chars;
@@ -260,13 +284,7 @@ impl Engine for BopomofoEngine {
                 }
             }
             Key::Enter => {
-                commit = self
-                    .dict
-                    .walk(&self.readings, &self.pins)
-                    .into_iter()
-                    .map(|n| n.phrase)
-                    .collect();
-                self.clear();
+                commit = self.finish();
             }
             Key::Backspace => {
                 if !self.composer.is_empty() {
@@ -297,11 +315,19 @@ impl Engine for BopomofoEngine {
 
     /// 目前組好的句子，不含還沒完成的注音符號。
     fn composed_text(&self) -> String {
-        self.dict
-            .walk(&self.readings, &self.pins)
-            .iter()
-            .map(|n| n.phrase.as_str())
-            .collect()
+        self.nodes().into_iter().map(|n| n.phrase).collect()
+    }
+
+    fn flush(&mut self) -> String {
+        self.finish()
+    }
+
+    fn take_picks(&mut self) -> Vec<Pick> {
+        std::mem::take(&mut self.picks)
+    }
+
+    fn set_preferred(&mut self, preferred: Arc<Preferred>) {
+        self.preferred = preferred;
     }
 
     fn take_reselection(&mut self) -> Option<(String, String)> {
@@ -368,7 +394,7 @@ impl Engine for BopomofoEngine {
     fn revert_fixes(&mut self, fixes: &[Fix]) -> EngineResponse {
         for (start, n) in self.nodes_with_offsets() {
             let Some(i) = self.fixed.iter().position(|(node, old, _)| {
-                *node == n
+                (node.start, node.len, &node.phrase) == (n.start, n.len, &n.phrase)
                     && fixes
                         .iter()
                         .any(|f| f.start == start && f.from == n.phrase && f.to == *old)
@@ -376,7 +402,8 @@ impl Engine for BopomofoEngine {
                 continue;
             };
             let (node, old, readings) = self.fixed.remove(i);
-            self.pins.retain(|p| *p != node);
+            self.pins
+                .retain(|p| !p.overlaps(node.start, node.start + node.len));
             self.readings
                 .splice(node.start..node.start + node.len, readings);
             // 復原的詞也固定，不再列入修正（也不會再被自動改）。
@@ -645,5 +672,115 @@ mod tests {
             source: super::super::FixSource::Ai,
         };
         assert_eq!(e.apply_fixes(&[fix]).preedit, "妳好媽你");
+    }
+
+    // ---- 自動選字 ----
+
+    const TA: &str = "\
+ㄊㄚ 他 -2.0
+ㄊㄚ 她 -3.0
+ㄇㄣ˙ 們 -3.0
+ㄊㄚ-ㄇㄣ˙ 他們 -4.0
+";
+
+    fn preferring(dict: &str, pairs: &[(&str, &str)]) -> BopomofoEngine {
+        let mut e = BopomofoEngine::new(Dictionary::parse(dict));
+        let pairs = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        e.set_preferred(Arc::new(pairs.collect()));
+        e
+    }
+
+    fn pick(key: &str, text: &str, default: &str, explicit: bool) -> Pick {
+        Pick {
+            key: key.into(),
+            text: text.into(),
+            default: default.into(),
+            explicit,
+        }
+    }
+
+    #[test]
+    fn preferred_single_char_keeps_segmentation_and_order() {
+        let mut e = preferring(TA, &[("ㄊㄚ", "她")]);
+        assert_eq!(type_keys(&mut e, "w8 ").preedit, "她");
+        // 沒有固定：原字仍在修正候選中。
+        assert_eq!(e.fix_slots()[0].alts[0].text, "他");
+        assert_eq!(e.handle_key(Key::Down).candidates, ["他", "她"]);
+        assert_eq!(e.default_candidate(), 0);
+        assert_eq!(e.handle_key(Key::Enter).preedit, "他", "Enter 仍選第一個");
+        e.reset();
+        assert_eq!(type_keys(&mut e, "w8 ap7").preedit, "他們");
+    }
+
+    /// 原本只當候選的「台泥」學會後組得出來；改回「尼」時算進「台泥」那一組，才換得回來。
+    #[test]
+    fn preferred_word_is_composed_and_can_change_back() {
+        let dict = "ㄊㄞˊ 台 -3.0\nㄋㄧˊ 尼 -4.0\nㄋㄧˊ 泥 -4.5\n";
+        let mut e = preferring(dict, &[]);
+        e.dict.add_candidate_words(&crate::words::WordList::parse(
+            "台泥\n",
+            &crate::words::WordFilter::default(),
+        ));
+        assert_eq!(type_keys(&mut e, "w96su6").preedit, "台尼");
+        e.handle_key(Key::Down);
+        assert_eq!(e.handle_key(Key::Char('1')).preedit, "台泥");
+        e.handle_key(Key::Enter);
+        let word = "ㄊㄞˊ-ㄋㄧˊ";
+        assert_eq!(e.take_picks(), [pick(word, "台泥", "台尼", true)]);
+
+        e.set_preferred(Arc::new(Preferred::from([(word.into(), "台泥".into())])));
+        assert_eq!(type_keys(&mut e, "w96su6").preedit, "台泥");
+        assert_eq!(e.handle_key(Key::Down).candidates, ["台泥", "尼", "泥"]);
+        assert_eq!(e.handle_key(Key::Char('2')).preedit, "台尼");
+        assert_eq!(e.flush(), "台尼");
+        assert_eq!(
+            e.take_picks(),
+            [
+                pick("ㄊㄞˊ", "台", "台", false),
+                pick(word, "台尼", "台尼", false),
+                pick("ㄋㄧˊ", "尼", "尼", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn picks_follow_word_boundaries_and_skip_cancelled_text() {
+        let mut e = preferring(TA, &[("ㄊㄚ", "她")]);
+        type_keys(&mut e, "w8 ap7w8 w8");
+        assert_eq!(e.flush(), "他們她", "未完成的符號丟掉");
+        assert_eq!(
+            e.take_picks(),
+            [
+                pick("ㄊㄚ-ㄇㄣ˙", "他們", "他們", false),
+                pick("ㄊㄚ", "她", "他", false),
+            ],
+            "原預設不受學習影響"
+        );
+        type_keys(&mut e, "w8 ");
+        e.handle_key(Key::Esc);
+        assert!(e.take_picks().is_empty());
+    }
+
+    /// 錯字修正固定的、復原後固定的詞都不算明確選字。
+    #[test]
+    fn fixed_and_reverted_words_are_not_explicit() {
+        let fix = |from: &str, to: &str| Fix {
+            start: 0,
+            from: from.into(),
+            to: to.into(),
+            source: super::super::FixSource::Local,
+        };
+        let mut e = preferring(TA, &[]);
+        type_keys(&mut e, "w8 ");
+        assert_eq!(e.apply_fixes(&[fix("他", "她")]).preedit, "她");
+        e.flush();
+        assert_eq!(e.take_picks(), [pick("ㄊㄚ", "她", "他", false)]);
+
+        let mut e = preferring(TA, &[("ㄊㄚ", "她")]);
+        type_keys(&mut e, "w8 ");
+        e.apply_fixes(&[fix("她", "他")]);
+        assert_eq!(e.revert_fixes(&[fix("他", "她")]).preedit, "她");
+        e.flush();
+        assert_eq!(e.take_picks(), [pick("ㄊㄚ", "她", "他", false)]);
     }
 }

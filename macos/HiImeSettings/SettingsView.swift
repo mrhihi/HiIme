@@ -626,7 +626,7 @@ private struct WordsPage: View {
             } header: {
                 Text("內建詞語")
             } footer: {
-                Note("上市、上櫃、興櫃公司簡稱（證交所、櫃買中心開放資料）與 OpenCC 的台灣用語。內建詞只出現在注音候選中，不改變預設組字；錯字修正把它們當成認得的詞，關聯字詞也會列出。按「儲存」後生效。")
+                Note("上市、上櫃、興櫃公司簡稱（證交所、櫃買中心開放資料）與 OpenCC 的台灣用語。內建詞只出現在注音候選中，常選之前不改變預設組字；錯字修正把它們當成認得的詞，關聯字詞也會列出。按「儲存」後生效。")
             }
             Section {
                 if let s = stats {
@@ -1023,6 +1023,8 @@ private struct LearningPage: View {
                 TextField("筆數上限", value: privacy.learningMaxEntries, format: .number)
             } header: {
                 Text("設定")
+            } footer: {
+                Note("學習開啟時也會記住你常選的字：同一個碼或讀音選過 3 次以上、而且比原本的預設常用，就變成預設，候選字的順序不變。")
             }
             Section {
                 if let s = stats {

@@ -10,7 +10,7 @@
 //!   避免列出整張表）；表中若把 `*` 定義成字根鍵，就當一般字根。
 //! - 候選顯示中按 `%selkey` 的鍵：選第幾個候選並送出；`Key::Select` 可選任一個。
 //!   字根鍵優先：選字鍵若同時是字根鍵，按下時一律加碼，這類表改用 Space 或 `Key::Select` 選字。
-//! - Space：送出第一個候選；沒有候選時忽略。
+//! - Space：送出預設候選（第一個，或常選而取代它的字，見下方「自動選字」）；沒有候選時忽略。
 //! - Enter：把已打的鍵原樣送出（例如要打英文）。Backspace 刪最後一鍵，Esc 清除。
 //! - Tab 一律不吃。
 //!
@@ -28,10 +28,14 @@
 //!   改選中，[`Engine::focus`] 標出正在改選的字。
 //! - [`Engine::composed_text`] 是組字區的文字（不含字根）；失焦時 [`Engine::flush`] 只送出它。
 //!
-//! 錯字修正（只在整段組字時提供）：組字區中用 Space 或第一個選字鍵選到的字（`Auto`）是可修正的位置，
+//! 自動選字：常選的字（[`Engine::set_preferred`]）取代第一個候選當預設，候選順序與選字鍵不變
+//! （[`Engine::default_candidate`]）；已不在該碼的候選中時忽略。含萬用字元的碼與改選模式維持第一個。
+//! 送出時以 [`Engine::take_picks`] 回報選了哪些字；萬用字元查到的、錯字修正換過的、原樣字元不回報。
+//!
+//! 錯字修正（只在整段組字時提供）：組字區中選了預設候選的字（用 Space 或選字鍵，`Auto`）是可修正的位置，
 //! 候選是同碼字（最多 [`MAX_SAME_CODE`] 個），以及注音詞庫查到的同音字、近音字（聲調不同、
 //! ㄓㄔㄕ↔ㄗㄘㄙ，見 [`Homophones`]；要先以 [`CinEngine::homophones`] 給索引，表中查不到碼的字略過）。
-//! 用萬用字元、第 2 個以後的候選選到的字、改選過或修正過的字、原樣插入的字元都不列入。
+//! 用萬用字元、預設以外的候選選到的字、改選過或修正過的字、原樣插入的字元都不列入。
 //! 同音、近音字的修正連同碼一起換掉（用該字最短的碼）。
 
 use std::collections::HashMap;
@@ -40,7 +44,7 @@ use std::sync::Arc;
 use std::{fs, io};
 
 use super::bopomofo::Homophones;
-use super::{Alt, AltKind, Engine, EngineResponse, Fix, FixSlot, Key};
+use super::{Alt, AltKind, Engine, EngineResponse, Fix, FixSlot, Key, Pick, Preferred};
 
 /// 萬用字元。
 const WILDCARD: char = '*';
@@ -167,9 +171,9 @@ fn glob(pattern: &[char], text: &[char]) -> bool {
 /// 整段組字時，組字區中的字是怎麼來的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum How {
-    /// 用 Space 或第一個選字鍵選了第一個候選：可修正。
+    /// 選了預設候選（用 Space 或選字鍵）：可修正。
     Auto,
-    /// 選了第 2 個以後的候選、用萬用字元、改選過或修正過。
+    /// 選了預設以外的候選、用萬用字元、改選過或修正過。
     Chosen,
     /// 原樣插入的字元。
     Literal,
@@ -185,6 +189,8 @@ struct Slot {
     alts: Vec<(Alt, String)>,
     /// 用 [`Engine::apply_fixes`] 修正過的字：修正前的字與碼（[`Engine::revert_fixes`] 用）。
     before_fix: Option<(String, String)>,
+    /// 送出時怎麼計次（[`Pick::explicit`]）；`None` 不計（原樣字元、錯字修正換過的字）。
+    explicit: Option<bool>,
 }
 
 pub struct CinEngine {
@@ -202,6 +208,10 @@ pub struct CinEngine {
     homophones: Option<Arc<Homophones>>,
     /// 上一次改選前後的字（見 [`Engine::take_reselection`]）。
     reselected: Option<(String, String)>,
+    /// 常選的字（見 [`Engine::set_preferred`]）。
+    preferred: Arc<Preferred>,
+    /// 送出了、還沒取出的字（見 [`Engine::take_picks`]）。
+    picks: Vec<Pick>,
 }
 
 impl CinEngine {
@@ -216,6 +226,8 @@ impl CinEngine {
             reselect: false,
             homophones: None,
             reselected: None,
+            preferred: Arc::default(),
+            picks: Vec::new(),
         }
     }
 
@@ -240,12 +252,50 @@ impl CinEngine {
         self.code = code;
     }
 
+    /// 記下送出的一個字；萬用字元查到的不記。
+    fn add_pick(&mut self, code: &str, text: &str, explicit: bool) {
+        if self.table.uses_wildcard(code) {
+            return;
+        }
+        if let Some(default) = self.table.by_code.get(code).and_then(|l| l.first()) {
+            self.picks.push(Pick {
+                key: code.to_string(),
+                text: text.to_string(),
+                default: default.clone(),
+                explicit,
+            });
+        }
+    }
+
+    /// 送出組字區：記下送出的字並清除組字狀態。`raw` 是放在游標處一起送出的原始按鍵。
+    fn finish(&mut self, raw: &str) -> String {
+        let text = Self::text(&self.buffer[..self.cursor])
+            + raw
+            + &Self::text(&self.buffer[self.cursor..]);
+        for slot in std::mem::take(&mut self.buffer) {
+            if let Some(explicit) = slot.explicit {
+                self.add_pick(&slot.code, &slot.text, explicit);
+            }
+        }
+        self.clear();
+        text
+    }
+
+    /// 清除組字狀態；已送出、還沒取出的 `picks` 保留。
     fn clear(&mut self) {
         self.set_code(String::new());
         self.buffer.clear();
         self.cursor = 0;
         self.reselect = false;
         self.reselected = None;
+    }
+
+    /// 沒開整段組字時選第 `i` 個候選並送出；沒有這一個時回傳 `None`。
+    fn commit_candidate(&mut self, i: usize, explicit: bool) -> Option<EngineResponse> {
+        let text = self.candidates.get(i)?.clone();
+        let code = std::mem::take(&mut self.code);
+        self.add_pick(&code, &text, explicit);
+        Some(self.commit(text))
     }
 
     fn commit(&mut self, text: String) -> EngineResponse {
@@ -315,15 +365,17 @@ impl CinEngine {
             how: How::Literal,
             alts: Vec::new(),
             before_fix: None,
+            explicit: None,
         });
     }
 
-    /// 選第 `i` 個候選插入組字區；第一個候選算 `Auto`（萬用字元查到的除外）。
-    fn choose(&mut self, i: usize) {
+    /// 選第 `i` 個候選插入組字區；預設候選算 `Auto`（萬用字元查到的除外）。
+    /// `explicit`：用選字鍵選的，不是 Space 接受預設。
+    fn choose(&mut self, i: usize, explicit: bool) {
         let Some(text) = self.candidates.get(i).cloned() else {
             return;
         };
-        let how = if i == 0 && !self.table.uses_wildcard(&self.code) {
+        let how = if i == self.default_candidate() && !self.table.uses_wildcard(&self.code) {
             How::Auto
         } else {
             How::Chosen
@@ -341,6 +393,7 @@ impl CinEngine {
             how,
             alts,
             before_fix: None,
+            explicit: Some(explicit),
         });
     }
 
@@ -378,6 +431,7 @@ impl CinEngine {
             slot.text = text;
             slot.how = How::Chosen;
             slot.alts.clear();
+            slot.explicit = Some(true);
             self.reselect = false;
             self.candidates.clear();
             if changed {
@@ -397,11 +451,13 @@ impl CinEngine {
         }
         let mut commit = String::new();
         match key {
-            Key::Select(i) => self.choose(i),
+            Key::Select(i) => self.choose(i, true),
             Key::Char(c) => {
                 let is_input = self.table.is_key(c) || (c == WILDCARD && !self.code.is_empty());
                 match self.selkey_index(c) {
-                    Some(i) if !self.table.is_key(c) && i < self.candidates.len() => self.choose(i),
+                    Some(i) if !self.table.is_key(c) && i < self.candidates.len() => {
+                        self.choose(i, true);
+                    }
                     _ if is_input => {
                         if self.code.chars().count() < self.table.max_code_len {
                             let mut code = self.code.clone();
@@ -417,12 +473,10 @@ impl CinEngine {
             // 字根表用空白上字，沒有字根時空白就是空白，不當改選鍵。
             Key::Space if self.code.is_empty() => self.insert_literal(' '),
             Key::Down if self.code.is_empty() => self.start_reselect(),
-            Key::Space => self.choose(0),
+            Key::Space => self.choose(self.default_candidate(), false),
             Key::Enter => {
-                commit = Self::text(&self.buffer[..self.cursor])
-                    + &self.code
-                    + &Self::text(&self.buffer[self.cursor..]);
-                self.clear();
+                let raw = std::mem::take(&mut self.code);
+                commit = self.finish(&raw);
             }
             Key::Backspace => {
                 if !self.code.is_empty() {
@@ -484,16 +538,16 @@ impl Engine for CinEngine {
         }
         match key {
             Key::Select(i) => {
-                if let Some(text) = self.candidates.get(i).cloned() {
-                    return self.commit(text);
+                if let Some(r) = self.commit_candidate(i, true) {
+                    return r;
                 }
             }
             Key::Char(c) => {
                 if !self.table.is_key(c)
                     && let Some(i) = self.table.selkey.iter().position(|&k| k == c)
-                    && let Some(text) = self.candidates.get(i).cloned()
+                    && let Some(r) = self.commit_candidate(i, true)
                 {
-                    return self.commit(text);
+                    return r;
                 }
                 let is_input = self.table.is_key(c) || (c == WILDCARD && !self.code.is_empty());
                 if !is_input {
@@ -507,8 +561,8 @@ impl Engine for CinEngine {
                 }
             }
             Key::Space => {
-                if let Some(first) = self.candidates.first().cloned() {
-                    return self.commit(first);
+                if let Some(r) = self.commit_candidate(self.default_candidate(), false) {
+                    return r;
                 }
             }
             Key::Enter => {
@@ -533,6 +587,30 @@ impl Engine for CinEngine {
     /// 整段組字時是組字區的文字（不含字根）；否則是空字串。
     fn composed_text(&self) -> String {
         Self::text(&self.buffer)
+    }
+
+    /// 還沒選字的碼丟掉，不計次。
+    fn flush(&mut self) -> String {
+        self.finish("")
+    }
+
+    fn take_picks(&mut self) -> Vec<Pick> {
+        std::mem::take(&mut self.picks)
+    }
+
+    fn set_preferred(&mut self, preferred: Arc<Preferred>) {
+        self.preferred = preferred;
+    }
+
+    /// 常選字在候選中的位置；改選模式與萬用字元維持第一個。
+    fn default_candidate(&self) -> usize {
+        if self.reselect || self.table.uses_wildcard(&self.code) {
+            return 0;
+        }
+        self.preferred
+            .get(&self.code)
+            .and_then(|text| self.candidates.iter().position(|c| c == text))
+            .unwrap_or(0)
     }
 
     /// 表的 `%selkey`；沒有寫時用 1–9。
@@ -635,6 +713,7 @@ impl Engine for CinEngine {
                 how: How::Chosen,
                 alts: Vec::new(),
                 before_fix: Some((old.text.clone(), old.code.clone())),
+                explicit: None,
             };
         }
         self.buffered_response(String::new())
@@ -652,6 +731,8 @@ impl Engine for CinEngine {
                 slot.text = text.clone();
                 slot.code = code.clone();
                 slot.before_fix = None;
+                // 改回原本的字要計次，但不算使用者明確選的。
+                slot.explicit = Some(false);
             }
             start += len;
         }
@@ -1169,5 +1250,135 @@ mod tests {
         // 碼也換成「在」最短的碼 ad：改選時列出 ad 的候選。
         e.handle_key(Key::Left);
         assert_eq!(e.handle_key(Key::Down).candidates, ["在"]);
+    }
+
+    // ---- 自動選字 ----
+
+    fn prefer(e: &mut CinEngine, code: &str, text: &str) {
+        e.set_preferred(Arc::new(Preferred::from([(code.into(), text.into())])));
+    }
+
+    fn pick(key: &str, text: &str, default: &str, explicit: bool) -> Pick {
+        Pick {
+            key: key.into(),
+            text: text.into(),
+            default: default.into(),
+            explicit,
+        }
+    }
+
+    #[test]
+    fn space_takes_preferred_and_order_stays() {
+        for on in [false, true] {
+            let mut e = CinEngine::new(toy()).buffered(on);
+            prefer(&mut e, "ab", "菓");
+            let r = type_keys(&mut e, "ab");
+            assert_eq!(r.candidates, ["果", "菓"]);
+            assert_eq!(e.default_candidate(), 1);
+            let r = e.handle_key(Key::Space);
+            assert_eq!(r.commit + &r.preedit, "菓");
+            assert_eq!(e.default_candidate(), 0);
+            e.reset();
+            let r = type_keys(&mut e, "ab1");
+            assert_eq!(r.commit + &r.preedit, "果", "選字鍵照候選順序");
+            e.reset();
+            // 常選字已不在該碼的候選中。
+            prefer(&mut e, "ab", "東");
+            type_keys(&mut e, "ab");
+            assert_eq!(e.default_candidate(), 0);
+        }
+    }
+
+    #[test]
+    fn wildcard_and_reselect_keep_the_first() {
+        let mut e = buffered();
+        e.set_preferred(Arc::new(Preferred::from([
+            ("a*".into(), "東".into()),
+            ("ab".into(), "菓".into()),
+        ])));
+        type_keys(&mut e, "a*");
+        assert_eq!(e.default_candidate(), 0);
+        e.handle_key(Key::Esc);
+        type_keys(&mut e, "ab ");
+        assert_eq!(e.handle_key(Key::Down).candidates, ["果", "菓"]);
+        assert_eq!(e.default_candidate(), 0);
+        assert_eq!(e.handle_key(Key::Space).preedit, "果");
+    }
+
+    #[test]
+    fn picks_are_reported_when_sent_directly() {
+        let mut e = CinEngine::new(toy());
+        type_keys(&mut e, "ab ab2");
+        assert_eq!(
+            e.take_picks(),
+            [pick("ab", "果", "果", false), pick("ab", "菓", "果", true)]
+        );
+        // 萬用字元、Esc、Enter 送出原始碼都不計。
+        type_keys(&mut e, "a*2ab");
+        e.handle_key(Key::Esc);
+        type_keys(&mut e, "ab");
+        assert_eq!(e.handle_key(Key::Enter).commit, "ab");
+        assert!(e.take_picks().is_empty());
+    }
+
+    #[test]
+    fn buffered_picks_use_the_final_text() {
+        let mut e = buffered();
+        // 果（改選成菓）、木、標點、萬用字元查到的、還沒選字的碼。
+        type_keys(&mut e, "ab ");
+        keys(&mut e, &[Key::Down, Key::Select(1)]);
+        type_keys(&mut e, "c ，a*2ab");
+        assert!(e.take_picks().is_empty(), "送出才計");
+        assert_eq!(e.handle_key(Key::Enter).commit, "菓木，果ab");
+        let want = [pick("ab", "菓", "果", true), pick("c", "木", "木", false)];
+        assert_eq!(e.take_picks(), want);
+        // 失焦收尾也計；Esc 清掉的不計。
+        type_keys(&mut e, "ab2c ab");
+        assert_eq!(e.flush(), "菓木");
+        assert_eq!(e.take_picks(), want);
+        type_keys(&mut e, "ab2");
+        e.handle_key(Key::Esc);
+        assert!(e.take_picks().is_empty());
+    }
+
+    /// 學到的預設仍可做錯字修正（`Auto`），改回原字算 `Chosen`。
+    #[test]
+    fn learned_default_is_auto_and_original_is_chosen() {
+        for (keys, how) in [("ab ", How::Auto), ("ab2", How::Auto), ("ab1", How::Chosen)] {
+            let mut e = buffered();
+            prefer(&mut e, "ab", "菓");
+            type_keys(&mut e, keys);
+            assert_eq!(e.buffer[0].how, how, "{keys}");
+            assert_eq!(e.fix_slots().len(), usize::from(how == How::Auto));
+        }
+    }
+
+    /// 錯字修正換過的字不計；復原後要計，但不算明確選的；修正後又改選的算明確選的。
+    #[test]
+    fn fixed_chars_are_not_picks() {
+        let fix = |from: &str, to: &str| Fix {
+            start: 0,
+            from: from.into(),
+            to: to.into(),
+            source: super::super::FixSource::Local,
+        };
+        let fixed = || {
+            let mut e = buffered();
+            type_keys(&mut e, "ab1");
+            assert_eq!(e.apply_fixes(&[fix("果", "菓")]).preedit, "菓");
+            e
+        };
+        let mut e = fixed();
+        e.handle_key(Key::Enter);
+        assert!(e.take_picks().is_empty());
+
+        let mut e = fixed();
+        assert_eq!(e.revert_fixes(&[fix("菓", "果")]).preedit, "果");
+        e.handle_key(Key::Enter);
+        assert_eq!(e.take_picks(), [pick("ab", "果", "果", false)]);
+
+        let mut e = fixed();
+        keys(&mut e, &[Key::Down, Key::Select(1), Key::Enter]);
+        assert_eq!(e.take_picks(), [pick("ab", "菓", "果", true)]);
     }
 }

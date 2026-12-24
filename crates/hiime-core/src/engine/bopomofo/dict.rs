@@ -7,13 +7,14 @@
 //!
 //! 詞語檔的詞（見 [`crate::words`]）：
 //! - 使用者詞以 [`Dictionary::add_words`] 加進來，照常參與組句。
-//! - 內建詞以 [`Dictionary::add_candidate_words`] 加進來，只當候選：不參與組句，也不當錯字修正的
-//!   同音、近音候選；錯字修正經 `extra_scores`（[`Dictionary::scored_words`]）仍認得它們。
+//! - 內建詞以 [`Dictionary::add_candidate_words`] 加進來，只當候選：不參與組句（常選而成為預設的除外，
+//!   見 [`Dictionary::walk`]），也不當錯字修正的同音、近音候選；錯字修正經 `extra_scores`（[`Dictionary::scored_words`]）仍認得它們。
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::{fs, io};
 
+use crate::engine::{Pick, Preferred};
 use crate::words::WordList;
 
 /// 詞庫裡找不到單一音節時的保底分數（正常輸入不會發生，見 [`Dictionary::walk`]）。
@@ -24,6 +25,9 @@ pub const USER_WORD_SCORE: f64 = -4.5;
 /// 只當候選的詞（內建詞語）給錯字修正判斷用的分數；這些詞不參與組句。要夠高，打出「台尼」
 /// （台 -2.87、尼 -4.06）時錯字修正才會提示「尼→泥」（換成台泥要高出 1.0 以上）。
 const CANDIDATE_WORD_SCORE: f64 = -5.5;
+/// 多音節常選詞比原本的組句結果多出的分數，乘以音節數平方（見 [`Dictionary::walk`]）。只用來贏過同分，
+/// 要遠小於詞庫分數的差距。
+const PREFERRED_BONUS: f64 = 1e-6;
 /// 推導讀音時最多列出幾種組合，超過就只取每個字最常用的讀音。
 const MAX_DERIVED_READINGS: usize = 16;
 
@@ -33,6 +37,8 @@ pub struct Node {
     pub start: usize,
     pub len: usize,
     pub phrase: String,
+    /// 使用者從候選清單選的（不是組句或錯字修正的結果）。
+    pub explicit: bool,
 }
 
 impl Node {
@@ -197,7 +203,32 @@ impl Dictionary {
     /// `pins` 是使用者已選定的詞：與某個 pin 重疊的邊只允許剛好是該 pin 本身，
     /// 所以結果一定包含所有 pin。每個單一音節都保證有邊（詞庫查不到時以讀音本身保底），
     /// 因此一定找得到完整路徑。
-    pub fn walk(&self, readings: &[String], pins: &[Node]) -> Vec<Node> {
+    ///
+    /// `preferred` 是常選的詞，取代同一段讀音原本的組句結果（pin 仍優先）；已不在該讀音的候選中時忽略。
+    /// - 單音節沿用第一名的分數，斷詞不變。
+    /// - 多音節的分數是單獨這段讀音原本的最佳總分，再加一點點（[`PREFERRED_BONUS`]）：拆開分數較高的詞與
+    ///   原本只當候選的詞都組得出來，又不會搶走鄰近的字。長的加得多，才不會輸給裡面較短的常選詞。
+    pub fn walk(&self, readings: &[String], pins: &[Node], preferred: &Preferred) -> Vec<Node> {
+        self.best_path(readings, pins, preferred).1
+    }
+
+    /// `phrase` 是否在這段讀音的候選中（含只當候選的詞）。
+    fn has_phrase(&self, key: &str, phrase: &String) -> bool {
+        let entries = self.entries.get(key);
+        entries.is_some_and(|l| l.iter().any(|(p, _)| p == phrase))
+            || self
+                .candidate_only
+                .get(key)
+                .is_some_and(|l| l.contains(phrase))
+    }
+
+    /// [`Self::walk`] 的總分與結果。
+    fn best_path(
+        &self,
+        readings: &[String],
+        pins: &[Node],
+        preferred: &Preferred,
+    ) -> (f64, Vec<Node>) {
         let n = readings.len();
         // scores[i]／best[i]：覆蓋前 i 個音節的最高總分與該路徑的最後一段。
         let mut scores = vec![f64::NEG_INFINITY; n + 1];
@@ -211,22 +242,40 @@ impl Dictionary {
                 }
                 let edge = match pins.iter().find(|p| p.overlaps(start, end)) {
                     Some(pin) if pin.start == start && pin.len == len => {
-                        Some((pin.phrase.clone(), 0.0))
+                        Some((&pin.phrase, 0.0, pin.explicit))
                     }
                     Some(_) => None,
-                    None => match self.phrases(&readings[start..end]).first() {
-                        Some((phrase, score)) => Some((phrase.clone(), *score)),
-                        None if len == 1 => Some((readings[start].clone(), MISSING_SCORE)),
-                        None => None,
-                    },
+                    None => {
+                        let key = readings[start..end].join("-");
+                        let first = self.entries.get(&key).and_then(|l| l.first());
+                        let learned = preferred.get(&key).filter(|p| self.has_phrase(&key, p));
+                        match (learned, first) {
+                            (Some(phrase), _) if len > 1 => {
+                                let span = &readings[start..end];
+                                let (score, _) = self.best_path(span, &[], &Preferred::new());
+                                let bonus = PREFERRED_BONUS * (len * len) as f64;
+                                Some((phrase, score + bonus, false))
+                            }
+                            (learned, Some((phrase, score))) => {
+                                Some((learned.unwrap_or(phrase), *score, false))
+                            }
+                            (_, None) if len == 1 => Some((&readings[start], MISSING_SCORE, false)),
+                            (_, None) => None,
+                        }
+                    }
                 };
-                let Some((phrase, score)) = edge else {
+                let Some((phrase, score, explicit)) = edge else {
                     continue;
                 };
                 let total = scores[start] + score;
                 if total > scores[end] {
                     scores[end] = total;
-                    best[end] = Some(Node { start, len, phrase });
+                    best[end] = Some(Node {
+                        start,
+                        len,
+                        phrase: phrase.clone(),
+                        explicit,
+                    });
                 }
             }
         }
@@ -237,7 +286,33 @@ impl Dictionary {
             nodes.push(node);
         }
         nodes.reverse();
-        nodes
+        (scores[n], nodes)
+    }
+
+    /// 送出組句結果 `nodes` 時要計次的字詞：對齊詞界、長度不超過最長詞的每一段讀音。跨好幾個詞的也算，
+    /// 「台泥」改回「台」＋「尼」時才會算進同一組。原預設是單獨這段讀音的組句結果，不受固定的詞、
+    /// 常選的詞與前後文影響。只有剛好是使用者選的那個詞才算明確選字。
+    pub(super) fn picks(&self, readings: &[String], nodes: &[Node]) -> Vec<Pick> {
+        let mut out = Vec::new();
+        for (i, first) in nodes.iter().enumerate() {
+            let mut text = String::new();
+            for (j, node) in nodes.iter().enumerate().skip(i) {
+                let end = node.start + node.len;
+                if end - first.start > self.max_len {
+                    break;
+                }
+                text.push_str(&node.phrase);
+                let span = &readings[first.start..end];
+                let default = self.walk(span, &[], &Preferred::new());
+                out.push(Pick {
+                    key: span.join("-"),
+                    text: text.clone(),
+                    default: default.into_iter().map(|n| n.phrase).collect(),
+                    explicit: i == j && node.explicit,
+                });
+            }
+        }
+        out
     }
 
     /// 游標處的候選：結束於游標的各長度詞（游標在最前面時改用從頭開始的詞），
@@ -260,6 +335,7 @@ impl Dictionary {
                     start,
                     len,
                     phrase: phrase.clone(),
+                    explicit: true,
                 });
             }
         }
@@ -336,7 +412,10 @@ _punctuation_list ， 0.0
     fn walk_prefers_best_total_score() {
         let d = Dictionary::parse(FIXTURE);
         // 你好 (-5) 勝過 你 + 好 (-6)。
-        assert_eq!(text(&d.walk(&readings("ㄋㄧˇ-ㄏㄠˇ"), &[])), "你好");
+        assert_eq!(
+            text(&d.walk(&readings("ㄋㄧˇ-ㄏㄠˇ"), &[], &Preferred::new())),
+            "你好"
+        );
     }
 
     #[test]
@@ -346,8 +425,12 @@ _punctuation_list ， 0.0
             start: 0,
             len: 1,
             phrase: "妳".into(),
+            explicit: true,
         };
-        assert_eq!(text(&d.walk(&readings("ㄋㄧˇ-ㄏㄠˇ"), &[pin])), "妳好");
+        assert_eq!(
+            text(&d.walk(&readings("ㄋㄧˇ-ㄏㄠˇ"), &[pin], &Preferred::new())),
+            "妳好"
+        );
     }
 
     #[test]
@@ -392,7 +475,7 @@ _punctuation_list ， 0.0
         // 打 ㄊㄞˊ-ㄋㄧˊ 有「台泥」候選，組句也選它。
         let r = readings("ㄊㄞˊ-ㄋㄧˊ");
         assert_eq!(d.candidates(&r, 2)[0].phrase, "台泥");
-        assert_eq!(text(&d.walk(&r, &[])), "台泥");
+        assert_eq!(text(&d.walk(&r, &[], &Preferred::new())), "台泥");
     }
 
     #[test]
@@ -469,7 +552,7 @@ _punctuation_list ， 0.0
         );
         d.add_candidate_words(&words("久元\n"));
         let r = readings("ㄐㄧㄡˇ-ㄩㄢˊ");
-        assert_eq!(text(&d.walk(&r, &[])), "九元");
+        assert_eq!(text(&d.walk(&r, &[], &Preferred::new())), "九元");
         // 候選排在同讀音的一般詞之後。
         let at_end: Vec<_> = d.candidates(&r, 2).into_iter().map(|n| n.phrase).collect();
         assert_eq!(at_end, ["九元", "久元", "元"]);
@@ -482,7 +565,7 @@ _punctuation_list ， 0.0
             .into_iter()
             .find(|n| n.phrase == "久元")
             .unwrap();
-        assert_eq!(text(&d.walk(&r, &[pin])), "久元");
+        assert_eq!(text(&d.walk(&r, &[pin], &Preferred::new())), "久元");
     }
 
     #[test]
@@ -492,6 +575,52 @@ _punctuation_list ， 0.0
         let r = readings("ㄊㄞˊ-ㄋㄧˊ");
         assert_eq!(d.candidates(&r, 2)[0].phrase, "台泥");
         // 組句仍是兩個單字，不是詞。
-        assert_eq!(d.walk(&r, &[]).len(), 2);
+        assert_eq!(d.walk(&r, &[], &Preferred::new()).len(), 2);
+    }
+
+    fn learned(pairs: &[(&str, &str)]) -> Preferred {
+        let pairs = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        pairs.collect()
+    }
+
+    /// 拆成單字分數較高（−4.4，比使用者詞的 −4.5 還高）的詞，以及包含較短常選詞的詞，學會後都組得出來。
+    #[test]
+    fn preferred_word_beats_its_own_split() {
+        let d = Dictionary::parse(
+            "ㄌㄧㄠˇ 了 -2.6\nㄉㄜ˙ 的 -1.8\nㄌㄧㄠˇ-ㄉㄜ˙ 了得 -5.7\n\
+             ㄌㄧㄠˇ-ㄉㄜ˙-ㄉㄜ˙ 了得得 -9.0\n",
+        );
+        let short = ("ㄌㄧㄠˇ-ㄉㄜ˙", "了得");
+        let long = ("ㄌㄧㄠˇ-ㄉㄜ˙-ㄉㄜ˙", "了得得");
+        let r = readings(long.0);
+        assert_eq!(text(&d.walk(&r[..2], &[], &Preferred::new())), "了的");
+        assert_eq!(text(&d.walk(&r[..2], &[], &learned(&[short]))), "了得");
+        assert_eq!(text(&d.walk(&r, &[], &learned(&[short]))), "了得的");
+        assert_eq!(text(&d.walk(&r, &[], &learned(&[short, long]))), "了得得");
+    }
+
+    /// 學會的詞不搶鄰近的字。
+    #[test]
+    fn preferred_word_keeps_neighboring_segmentation() {
+        let d = Dictionary::parse(
+            "ㄉㄜ˙ 的 -1.8\nㄏㄨㄚˋ 化 -3.2\nㄗㄨㄛˋ 作 -2.9\nㄉㄜ˙-ㄏㄨㄚˋ 的話 -3.4\n\
+             ㄏㄨㄚˋ-ㄗㄨㄛˋ 畫作 -4.8\nㄏㄨㄚˋ-ㄗㄨㄛˋ 化作 -5.6\n",
+        );
+        let p = learned(&[("ㄏㄨㄚˋ-ㄗㄨㄛˋ", "化作")]);
+        let r = readings("ㄉㄜ˙-ㄏㄨㄚˋ-ㄗㄨㄛˋ");
+        assert_eq!(text(&d.walk(&r[1..], &[], &p)), "化作");
+        assert_eq!(text(&d.walk(&r, &[], &p)), "的話作");
+    }
+
+    /// 常選的詞已從詞語檔刪掉（不在候選中）時忽略，單音節、多音節都一樣。
+    #[test]
+    fn preferred_words_no_longer_listed_are_ignored() {
+        let p = learned(&[("ㄊㄞˊ-ㄋㄧˊ", "台泥"), ("ㄋㄧˊ", "尼")]);
+        let r = readings("ㄊㄞˊ-ㄋㄧˊ");
+        let mut d = Dictionary::parse(&format!("{TAI_NI}ㄊㄞˊ-ㄋㄧˊ 抬泥 -9.0\n"));
+        assert_eq!(d.walk(&r, &[], &p), d.walk(&r, &[], &Preferred::new()));
+        d.add_candidate_words(&words("台泥\n"));
+        assert_eq!(d.walk(&r, &[], &p).len(), 1);
+        assert_eq!(text(&d.walk(&r, &[], &p)), "台泥");
     }
 }

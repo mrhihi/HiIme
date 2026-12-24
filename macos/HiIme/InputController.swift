@@ -164,6 +164,8 @@ final class InputController: IMKInputController {
     private var preedit = ""
     private var candidates: [String] = []
     private var page = 0
+    /// 按 Space 會選的候選索引；大於 0 表示常選的字取代了第一個。
+    private var defaultCandidate = 0
     /// 關聯字詞清單，第 N 個用 ⌥N 或滑鼠帶入。
     private var suggestions: [ImeSuggestion] = []
     /// 組字區中標示的錯字修正（preedit 的 UTF-16 範圍）。
@@ -387,6 +389,7 @@ final class InputController: IMKInputController {
                 candidates = r.candidates
                 page = 0
             }
+            defaultCandidate = Int(r.defaultCandidate)
             render(client)
         }
         showPanel(client)
@@ -611,24 +614,39 @@ final class InputController: IMKInputController {
         }
     }
 
+    /// 常選的字取代第一個候選當預設時加底色；它不在這一頁時（不自動翻頁，選字鍵的對應才不會變）在行尾
+    /// 寫出 Space 會選的字。
     private func candidateLine() -> NSAttributedString {
         let start = page * pageSize
+        let end = min(start + pageSize, candidates.count)
         let text = NSMutableAttributedString()
         let font = NSFont.systemFont(ofSize: 16)
-        for (i, c) in candidates[start..<min(start + pageSize, candidates.count)].enumerated() {
+        for (i, c) in candidates[start..<end].enumerated() {
             let label = i < selectKeys.count
                 ? String(selectKeys[selectKeys.index(selectKeys.startIndex, offsetBy: i)]) : " "
             text.append(NSAttributedString(string: label, attributes: [
                 .font: font, .foregroundColor: NSColor.secondaryLabelColor,
             ]))
-            text.append(NSAttributedString(string: " \(c)   ", attributes: [
-                .font: font, .foregroundColor: NSColor.labelColor,
-            ]))
+            text.append(NSAttributedString(string: " ", attributes: [.font: font]))
+            var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor]
+            if defaultCandidate > 0, start + i == defaultCandidate {
+                attributes[.backgroundColor] = NSColor.controlAccentColor.withAlphaComponent(0.3)
+            }
+            text.append(NSAttributedString(string: c, attributes: attributes))
+            text.append(NSAttributedString(string: "   ", attributes: [.font: font]))
         }
         let pages = (candidates.count + pageSize - 1) / pageSize
         if pages > 1 {
             text.append(NSAttributedString(string: "\(page + 1)/\(pages) ◀▶", attributes: [
                 .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor,
+            ]))
+        }
+        if defaultCandidate > 0, candidates.indices.contains(defaultCandidate), !(start..<end).contains(defaultCandidate) {
+            text.append(NSAttributedString(string: "   Space ", attributes: [
+                .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor,
+            ]))
+            text.append(NSAttributedString(string: candidates[defaultCandidate], attributes: [
+                .font: font, .foregroundColor: NSColor.labelColor,
             ]))
         }
         return text
@@ -791,6 +809,7 @@ final class InputController: IMKInputController {
         preedit = ""
         candidates = []
         page = 0
+        defaultCandidate = 0
         suggestions = []
         marks = []
         fixSelected = -1

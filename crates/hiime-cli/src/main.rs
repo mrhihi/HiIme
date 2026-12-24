@@ -18,6 +18,8 @@
 //! 常修正的錯字加 `(常錯)`），自動改過的字印出 `已改=原字→改成@位置`；
 //! Tab 選修正、Enter 套用。`cin` 的 `--buffered true` 開啟整段組字。
 //!
+//! 選過的字在同一次執行中會計次（只放記憶體），常選的字取代第一個候選時印出 `預設=丙`。
+//!
 //! `--words-dir` 是內建詞語目錄（內建詞語、拒收清單與簡體字，見 [`hiime_core::words`]），`--words` 是
 //! 使用者詞語檔；兩者都可省略，詞語加進 `--dict` 的詞庫。
 //!
@@ -141,6 +143,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
             if !r.candidates.is_empty() {
                 line.push_str(&format!(" 候選={}", r.candidates.join(" ")));
+            }
+            if s.default_candidate > 0 {
+                line.push_str(&format!(" 預設={}", r.candidates[s.default_candidate]));
             }
             let show = |m: &hiime_core::session::Mark, index: usize| {
                 let from: String = r.preedit.chars().skip(m.start).take(m.len).collect();
