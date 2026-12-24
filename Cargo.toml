@@ -3,6 +3,6 @@ resolver = "3"
 members = ["crates/hiime-core", "crates/hiime-ffi", "crates/hiime-cli", "crates/uniffi-bindgen", "xtask"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 license = "MIT"
