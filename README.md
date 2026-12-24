@@ -77,7 +77,7 @@ Sidebar pages:
   - retention in days (default 90) and the maximum number of entries (default 2000);
   - learning statistics: learned entries, and how often local words and AI words were adopted (see "Learning" below);
   - "清除學習紀錄…" (clear learning data): clears immediately after confirmation, without pressing Save.
-- **顯示 (Display)**: apps in which a cursor mark is drawn inside the composing text.
+- **顯示 (Display)**: whether suggestions still appear after Backspace while composing (on by default), and apps in which a cursor mark is drawn inside the composing text.
 
 Each row of an app list shows the app's icon, name and bundle id, and the bundle id can be edited in place. "新增 App" (add app) lets you pick a running app, choose one from /Applications, or type a bundle id. The window remembers its size and position.
 
@@ -138,7 +138,7 @@ The top line of the input method menu shows the AI status: the active profile an
 As you type, the bottom of the candidate window lists up to 7 short words that can come next. For example, typing 「會議」 lists 「會議**室**」 and 「會議**記錄**」, with the part to be added in bold. Press the Option+number shown on the right, or click the row, to insert it; the next batch then appears.
 
 - Sources, in order: words you picked or typed before in a similar context (see "Learning" below), then the dictionary (including the built-in words and your own), at most 5 from the two together. AI words arrive a little later and are added at the end with a small gray "AI" tag, so the numbers already shown never change. AI words with simplified characters, or that are Mainland terms, are left out.
-- The list is rebuilt whenever the text changes. It closes when you send with Enter, press Esc, or the text ends with punctuation. While composing, the first Esc only closes the list; the next one clears the composition.
+- The list is rebuilt whenever the text changes. It closes when you send with Enter, press Esc, or the text ends with punctuation. It also closes when nothing is left to send after you press Backspace, and comes back once you type again. While something is still being composed, the list stays by default; you can turn that off in Settings → 顯示 (Display). While composing, the first Esc only closes the list; the next one clears the composition.
 - After function words such as 的, 了 or 是, the dictionary usually has nothing useful to add, so only learned words and AI words appear.
 - It works without AI; you just do not get the AI words. Nothing is shown in password fields, in apps whose context is not recorded, or while AI is paused.
 

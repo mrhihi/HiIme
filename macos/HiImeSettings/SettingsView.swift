@@ -42,7 +42,7 @@ final class SettingsModel: ObservableObject {
                                 profiles: [], ime: [], apps: [],
                                 correction: CorrectionSettings(enabled: false, useAi: true,
                                                                autoLearned: false, autoRules: []),
-                                inlineApps: [],
+                                inlineApps: [], suggestAfterBackspace: true,
                                 words: WordSettings(includeBuiltin: true, file: ""))
             loadError = "設定檔無法讀取，請先修正 \(hiimeConfigPath)：\n\(errorMessage(error))"
         }
@@ -1074,6 +1074,10 @@ private struct DisplayPage: View {
 
     var body: some View {
         Form {
+            Section("關聯字詞") {
+                Toggle("組字中按 Backspace 時仍顯示建議", isOn: $model.settings.suggestAfterBackspace)
+                Note("關閉後，組字中按 Backspace 就收起建議，再打字才重新列出。沒有待送出的字時，按 Backspace 一律不顯示。")
+            }
             Section {
                 AppList(items: $model.settings.inlineApps)
             } header: {

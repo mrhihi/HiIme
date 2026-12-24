@@ -76,6 +76,9 @@ pub struct Display {
     /// 這些 App（bundle id）在游標不在最後時，於組字文字的游標處放「|」：
     /// 終端機不畫組字文字的樣式，也不畫組字中的游標。
     pub inline_apps: Vec<String>,
+    /// 組字中按 Backspace、組字區還有內容時，是否照常列出關聯字詞；關閉時按 Backspace 就收起。
+    /// 組字區空了一律不列。
+    pub suggest_after_backspace: bool,
 }
 
 impl Default for Display {
@@ -93,6 +96,7 @@ impl Default for Display {
             ]
             .map(String::from)
             .to_vec(),
+            suggest_after_backspace: true,
         }
     }
 }
@@ -697,9 +701,11 @@ cin = "remote"
                 .iter()
                 .any(|a| a == "com.apple.Terminal")
         );
+        assert!(c.display.suggest_after_backspace);
         assert!(!toml::to_string(&c).unwrap().contains("display"));
         let c = Config::parse("[display]\ninline_apps = [\"x.y\"]\n").unwrap();
         assert_eq!(c.display.inline_apps, ["x.y"]);
+        assert!(c.display.suggest_after_backspace, "沒寫的欄位用預設值");
         assert!(toml::to_string(&c).unwrap().contains("inline_apps"));
     }
 }

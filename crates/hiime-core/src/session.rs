@@ -4,13 +4,15 @@
 //! 關聯字詞：依「已輸入的文字」（目前這段已送出的文字 + 引擎的 [`Engine::composed_text`]，不含未完成的
 //! 符號或字根）列出可以接在後面的短詞，最多 [`MAX_SHOWN`] 個，外殼顯示成下拉清單。
 //! - 文字改變（組好的句子變了，或送出了文字）就重算；只動未完成的符號或字根不重算。
+//!   Backspace 例外：按了之後組字區是空的就只收起，免得每刪一個字就跳出清單；還有內容（含未完成的符號或字根）
+//!   時照常，`[display] suggest_after_backspace` 關閉時也收起。
 //! - 來源依序是：學習紀錄（最多 [`LEARNED_MAX`] 個）、詞庫（見 [`crate::assoc`]），兩者合計最多
 //!   [`LOCAL_MAX`] 個；AI 的結果回來後接在最後面，已顯示的項目不重排，Option+N 才不會對到別的詞。
 //! - 每一項是「已輸入的部分」和「要補上的部分」（[`ListItem`]），帶入時只送出補上的部分。
 //! - Option+1..9：帶入第 N 個。組字中（候選窗開著、有未完成的符號也可以）先送出組好的句子
 //!   （不含未完成的符號或字根，同 [`Session::flush`]），再接上選的詞，然後列出下一批。
-//! - 收起清單：按 Enter 送出句子、按 Esc、結尾是標點或空白，或按了交給 App 的其他非文字鍵。收起後
-//!   文字沒變就不再出現。沒有未完成的符號、候選窗也沒開時，Esc 只收清單，不清組字區；清單已收起才
+//! - 收起清單：按 Enter 送出句子、按 Esc、按 Backspace（見上）、結尾是標點或空白，或按了交給 App 的
+//!   其他非文字鍵。收起後文字沒變就不再出現。沒有未完成的符號、候選窗也沒開時，Esc 只收清單，不清組字區；清單已收起才
 //!   交給引擎。
 //! - 外殼讀到的游標前文和清單所接的文字對不上時（例如用滑鼠移動了游標）也收起，見
 //!   [`Session::set_text_before`]。
@@ -752,9 +754,16 @@ impl Session {
             self.learn_fix(&before, &after, true);
         }
         let r = if r.consumed {
-            // Enter 送出句子、Esc 清掉組字後收起清單；Enter 在候選窗中是選字，不送出。
-            let show = !(key == Key::Esc || key == Key::Enter && !r.commit.is_empty());
+            // Backspace 後組字區空了，或設定不列時收起清單。
+            let close = key == Key::Backspace
+                && (r.preedit.is_empty() || !self.config.display.suggest_after_backspace);
+            // Enter 送出句子、Esc 清掉組字後也收起；Enter 在候選窗中是選字，不送出。
+            let show = !(close || key == Key::Esc || key == Key::Enter && !r.commit.is_empty());
             self.apply_engine(&r, show);
+            if close {
+                // 只刪掉未完成的符號或字根時句子沒變，apply_engine 不會收。
+                self.clear_suggestions();
+            }
             // 自動改字可能在 apply_engine 中改了組字區。
             EngineResponse {
                 preedit: self.preedit.clone(),
@@ -770,14 +779,15 @@ impl Session {
                 Key::Char(c) => self.on_text(&c.to_string(), true),
                 Key::Space => self.on_text(" ", true),
                 // 上下文跟著 App 中的文字：Backspace 刪掉目前這段的最後一個字，回合收集的內容不可靠，
-                // 重新開始收集；其他按鍵（Enter、方向鍵…）結束回合、開始新的一段並收起清單。
+                // 重新開始收集，並收起清單（不重列，免得每刪一個字就跳一次）；其他按鍵（Enter、方向鍵…）
+                // 結束回合、開始新的一段並收起清單。
                 Key::Backspace => {
                     self.context.backspace(&self.app, Instant::now());
                     if let Some(text) = &mut self.text_before {
                         text.pop();
                     }
                     self.restart_episode();
-                    self.refresh_suggestions();
+                    self.clear_suggestions();
                 }
                 _ => {
                     self.finish_episode();
@@ -989,7 +999,7 @@ impl Session {
     }
 
     /// 一個按鍵之後：送出的文字（可能為空）記入快取；文字有變時更新錯字修正、回合與清單。
-    /// `show` 為假時（送出句子、Esc、失焦）只收起清單，不列新的。
+    /// `show` 為假時（送出句子、Esc、Backspace 要收起時、失焦）只收起清單，不列新的。
     fn on_text(&mut self, commit: &str, show: bool) {
         if !commit.is_empty() {
             self.context
@@ -1603,9 +1613,67 @@ mod tests {
         // 文字變了就重算，不必等清單用完。
         assert_eq!(s.handle_key(Key::Space, NONE).engine.commit, "火");
         assert_eq!(view(&s), ["木"]);
-        // 交給 App 的 Backspace 刪掉「火」。
+        // 交給 App 的 Backspace 刪掉「火」：收起清單，再打字才重新列出。
         assert!(!s.handle_key(Key::Backspace, NONE).engine.consumed);
+        assert!(view(&s).is_empty());
+        type_keys(&mut s, "a ");
         assert_eq!(view(&s).len(), LOCAL_MAX);
+    }
+
+    /// 關閉 `suggest_after_backspace`：組字中按 Backspace（刪字或只刪字根）就收起，再打字才列出。
+    #[test]
+    fn backspace_closes_the_list_when_turned_off() {
+        let engine = CinEngine::new(CinTable::parse(TOY).unwrap()).buffered(true);
+        let config = Config::parse("[display]\nsuggest_after_backspace = false\n").unwrap();
+        let mut s = Session::new(Box::new(engine), "cin", config, None);
+        s.set_assoc(toy_assoc());
+        type_keys(&mut s, "a d ");
+        assert_eq!(view(&s), ["木"]);
+        let r = s.handle_key(Key::Backspace, NONE);
+        assert_eq!(r.engine.preedit, "日");
+        assert!(r.suggestions.is_empty(), "刪字");
+        type_keys(&mut s, "d ");
+        assert_eq!(view(&s), ["木"]);
+        type_keys(&mut s, "a");
+        let r = s.handle_key(Key::Backspace, NONE);
+        assert_eq!(r.engine.preedit, "日火");
+        assert!(r.suggestions.is_empty(), "只刪字根");
+    }
+
+    /// 選字就送出的字根表：刪掉最後一個字根後沒有待送出的內容，收起；還有字根時清單不變。
+    #[test]
+    fn backspace_deleting_last_root_closes_the_list() {
+        let mut s = session();
+        s.set_assoc(toy_assoc());
+        type_keys(&mut s, "a ab");
+        let r = s.handle_key(Key::Backspace, NONE);
+        assert!(!r.engine.preedit.is_empty());
+        assert_eq!(r.suggestions.len(), LOCAL_MAX);
+        let r = s.handle_key(Key::Backspace, NONE);
+        assert_eq!(r.engine.preedit, "");
+        assert!(r.suggestions.is_empty());
+    }
+
+    /// 整段組字：刪到還有字時照常更新清單，刪空就收起；只刪字根時清單不變。
+    #[test]
+    fn backspace_emptying_composition_closes_the_list() {
+        let engine = CinEngine::new(CinTable::parse(TOY).unwrap()).buffered(true);
+        let mut s = Session::new(Box::new(engine), "cin", Config::default(), None);
+        s.set_assoc(toy_assoc());
+        s.set_text_before(Some("日".into()));
+        type_keys(&mut s, "a d ");
+        assert_eq!(view(&s), ["木"]);
+        type_keys(&mut s, "a");
+        let r = s.handle_key(Key::Backspace, NONE);
+        assert_eq!(r.engine.preedit, "日火");
+        assert_eq!(view(&s), ["木"], "只刪字根");
+        let r = s.handle_key(Key::Backspace, NONE);
+        assert_eq!(r.engine.preedit, "日");
+        assert_eq!(view(&s).len(), LOCAL_MAX, "還有字");
+        let r = s.handle_key(Key::Backspace, NONE);
+        assert!(r.engine.consumed);
+        assert_eq!(r.engine.preedit, "");
+        assert!(r.suggestions.is_empty(), "刪空");
     }
 
     #[test]
@@ -1906,6 +1974,37 @@ mod tests {
         assert_eq!(last_context(&calls), pair("日日", "木"));
     }
 
+    /// 沒打過字，只在已有文字的欄位按 Backspace：不列清單，也不送 AI 請求。
+    #[tokio::test(start_paused = true)]
+    async fn idle_backspace_lists_nothing() {
+        let (mut s, _, calls) = mock_session(&["火"]);
+        s.set_assoc(toy_assoc());
+        for text in ["日日日", "日日", "日"] {
+            s.set_text_before(Some(text.into()));
+            let r = s.handle_key(Key::Backspace, NONE);
+            assert!(!r.engine.consumed);
+            assert!(r.suggestions.is_empty(), "{text}");
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    /// Backspace 取消等待中的請求；已經回來的舊結果也不再打開清單。
+    #[tokio::test(start_paused = true)]
+    async fn backspace_cancels_ai_request() {
+        let (mut s, results, calls) = mock_session(&["火"]);
+        type_keys(&mut s, "a a ");
+        s.handle_key(Key::Backspace, NONE);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(calls.lock().unwrap().is_empty());
+        type_keys(&mut s, "a ");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let (g, r) = results.lock().unwrap().pop().unwrap();
+        s.handle_key(Key::Backspace, NONE);
+        assert!(s.on_suggestions(g, r).is_none());
+        assert!(s.suggestions.is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn context_chars_limits_request() {
         let (mut s, _, calls) = mock_session(&["火"]);
@@ -1971,7 +2070,7 @@ mod tests {
         for _ in 0..5 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             s.handle_key(Key::Char('a'), NONE); // preedit：甲
-            s.handle_key(Key::Backspace, NONE); // preedit 清空
+            s.handle_key(Key::Esc, NONE); // preedit 清空
         }
         assert_eq!(s.generation(), generation);
         tokio::time::sleep(Duration::from_millis(1000)).await;

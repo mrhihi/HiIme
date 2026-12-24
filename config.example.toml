@@ -36,7 +36,10 @@ auto_learned = false         # 學到的常修正錯字在情境吻合、套用 
 
 # 這些 App 在組字文字的游標處放「|」（終端機不畫組字中的游標，移動游標改字時才看得到位置）。
 # 不寫時用內建的常見終端機清單。
+# suggest_after_backspace：組字中按 Backspace、組字區還有內容時照常列出關聯字詞（預設 true）；
+# false 時按 Backspace 就收起，再打字才列出。沒有待送出的字時一律不列。
 # [display]
+# suggest_after_backspace = true
 # inline_apps = ["com.apple.Terminal", "com.mitchellh.ghostty", "net.mrhihi.highostty"]
 
 [privacy]

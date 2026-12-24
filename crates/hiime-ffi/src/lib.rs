@@ -1090,6 +1090,8 @@ pub struct Settings {
     pub correction: CorrectionSettings,
     /// 這些 App（bundle id）在組字文字的游標處放「|」（終端機不畫組字中的游標）。
     pub inline_apps: Vec<String>,
+    /// 組字中按 Backspace、組字區還有內容時照常列出關聯字詞。
+    pub suggest_after_backspace: bool,
     pub words: WordSettings,
 }
 
@@ -1294,6 +1296,7 @@ impl From<Config> for Settings {
                 auto_rules: c.correction.auto_rules,
             },
             inline_apps: c.display.inline_apps,
+            suggest_after_backspace: c.display.suggest_after_backspace,
             words: WordSettings {
                 include_builtin: c.words.include_builtin,
                 file: c.words.file,
@@ -1403,6 +1406,7 @@ impl TryFrom<Settings> for Config {
                     .map(|a| a.trim().to_string())
                     .filter(|a| !a.is_empty())
                     .collect(),
+                suggest_after_backspace: s.suggest_after_backspace,
             },
             words: hiime_core::config::Words {
                 include_builtin: s.words.include_builtin,
@@ -2489,6 +2493,8 @@ mod tests {
             auto_learned: true,
             auto_rules: vec!["我再家→我在家".into()],
         };
+        assert!(s.suggest_after_backspace);
+        s.suggest_after_backspace = false;
         s.inline_apps = vec![" x.term ".into(), "".into()];
         save_settings(config.clone(), s.clone()).unwrap();
         let back = load_settings(config.clone()).unwrap();
@@ -2502,6 +2508,7 @@ mod tests {
         assert!(core.cin_tables[1].buffered && !core.cin_tables[0].buffered);
         assert!(core.correction.enabled && !core.correction.use_ai);
         assert!(core.correction.auto_learned);
+        assert!(!core.display.suggest_after_backspace);
         assert_eq!(core.correction.auto_rules, ["我再家→我在家"]);
     }
 
