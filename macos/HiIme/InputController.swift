@@ -426,11 +426,12 @@ final class InputController: IMKInputController {
         return (preedit, cursor)
     }
 
-    /// 組字用粗底線，才看得出還沒送出；正在改選的字（`focus`）加上選取色背景，底線用強調色；錯字修正標示的範圍底線用紅色；
+    /// 組字一律用細底線：用粗底線（`.thick`）時，Chrome 等 App 會把那段文字當成選取，整段變成藍底，
+    /// 即使 `selectionRange` 的長度是 0。正在改選的字（`focus`）加上選取色背景，底線用強調色；錯字修正標示的範圍底線用紅色；
     /// 打滿了卻查不到字的字根用紅字（App 不一定採用字色，候選窗另有一行提示）。
     private func setMarkedText(_ text: String, cursor: Int, marks: [ImeMark] = [], client: IMKTextInput) {
         let marked = NSMutableAttributedString(string: text, attributes: [
-            .underlineStyle: NSUnderlineStyle.thick.rawValue,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
         ])
         let length = (text as NSString).length
         if focus.length > 0, focus.location + focus.length <= length {
@@ -448,14 +449,14 @@ final class InputController: IMKInputController {
         }
         for (start, len) in ranges where Int(start) + Int(len) <= length {
             marked.addAttributes([
-                .underlineStyle: NSUnderlineStyle.thick.rawValue,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
                 .underlineColor: NSColor.systemRed,
             ], range: NSRange(location: Int(start), length: Int(len)))
         }
         // 自動改過的字：虛線底線。
         for a in autoMarks where Int(a.startUtf16) + Int(a.lenUtf16) <= length {
             marked.addAttributes([
-                .underlineStyle: NSUnderlineStyle.thick.rawValue | NSUnderlineStyle.patternDot.rawValue,
+                .underlineStyle: NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue,
                 .underlineColor: NSColor.controlAccentColor,
             ], range: NSRange(location: Int(a.startUtf16), length: Int(a.lenUtf16)))
         }

@@ -144,7 +144,7 @@ As you type, the bottom of the candidate window lists up to 7 short words that c
 
 #### Typo correction
 
-Turn it on in Preferences → 錯字修正 (off by default). Characters in the composing area that are likely typos get a thick red underline, and the first line of the candidate window lists every fix, for example "修正：到→道／知→直｜再→在" ("／" separates two ways to fix the same error; "｜" separates different errors):
+Turn it on in Preferences → 錯字修正 (off by default). Characters in the composing area that are likely typos get a thin red underline, and the first line of the candidate window lists every fix, for example "修正：到→道／知→直｜再→在" ("／" separates two ways to fix the same error; "｜" separates different errors):
 
 - Candidates are homophones and near-homophones (different tone, ㄓㄔㄕ↔ㄗㄘㄙ); tables also look for characters with the same code. Homophones come from the Bopomofo dictionary; tables need phrase composition turned on.
 - At first no fix is selected and Enter sends the sentence as usual. Tab selects the first fix and cycles to the next (Shift+Tab goes back); Enter applies the selected fix (removing the other way to fix the same error and keeping the rest). Esc clears all marks, and an unchanged sentence is not marked again.
