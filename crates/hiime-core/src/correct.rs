@@ -1,7 +1,7 @@
 //! 組字區錯字修正的本機規則（AI 判斷見 [`crate::ai::correction_prompt`]）。
 //!
 //! 引擎以 [`crate::engine::Engine::fix_slots`] 列出可修正的位置與候選（同音字、近音字；字根表另有
-//! 同碼字），這裡比較換字前後那一段文字的常用程度，決定要不要修正：
+//! 同碼字與差一個字根的字），這裡比較換字前後那一段文字的常用程度，決定要不要修正：
 //! - 詞語分數：注音詞庫中 1–4 字的詞與它的分數（log10 機率，取各讀音中最高的，
 //!   [`PhraseSet::from_dictionary`]）；學習紀錄中被選取過或自己打過的內容裡的 2–4 字片段算
 //!   [`LEARNED_SCORE`]（[`PhraseSet::add`]，見 [`crate::learn::LearnStore::phrases`]），兩者取高的。
@@ -11,6 +11,16 @@
 //!   和第二名差不到 [`TIE_GAP`] 就不修正（避免亂改）。只看和原字（詞）字數相同的候選。
 //! - 換字後，改到的字要落在最佳切法中 2 字以上的詞裡才算數。前後文組不成詞時分數只反映單字
 //!   常用度：詞庫沒有「台泥」也沒有「台你」，「你」又比「泥」常用得多，不加這條就會標「泥→你」。
+//! - 差一個字根的候選（[`AltKind::NearCode`]）很多又和讀音無關，條件較嚴：原字在原本的切法中要是單獨
+//!   一個字（沒和鄰字組成詞），分數高出至少 [`DICT_MIN_GAIN`]。原句與換字後的分數都只看詞庫，不看
+//!   學習紀錄：打過的文字記一次就算認識的詞，漏改送出過的錯字會變得不再標示。符合常修正的詞組時不受
+//!   這些限制，和其他候選一樣計分（詞庫沒有的詞學會了也要能標）。它和其他候選（或彼此）
+//!   分不出高下時，退回只比其他候選，不會讓原本會標的修正消失。
+//! - 同音、近音、同碼的候選會看學習紀錄，使用者常打而詞庫沒有的詞才不會一直被標；但漏改送出過的錯字
+//!   （「因該」）也因此變成認識的詞。所以學習紀錄讓原句分數變高、這些候選都不夠格時，再用差一個字根的
+//!   條件只看詞庫判斷一次：很確定是錯字就仍要標。真的常打的詞若因此被標，加進詞語檔，或反方向的
+//!   常修正詞組（「應該→因該」）生效後就不再標。這時它們和差一個字根的候選一起比，所以後者可能被取代，
+//!   或因平手而不標，和沒有學習紀錄時一樣；原本就夠格的同音、近音、同碼候選不受影響。
 //! - 位置之間依序挑選：先取高出最多的修正套進句子，其他位置用改過的句子重新判斷。相鄰兩個位置常常
 //!   在修同一個錯（「知到」改「知→直」或「到→道」都通順），這樣只會留下一個；因為它而不再夠格的
 //!   修正中高出最多的，留作另一個選擇（[`Choice::alt`]）。只看詞語分數分不出該修哪個字
@@ -32,7 +42,7 @@
 use std::collections::HashMap;
 
 use crate::engine::bopomofo::Dictionary;
-use crate::engine::{AltKind, Fix, FixSlot, FixSource};
+use crate::engine::{Alt, AltKind, Fix, FixSlot, FixSource};
 
 /// 詞語分數表收的詞語長度。
 const MAX_WORD: usize = 4;
@@ -46,8 +56,11 @@ pub const UNKNOWN_CHAR: f64 = -8.0;
 pub const WINDOW: usize = 3;
 /// 換字後分數至少要高出多少才修正。
 pub const MIN_GAIN: f64 = 1.0;
-/// 近音候選（聲調不同、捲舌音互換）比同音、同碼候選多要的分數。
+/// 近音候選（聲調不同、捲舌音互換、ㄣ／ㄥ 不分）比同音、同碼候選多要的分數。
 pub const NEAR_EXTRA: f64 = 0.5;
+/// 只看詞庫時要高出的分數（差一個字根的候選，以及學習紀錄讓標示消失時的其他候選）。以真實字根表與
+/// 專案文件實測（`tests/near_code_measure.rs`）選定：再低誤標明顯變多。
+pub const DICT_MIN_GAIN: f64 = 3.0;
 /// 第一名和第二名候選的差距不到這個值就不修正。
 pub const TIE_GAP: f64 = 0.2;
 /// 句子中出現常修正的詞組（[`FixHabits`]）時放寬的門檻：
@@ -157,6 +170,11 @@ impl FixHabits {
         if let Some((_, from, _)) = char_change(&habit.from, &habit.to) {
             self.0.entry(from).or_default().push(habit);
         }
+    }
+
+    /// `text` 中有沒有常修正的錯字（不看前後文與改成什麼），先擋掉大多數不必逐一比對候選的位置。
+    fn has_from(&self, text: &str) -> bool {
+        text.chars().any(|c| self.0.contains_key(&c))
     }
 
     fn of(&self, from: char) -> impl Iterator<Item = &Habit> {
@@ -371,7 +389,7 @@ pub fn auto_fixes(
     }
     if learned {
         for slot in slots {
-            if out.iter().any(|o| o.start == slot.start) {
+            if !habits.has_from(&slot.text) || out.iter().any(|o| o.start == slot.start) {
                 continue;
             }
             let found = slot.alts.iter().find(|alt| {
@@ -463,9 +481,12 @@ pub fn local_fixes(
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
     };
-    let mut open: Vec<&FixSlot> = slots
+    let best = |chars: &[char], slot| best_alt(chars, slot, &score, habits, phrases);
+    // 還沒決定的位置與它目前最好的候選。
+    let mut open: Vec<_> = slots
         .iter()
         .filter(|s| s.start + s.text.chars().count() <= chars.len())
+        .map(|s| (s, best(&chars, s)))
         .collect();
     let fix = |slot: &FixSlot, to: &str| Fix {
         start: slot.start,
@@ -475,39 +496,39 @@ pub fn local_fixes(
     };
     let mut out: Vec<Choice> = Vec::new();
     // 依序挑選：每輪取高出最多的位置套進句子，其他位置用改過的句子重新判斷。
-    loop {
-        let ranked: Vec<(usize, f64, &str)> = open
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                best_alt(&chars, slot, &score, habits, phrases).map(|(g, to)| (i, g, to))
-            })
-            .collect();
-        let Some(&(i, _, to)) = ranked.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
-            break;
-        };
-        let chosen = fix(open[i], to);
-        let len = chosen.to.chars().count();
-        chars.splice(chosen.start..chosen.start + len, chosen.to.chars());
+    while let Some((i, (_, to))) = open
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, found))| found.map(|f| (i, f)))
+        .max_by(|a, b| a.1.0.total_cmp(&b.1.0))
+    {
+        let chosen = fix(open.remove(i).0, to);
+        let end = chosen.start + chosen.to.chars().count();
+        chars.splice(chosen.start..end, chosen.to.chars());
         // 套用後不再夠格的修正：高出最多的留作另一個選擇，這些位置不再考慮。
-        let displaced: Vec<(usize, f64, &str)> = ranked
-            .iter()
-            .copied()
-            .filter(|&(j, _, _)| {
-                j != i && best_alt(&chars, open[j], &score, habits, phrases).is_none()
-            })
-            .collect();
-        let alt = displaced
-            .iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|&(j, _, to)| fix(open[j], to));
-        let mut drop: Vec<usize> = displaced.iter().map(|&(j, _, _)| j).collect();
-        drop.push(i);
-        drop.sort_unstable();
-        for j in drop.into_iter().rev() {
-            open.remove(j);
-        }
-        out.push(Choice { fix: chosen, alt });
+        let mut displaced: Option<(f64, Fix)> = None;
+        open.retain_mut(|(slot, found)| {
+            // 看不到改動處的位置結果不變；常修正的詞組要看整句斷詞，一律重算。
+            let slot_end = slot.start + slot.text.chars().count();
+            let far = slot.start >= end + WINDOW || slot_end + WINDOW <= chosen.start;
+            if far && !habits.has_from(&slot.text) {
+                return true;
+            }
+            let old = std::mem::replace(found, best(&chars, slot));
+            match old {
+                Some((gain, to)) if found.is_none() => {
+                    if displaced.as_ref().is_none_or(|(most, _)| gain >= *most) {
+                        displaced = Some((gain, fix(slot, to)));
+                    }
+                    false
+                }
+                _ => true,
+            }
+        });
+        out.push(Choice {
+            fix: chosen,
+            alt: displaced.map(|(_, f)| f),
+        });
     }
     out.sort_by_key(|c| c.fix.start);
     out
@@ -526,57 +547,117 @@ fn best_alt<'a>(
     let end = slot.start + len;
     let left = &chars[slot.start.saturating_sub(WINDOW)..slot.start];
     let right = &chars[end..(end + WINDOW).min(chars.len())];
-    let window = |mid: &str| -> Vec<char> {
-        left.iter()
-            .copied()
-            .chain(mid.chars())
-            .chain(right.iter().copied())
-            .collect()
-    };
-    let (base, _) = best_segmentation(&window(&slot.text), score);
-    // (超過門檻多少, 候選, 是否為常修正的錯字)
-    let mut margins: Vec<(f64, &str, bool)> = slot
-        .alts
-        .iter()
-        .filter(|alt| alt.text.chars().count() == len)
-        .filter_map(|alt| {
-            let (alt_score, word_len) = best_segmentation(&window(&alt.text), score);
-            let gain = alt_score - base;
-            // 改到的字都要落在 2 字以上的詞裡：否則只是在比單字常用度（「台泥」會被改成「台你」）。
-            let in_words = slot
-                .text
-                .chars()
-                .zip(alt.text.chars())
-                .enumerate()
-                .filter(|(_, (a, b))| a != b)
-                .all(|(i, _)| word_len[left.len() + i] >= 2);
-            // 常修正的錯字要整個詞組都符合才放寬。
-            let habit = char_change(&slot.text, &alt.text).is_some_and(|(i, a, b)| {
+    let mid: Vec<char> = slot.text.chars().collect();
+    let original = [left, &mid, right].concat();
+    let (base, _) = best_segmentation(&original, score);
+    let dict_score = |w: &str| phrases.score(w);
+    let (dict_base, dict_len) = best_segmentation(&original, &dict_score);
+    let has_habits = habits.has_from(&slot.text);
+    let mut fixed = original.clone();
+    // 候選夠不夠格；`sure` 表示不管候選種類與常修正的詞組，一律用差一個字根的條件只看詞庫。
+    let mut judge = |alt: &'a Alt, sure: bool| {
+        // 常修正的錯字要整個詞組都符合才放寬。
+        let habit = !sure
+            && has_habits
+            && char_change(&slot.text, &alt.text).is_some_and(|(i, a, b)| {
                 let at = slot.start + i;
                 chars.get(at) == Some(&a) && habits.fits(chars, at, b, phrases)
             });
-            let need = if habit {
-                LEARNED_MIN_GAIN
-            } else if alt.kind == AltKind::NearHomophone {
-                MIN_GAIN + NEAR_EXTRA
-            } else {
-                MIN_GAIN
-            };
-            // 常修正的錯字是使用者自己的習慣，不受「要組成詞」限制。
-            (gain >= need && (habit || in_words)).then_some((gain - need, alt.text.as_str(), habit))
+        let near_code = alt.kind == AltKind::NearCode && !habit;
+        let dict_only = near_code || sure;
+        for (c, new) in fixed[left.len()..].iter_mut().zip(alt.text.chars()) {
+            *c = new;
+        }
+        let changed = |i: &usize| fixed[*i] != original[*i];
+        let mut changed = (left.len()..left.len() + len).filter(changed);
+        if dict_only && !changed.clone().all(|i| dict_len[i] == 1) {
+            return None;
+        }
+        let score: &dyn Fn(&str) -> Option<f64> = if dict_only { &dict_score } else { score };
+        let base = if dict_only { dict_base } else { base };
+        // 大多數候選附近湊不出詞，先查這個，不必都算切法。
+        if !habit && !changed.clone().all(|i| in_any_word(&fixed, i, score)) {
+            return None;
+        }
+        let (alt_score, word_len) = best_segmentation(&fixed, &score);
+        let gain = alt_score - base;
+        // 改到的字都要落在 2 字以上的詞裡：否則只是在比單字常用度（「台泥」會被改成「台你」）。
+        let in_words = changed.all(|i| word_len[i] >= 2);
+        let need = match alt.kind {
+            _ if habit => LEARNED_MIN_GAIN,
+            _ if dict_only => DICT_MIN_GAIN,
+            AltKind::NearHomophone => MIN_GAIN + NEAR_EXTRA,
+            _ => MIN_GAIN,
+        };
+        // 常修正的錯字是使用者自己的習慣，不受「要組成詞」限制。
+        (gain >= need && (habit || in_words)).then_some(Candidate {
+            margin: gain - need,
+            text: &alt.text,
+            habit,
+            near_code,
         })
-        .collect();
-    margins.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let best = *margins.first()?;
-    // 常修正的錯字是使用者自己的習慣，和其他候選分數接近時也照樣提示。
-    if !best.2
-        && margins
-            .get(1)
-            .is_some_and(|(second, _, _)| best.0 - second < TIE_GAP)
-    {
-        return None;
+    };
+    let alts = || {
+        let same_len = |alt: &&Alt| alt.text.chars().count() == len;
+        slot.alts.iter().filter(same_len)
+    };
+    let mut ranked: Vec<Candidate> = alts().filter_map(|alt| judge(alt, false)).collect();
+    // 學習紀錄讓原句變通順，除了差一個字根的以外都不夠格：再看只看詞庫是不是很確定。
+    if base > dict_base && ranked.iter().all(|c| c.near_code) {
+        // 換字後的句子正好會被反方向的常修正詞組（「應該→因該」）改回來：是使用者要的字，不列。
+        let undone = |alt: &Alt| {
+            habits.has_from(&alt.text)
+                && char_change(&alt.text, &slot.text).is_some_and(|(i, a, b)| {
+                    let at = slot.start + i;
+                    let mut fixed = chars.to_vec();
+                    fixed[at] = a;
+                    habits.fits(&fixed, at, b, phrases)
+                })
+        };
+        let others = alts().filter(|alt| alt.kind != AltKind::NearCode && !undone(alt));
+        ranked.extend(others.filter_map(|alt| judge(alt, true)));
     }
-    Some((best.0, best.1))
+    ranked.sort_by(|a, b| b.margin.total_cmp(&a.margin));
+    clear_winner(&ranked).or_else(|| {
+        ranked.retain(|c| !c.near_code);
+        clear_winner(&ranked)
+    })
+}
+
+/// `chars` 第 `at` 個字是否在某個 2 字以上的詞裡（不管整段怎麼切）。
+fn in_any_word(chars: &[char], at: usize, score: &dyn Fn(&str) -> Option<f64>) -> bool {
+    let mut word = String::new();
+    (2..=MAX_WORD).any(|len| {
+        ((at + 1).saturating_sub(len)..=at).any(|start| {
+            chars.get(start..start + len).is_some_and(|w| {
+                word.clear();
+                word.extend(w);
+                score(&word).is_some()
+            })
+        })
+    })
+}
+
+/// 一個夠格的候選。
+struct Candidate<'a> {
+    /// 超過門檻多少。
+    margin: f64,
+    text: &'a str,
+    /// 是否為常修正的錯字。
+    habit: bool,
+    /// 差一個字根的候選（符合常修正的詞組時不算）。
+    near_code: bool,
+}
+
+/// 由高到低排好的候選中的第一名；和第二名差不到 [`TIE_GAP`] 時回傳 `None`。
+fn clear_winner<'a>(ranked: &[Candidate<'a>]) -> Option<(f64, &'a str)> {
+    let best = ranked.first()?;
+    // 常修正的錯字是使用者自己的習慣，和其他候選分數接近時也照樣提示。
+    let tied = !best.habit
+        && ranked
+            .get(1)
+            .is_some_and(|second| best.margin - second.margin < TIE_GAP);
+    (!tied).then_some((best.margin, best.text))
 }
 
 /// 把 `chars` 切成 1–4 字的詞，回傳分數總和最高的切法的分數，以及每個字在這個切法中所在詞的長度；
@@ -590,10 +671,12 @@ pub(crate) fn best_segmentation(
     // 到第 end 個字為止的最佳切法中，最後一個詞的長度。
     let mut last = vec![0usize; n + 1];
     best[0] = 0.0;
+    let mut word = String::new();
     for end in 1..=n {
         for len in 1..=MAX_WORD.min(end) {
             let start = end - len;
-            let word: String = chars[start..end].iter().collect();
+            word.clear();
+            word.extend(&chars[start..end]);
             let s = match score(&word) {
                 Some(s) => s,
                 None if len == 1 => UNKNOWN_CHAR,
@@ -618,7 +701,6 @@ pub(crate) fn best_segmentation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Alt;
 
     /// 用詞庫格式建詞語分數表（讀音隨便填，只看詞與分數）。
     fn scored(words: &[(&str, f64)]) -> PhraseSet {
@@ -656,6 +738,7 @@ mod tests {
     const SAME: AltKind = AltKind::SameCode;
     const SOUND: AltKind = AltKind::Homophone;
     const NEAR: AltKind = AltKind::NearHomophone;
+    const CODE: AltKind = AltKind::NearCode;
 
     /// 實際詞庫的分數：「先想」也是詞，但「先｜相信」比「先想｜信」常用得多。
     fn xiang() -> PhraseSet {
@@ -712,6 +795,224 @@ mod tests {
             [(1, "丙".to_string())]
         );
         assert!(fixes("甲乙", &[slot(1, "乙", &[("丙", NEAR)])], &p).is_empty());
+    }
+
+    #[test]
+    fn near_code_needs_a_lone_char_and_a_big_gain() {
+        let slots = [slot(1, "乙", &[("丙", CODE)])];
+        let single = [("甲", -3.0), ("乙", -3.0), ("丙", -3.0), ("丁", -3.0)];
+        let with = |more: &[(&str, f64)]| scored(&[&single, more].concat());
+        let hit = [(1, "丙".to_string())];
+        assert_eq!(fixes("甲乙", &slots, &with(&[("甲丙", -2.9)])), hit);
+        assert!(fixes("甲乙", &slots, &with(&[("甲丙", -3.1)])).is_empty());
+        // 換掉後高出 3.4，但原字和鄰字組成了詞。
+        let word = with(&[("甲丙", -2.0), ("乙丁", -5.4)]);
+        assert!(fixes("甲乙丁", &slots, &word).is_empty());
+        assert_eq!(fixes("甲乙丁", &slots, &with(&[("甲丙", -2.0)])), hit);
+        // 換了沒有組成詞，只是單字比較常用。
+        let rare = scored(&[("甲", -3.0), ("乙", -7.0), ("丙", -2.0)]);
+        assert!(fixes("甲乙", &slots, &rare).is_empty());
+    }
+
+    #[test]
+    fn near_code_ignores_learned_texts() {
+        let slots = [slot(1, "乙", &[("丙", CODE)])];
+        let marks = |p: &PhraseSet, learned: &str, habits: &FixHabits| {
+            let mut l = PhraseSet::default();
+            l.add(learned);
+            local_fixes("甲乙", &slots, p, &l, habits).len()
+        };
+        let none = FixHabits::default();
+        let p = scored(&[("甲", -3.0), ("乙", -3.0), ("丙", -3.0), ("甲丙", -2.9)]);
+        assert_eq!(marks(&p, "甲乙", &none), 1, "送出過的錯字仍要標");
+        let p = scored(&[("甲", -5.0), ("乙", -5.0), ("丙", -5.0)]);
+        assert_eq!(marks(&p, "甲丙", &none), 0, "只有學習紀錄有的詞不算");
+        // 記過的詞組照樣放寬，和其他候選一樣看學習紀錄。學會之前要把改好的句子送出，所以學習紀錄裡
+        // 除了送出過的錯字，也有改好的，兩邊分數相當，仍要標。
+        let p = scored(&[("甲", -3.0), ("乙", -3.0), ("丙", -3.0), ("甲丙", -5.0)]);
+        assert_eq!(marks(&p, "甲乙", &none), 0);
+        assert_eq!(marks(&p, "甲乙，甲丙", &habits("甲乙", "甲丙")), 1);
+    }
+
+    /// 句子 `learned` 送出過（在學習紀錄裡）再打一次時，位置 `slot` 標成什麼。
+    fn after_learning(
+        p: &PhraseSet,
+        learned: &str,
+        slot: FixSlot,
+        habits: &FixHabits,
+    ) -> Vec<String> {
+        let mut l = PhraseSet::default();
+        l.add(learned);
+        let got = local_fixes(learned, &[slot], p, &l, habits);
+        got.into_iter().map(|c| c.fix.to).collect()
+    }
+
+    const ABC: [(&str, f64); 4] = [("甲", -3.0), ("乙", -3.0), ("丙", -3.0), ("丁", -3.0)];
+
+    #[test]
+    fn sent_typo_is_still_marked_when_the_dictionary_is_sure() {
+        let none = FixHabits::default();
+        let got = |more: &[(&str, f64)], alts: &[(&str, AltKind)]| {
+            let p = scored(&[&ABC, more].concat());
+            after_learning(&p, "甲乙", slot(1, "乙", alts), &none)
+        };
+        for kind in [SOUND, NEAR, SAME] {
+            assert_eq!(got(&[("甲丙", -2.9)], &[("丙", kind)]), ["丙"]);
+            assert!(
+                got(&[("甲丙", -3.1)], &[("丙", kind)]).is_empty(),
+                "不夠確定"
+            );
+        }
+        // 原字在詞庫裡和鄰字組成詞：高出 3.2 也不算。
+        assert!(got(&[("甲乙", -5.9), ("甲丙", -2.7)], &[("丙", SOUND)]).is_empty());
+        // 換了沒有組成詞（「甲戊」太少用），只是單字比較常用。
+        assert!(got(&[("戊", 0.0), ("甲戊", -9.0)], &[("戊", SOUND)]).is_empty());
+        // 彼此平手不標；和差一個字根的平手時標讀音像的。
+        let tie = [("甲丙", -2.7), ("甲丁", -2.7)];
+        assert!(got(&tie, &[("丙", SOUND), ("丁", SOUND)]).is_empty());
+        assert_eq!(got(&tie, &[("丙", SOUND), ("丁", CODE)]), ["丙"]);
+    }
+
+    #[test]
+    fn sent_typo_check_applies_to_changed_chars_of_a_word_slot() {
+        // 注音的位置是整個詞：學過的「甲乙」只有「乙」要換，「乙」在詞庫裡要是單獨一個字。
+        let none = FixHabits::default();
+        let word = || slot(0, "甲乙", &[("甲丙", NEAR)]);
+        let p = scored(&[&ABC[..], &[("甲丙", -2.9)]].concat());
+        assert_eq!(after_learning(&p, "甲乙", word(), &none), ["甲丙"]);
+        let p = scored(&[&ABC[..], &[("甲乙", -5.9), ("甲丙", -2.7)]].concat());
+        assert!(after_learning(&p, "甲乙", word(), &none).is_empty());
+        // 沒改到的「甲」和前面組成詞不影響。
+        let p = scored(&[&ABC[..], &[("戊", -3.0), ("戊甲", -5.0), ("甲丙", -1.9)]].concat());
+        let word = slot(1, "甲乙", &[("甲丙", NEAR)]);
+        assert_eq!(after_learning(&p, "戊甲乙", word, &none), ["甲丙"]);
+    }
+
+    #[test]
+    fn dictionary_check_does_not_override_learned_words_or_habits() {
+        // 「丁」看學習紀錄（「戊甲丁」）就夠格，高出門檻 0.1；只看詞庫高出 0.2 的「丙」不能和它搶。
+        let p = scored(&[
+            ("戊", -3.0),
+            ("甲", -3.0),
+            ("乙", -1.1),
+            ("丙", -5.0),
+            ("丁", -5.0),
+            ("甲丙", -0.9),
+        ]);
+        let marks = |learned: &[&str]| -> Vec<String> {
+            let mut l = PhraseSet::default();
+            learned.iter().for_each(|t| l.add(t));
+            let slots = [slot(2, "乙", &[("丙", SOUND), ("丁", SOUND)])];
+            let got = local_fixes("戊甲乙", &slots, &p, &l, &FixHabits::default());
+            got.into_iter().map(|c| c.fix.to).collect()
+        };
+        assert_eq!(marks(&["戊甲"]), ["丙"]);
+        assert_eq!(marks(&["戊甲", "戊甲丁"]), ["丁"]);
+        // 常修正的詞組換了明顯更不通順（學習紀錄讓原句變通順）：不能改用詞庫分數放寬門檻。
+        let p = scored(&[&ABC[..], &[("甲丙", -5.0)]].concat());
+        let habits = habits("甲乙", "甲丙");
+        let alts = slot(1, "乙", &[("丙", SOUND)]);
+        assert!(after_learning(&p, "甲乙", alts, &habits).is_empty());
+    }
+
+    #[test]
+    fn learned_words_missing_from_the_dictionary_do_not_mark_each_other() {
+        let p = scored(&[("甲", -5.0), ("乙", -5.0), ("丙", -5.0)]);
+        let mut learned = PhraseSet::default();
+        learned.add("甲乙");
+        learned.add("甲丙");
+        for (text, from, to) in [("甲乙", "乙", "丙"), ("甲丙", "丙", "乙")] {
+            let slots = [slot(1, from, &[(to, SOUND)])];
+            let got = local_fixes(text, &slots, &p, &learned, &FixHabits::default());
+            assert!(got.is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn near_code_habit_counts_learned_words_on_both_sides() {
+        // 「金土」只在學習紀錄：原句和換字後都算它是詞，差距只看「日木→日火」（低 2，不標）。
+        let p = scored(&[
+            ("金", -3.0),
+            ("土", -3.0),
+            ("日", -3.0),
+            ("木", -3.0),
+            ("火", -3.0),
+            ("日木", -4.0),
+        ]);
+        let mut learned = PhraseSet::default();
+        learned.add("金土");
+        let slots = [slot(3, "木", &[("火", CODE)])];
+        let habits = habits("日木", "日火");
+        assert!(local_fixes("金土日木", &slots, &p, &learned, &habits).is_empty());
+    }
+
+    #[test]
+    fn near_code_habit_applies_inside_a_word() {
+        // 「乙丁」是詞：一般不標，記過「乙丁→丙丁」就標。
+        let p = scored(&[
+            ("甲", -3.0),
+            ("乙", -3.0),
+            ("丙", -3.0),
+            ("丁", -3.0),
+            ("乙丁", -5.4),
+            ("丙丁", -2.0),
+        ]);
+        let slots = [slot(1, "乙", &[("丙", CODE)])];
+        assert!(fixes("甲乙丁", &slots, &p).is_empty());
+        let habits = habits("乙丁", "丙丁");
+        let got = local_fixes("甲乙丁", &slots, &p, &PhraseSet::default(), &habits);
+        assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn far_fix_can_make_a_habit_apply() {
+        // 「一二三」蓋住詞組「三己」的開頭，詞組不成立；「木→火」後改切成「火一二｜三」才成立。
+        // 兩個位置隔了 WINDOW 個字，彼此都不在對方看的範圍內。
+        let p = scored(&[
+            ("木", -3.0),
+            ("三", -3.0),
+            ("己", -3.0),
+            ("庚", -3.0),
+            ("一二三", -4.0),
+            ("火一二", -1.0),
+        ]);
+        let slots = [
+            slot(0, "木", &[("火", SAME)]),
+            slot(4, "己", &[("庚", SAME)]),
+        ];
+        let marks = |slots: &[FixSlot]| -> Vec<(usize, String)> {
+            let habits = habits("三己", "三庚");
+            local_fixes("木一二三己", slots, &p, &PhraseSet::default(), &habits)
+                .into_iter()
+                .map(|c| (c.fix.start, c.fix.to))
+                .collect()
+        };
+        assert!(marks(&slots[1..]).is_empty());
+        assert_eq!(marks(&slots), [(0, "火".into()), (4, "庚".into())]);
+    }
+
+    #[test]
+    fn near_code_ties_do_not_hide_other_fixes() {
+        let single = [("甲", -3.0), ("乙", -3.0)];
+        let got = |words: &[(&str, f64)], alts: &[(&str, AltKind)]| {
+            let p = scored(&[&single, words].concat());
+            let found = fixes("甲乙", &[slot(1, "乙", alts)], &p);
+            found.first().map(|(_, to)| to.clone())
+        };
+        // 超過門檻的分數一樣多（同碼高出 1.5、差一個字根高出 3.5）：留原本會標的。
+        let tie = [("甲丙", -4.5), ("甲丁", -2.5)];
+        let both = [("丙", SAME), ("丁", CODE)];
+        assert_eq!(got(&tie, &both), Some("丙".into()));
+        // 差一個字根的彼此平手：也退回原本會標的；沒有就不標。
+        let two = [("甲丙", -4.5), ("甲丁", -2.0), ("甲戊", -2.0)];
+        let three = [("丙", SAME), ("丁", CODE), ("戊", CODE)];
+        assert_eq!(got(&two, &three), Some("丙".into()));
+        assert_eq!(got(&two, &three[1..]), None);
+        // 明顯較好時標差一個字根的。
+        assert_eq!(
+            got(&[("甲丙", -4.5), ("甲丁", -2.0)], &both),
+            Some("丁".into())
+        );
     }
 
     #[test]

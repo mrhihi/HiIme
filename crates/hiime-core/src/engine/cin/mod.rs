@@ -33,10 +33,12 @@
 //! 送出時以 [`Engine::take_picks`] 回報選了哪些字；萬用字元查到的、錯字修正換過的、原樣字元不回報。
 //!
 //! 錯字修正（只在整段組字時提供）：組字區中選了預設候選的字（用 Space 或選字鍵，`Auto`）是可修正的位置，
-//! 候選是同碼字（最多 [`MAX_SAME_CODE`] 個），以及注音詞庫查到的同音字、近音字（聲調不同、
-//! ㄓㄔㄕ↔ㄗㄘㄙ，見 [`Homophones`]；要先以 [`CinEngine::homophones`] 給索引，表中查不到碼的字略過）。
+//! 候選是同碼字（最多 [`MAX_SAME_CODE`] 個），注音詞庫查到的同音字、近音字（聲調不同、
+//! ㄓㄔㄕ↔ㄗㄘㄙ、ㄣ↔ㄥ，見 [`Homophones`]；要先以 [`CinEngine::homophones`] 給索引，表中查不到碼的字略過），
+//! 以及差一個字根的字（[`AltKind::NearCode`]：打的碼換一鍵、多一鍵、少一鍵或相鄰兩鍵對調後打出的字，
+//! 只收注音詞庫中有讀音的單字，濾掉罕用字；沒有索引時不列）。
 //! 用萬用字元、預設以外的候選選到的字、改選過或修正過的字、原樣插入的字元都不列入。
-//! 同音、近音字的修正連同碼一起換掉（用該字最短的碼）。
+//! 套用時連同碼一起換掉：同音、近音字用該字最短的碼，差一個字根的字用查到它的那個碼。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -144,6 +146,31 @@ impl CinTable {
         self.chardef.len()
     }
 
+    /// 和 `code` 差一步的碼：換一鍵、多一鍵、少一鍵、相鄰兩鍵對調。順序固定，可能重複或含 `code` 自己。
+    fn near_codes(&self, code: &str) -> Vec<String> {
+        let code: Vec<char> = code.chars().collect();
+        let mut keys: Vec<char> = self.keynames.keys().copied().collect();
+        keys.sort_unstable();
+        let join = |head: &[char], mid: &[char], tail: &[char]| -> String {
+            head.iter().chain(mid).chain(tail).collect()
+        };
+        let mut out = Vec::new();
+        for i in 0..code.len() {
+            out.extend(keys.iter().map(|&k| join(&code[..i], &[k], &code[i + 1..])));
+        }
+        for i in 0..=code.len() {
+            out.extend(keys.iter().map(|&k| join(&code[..i], &[k], &code[i..])));
+        }
+        for i in 0..code.len() {
+            out.push(join(&code[..i], &[], &code[i + 1..]));
+        }
+        for i in 1..code.len() {
+            let swapped = [code[i], code[i - 1]];
+            out.push(join(&code[..i - 1], &swapped, &code[i + 1..]));
+        }
+        out
+    }
+
     /// 查碼。碼中含萬用字元時逐筆比對，否則直接查表。
     pub fn lookup(&self, code: &str) -> Vec<String> {
         if self.uses_wildcard(code) {
@@ -204,7 +231,7 @@ pub struct CinEngine {
     cursor: usize,
     /// 目前的候選是在改選游標前的字。
     reselect: bool,
-    /// 同音、近音字索引；`None` 時修正候選只有同碼字。
+    /// 同音、近音字索引，也用來濾掉罕用字；`None` 時修正候選只有同碼字。
     homophones: Option<Arc<Homophones>>,
     /// 上一次改選前後的字（見 [`Engine::take_reselection`]）。
     reselected: Option<(String, String)>,
@@ -504,7 +531,8 @@ impl CinEngine {
         self.buffered_response(commit)
     }
 
-    /// 用 `code` 打出的 `current` 的修正候選與換成它時的碼：同碼字在前，再來是同音字、近音字。
+    /// 用 `code` 打出的 `current` 的修正候選與換成它時的碼：同碼字在前，再來是同音字、近音字、
+    /// 差一個字根的字，不重複列。
     fn alts(&self, current: &str, code: &str) -> Vec<(Alt, String)> {
         let mut out: Vec<(Alt, String)> = Vec::new();
         let same = self.table.by_code.get(code).into_iter().flatten();
@@ -515,13 +543,29 @@ impl CinEngine {
             };
             out.push((alt, code.to_string()));
         }
-        let sounds = self.homophones.as_ref().map(|h| h.alts(current));
-        for alt in sounds.into_iter().flatten() {
+        let Some(homophones) = &self.homophones else {
+            return out;
+        };
+        for alt in homophones.alts(current) {
             if out.iter().any(|(a, _)| a.text == alt.text) {
                 continue;
             }
             if let Some(code) = self.table.by_char.get(&alt.text) {
                 out.push((alt, code.clone()));
+            }
+        }
+        for near in self.table.near_codes(code) {
+            for text in self.table.by_code.get(&near).into_iter().flatten() {
+                if text != current
+                    && homophones.contains(text)
+                    && !out.iter().any(|(a, _)| a.text == *text)
+                {
+                    let alt = Alt {
+                        text: text.clone(),
+                        kind: AltKind::NearCode,
+                    };
+                    out.push((alt, near.clone()));
+                }
             }
         }
         out
@@ -1099,7 +1143,7 @@ mod tests {
 
     /// 「在」有兩個碼（最短的是 ad），「債」不在表中。
     const SOUND: &str = "%selkey 123\n%keyname begin\na 甲\ns 乙\nd 丙\np 丁\n%keyname end\n\
-        %chardef begin\nas 再\nas 載\nasd 在\nad 在\nap 仔\nd 二\n%chardef end\n";
+        %chardef begin\nas 再\nas 載\nasd 在\nad 在\nap 仔\nd 二\nppp 一\n%chardef end\n";
     const SOUND_DICT: &str = "\
 ㄗㄞˋ 再 -3.0
 ㄗㄞˋ 在 -2.5
@@ -1107,6 +1151,7 @@ mod tests {
 ㄗㄞˇ 仔 -4.0
 ㄓㄞˋ 債 -3.8
 ㄦˋ 二 -3.0
+ㄧ 一 -3.0
 ";
 
     fn sound_engine() -> CinEngine {
@@ -1119,9 +1164,9 @@ mod tests {
     #[test]
     fn fix_slots_list_only_auto_chars() {
         let mut e = sound_engine();
-        type_keys(&mut e, "as as2，d ");
+        type_keys(&mut e, "as as2，ppp ");
         let slots = e.fix_slots();
-        // 第 2 個字選了第 2 個候選（Chosen）、「，」原樣插入，都不列入；「二」沒有同音字也不列入。
+        // 第 2 個字選了第 2 個候選（Chosen）、「，」原樣插入，都不列入；「一」沒有任何候選也不列入。
         assert_eq!(slots.len(), 1);
         assert_eq!((slots[0].start, slots[0].text.as_str()), (0, "再"));
         let alts: Vec<(&str, AltKind)> = slots[0]
@@ -1157,6 +1202,59 @@ mod tests {
             .map(|a| a.text.clone())
             .collect();
         assert_eq!(alts, ["載"]);
+    }
+
+    /// 以 asd（天）為準：asp 換一鍵、asdp 多一鍵、as 少一鍵、sad 對調；app 差兩步，aad 的字沒有讀音。
+    const NEAR: &str = "%selkey 123\n%keyname begin\na 甲\ns 乙\nd 丙\np 丁\n%keyname end\n\
+        %chardef begin\nasd 天\nasd 田\nad 添\nasp 地\nasdp 人\nasdd 地\nas 和\nsad 山\nsad 仙\np 山\n\
+        app 水\naad 罕\n%chardef end\n";
+    const NEAR_DICT: &str = "\
+ㄊㄧㄢ 天 -3.0
+ㄊㄧㄢ 添 -4.0
+ㄉㄧˋ 地 -3.0
+ㄖㄣˊ 人 -3.0
+ㄏㄜˊ 和 -3.0
+ㄕㄢ 山 -3.0
+ㄕㄨㄟˇ 水 -3.0
+";
+
+    #[test]
+    fn near_codes_are_one_step_away_and_apply_with_their_code() {
+        let dict = super::super::bopomofo::Dictionary::parse(NEAR_DICT);
+        let mut e = CinEngine::new(CinTable::parse(NEAR).unwrap())
+            .buffered(true)
+            .homophones(Some(Arc::new(Homophones::from_dictionary(&dict))));
+        type_keys(&mut e, "asd ");
+        let slots = e.fix_slots();
+        let alts: Vec<(&str, AltKind)> = slots[0]
+            .alts
+            .iter()
+            .map(|a| (a.text.as_str(), a.kind))
+            .collect();
+        // 「添」也差一步，但已是同音候選，不重複列；「地」有兩個差一步的碼，只列一次。
+        assert_eq!(
+            alts,
+            [
+                ("田", AltKind::SameCode),
+                ("添", AltKind::Homophone),
+                ("地", AltKind::NearCode),
+                ("人", AltKind::NearCode),
+                ("和", AltKind::NearCode),
+                ("山", AltKind::NearCode),
+            ]
+        );
+        let fix = |from: &str, to: &str| Fix {
+            start: 0,
+            from: from.into(),
+            to: to.into(),
+            source: super::super::FixSource::Local,
+        };
+        // 換成查到「山」的碼 sad，不是「山」最短的碼 p。
+        assert_eq!(e.apply_fixes(&[fix("天", "山")]).preedit, "山");
+        assert_eq!(e.handle_key(Key::Down).candidates, ["山", "仙"]);
+        e.handle_key(Key::Esc);
+        assert_eq!(e.revert_fixes(&[fix("山", "天")]).preedit, "天");
+        assert_eq!(e.handle_key(Key::Down).candidates, ["天", "田"]);
     }
 
     #[test]

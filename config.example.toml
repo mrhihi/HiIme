@@ -17,7 +17,7 @@
 # buffered = true            # 整段組字：選好的字先留在組字區，← → 移動、Space 改選，按 Enter 才送出（預設 false）
 
 # 組字區錯字修正：標示可能打錯的字，按 Tab 套用修正（再按 Tab 才送出），Esc 取消標示。
-# 找同音字與近音字（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ）；字根表另外找同碼字，字根表要開啟 buffered。
+# 找同音字與近音字（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ、ㄣ↔ㄥ）；字根表另外找同碼字與差一個字根的字，字根表要開啟 buffered。
 [correction]
 enabled = false              # 預設 false
 use_ai = true                # 也用 AI 判斷（預設 true）；用該輸入法綁定的 profile，隱私規則與關聯字詞相同，沒有就只用本機規則

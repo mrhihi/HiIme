@@ -122,7 +122,7 @@ pub struct CinTableEntry {
     pub buffered: bool,
 }
 
-/// 組字區錯字修正（同音字、近音字、同碼字），見 [`crate::correct`]。
+/// 組字區錯字修正（同音字、近音字、同碼字、差一個字根的字），見 [`crate::correct`]。
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Correction {

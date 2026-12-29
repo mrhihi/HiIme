@@ -2,7 +2,10 @@
 //!
 //! 一個音節的近音讀音是：
 //! - 聲調不同（一聲沒有符號，其他是 ˊ ˇ ˋ ˙，寫在音節最後）；
-//! - 捲舌音互換：聲母 ㄓ↔ㄗ、ㄔ↔ㄘ、ㄕ↔ㄙ（任何聲調）。
+//! - 捲舌音互換：聲母 ㄓ↔ㄗ、ㄔ↔ㄘ、ㄕ↔ㄙ（任何聲調）；
+//! - ㄣ／ㄥ 不分：韻母 ㄣ↔ㄥ、ㄧㄣ↔ㄧㄥ，聲調相同（「因該」要「應該」）。ㄨㄣ／ㄨㄥ、ㄩㄣ／ㄩㄥ 發音差很多
+//!   （「准」和「種」、「運」和「用」），不算。這種候選另有上限（[`MAX_NASAL`]），排在其他近音之後，
+//!   不會擠掉它們。
 //!
 //! [`Homophones`] 給字根表用：由注音詞庫的單字建立「字 → 讀音」與「讀音 → 字」，
 //! 查一個字的同音字（同讀音，含聲調）與近音字。
@@ -19,6 +22,8 @@ const RETROFLEX: [(char, char); 3] = [('ㄓ', 'ㄗ'), ('ㄔ', 'ㄘ'), ('ㄕ', '�
 pub const MAX_SAME_SOUND: usize = 8;
 /// 每個字（詞）最多幾個近音的候選。
 pub const MAX_NEAR_SOUND: usize = 8;
+/// 每個字（詞）最多幾個 ㄣ／ㄥ 不分的近音候選，和 [`MAX_NEAR_SOUND`] 分開算。
+pub const MAX_NASAL: usize = 8;
 
 /// 把音節拆成（不含聲調的部分, 聲調符號）。
 fn split_tone(syllable: &str) -> (&str, &str) {
@@ -44,7 +49,19 @@ fn swap_retroflex(base: &str) -> Option<String> {
     Some(std::iter::once(swapped).chain(chars).collect())
 }
 
-/// `syllable` 的近音讀音（不含它自己）：先是同主體的其他聲調，再來是捲舌音互換後的各聲調。
+/// `syllable` 的韻母 ㄣ、ㄥ 互換後的讀音（聲調不變）；不是這種韻母，或前面有 ㄨ、ㄩ 時回傳 `None`。
+pub fn swap_nasal(syllable: &str) -> Option<String> {
+    let (base, tone) = split_tone(syllable);
+    let (rest, swapped) = if let Some(rest) = base.strip_suffix('ㄣ') {
+        (rest, 'ㄥ')
+    } else {
+        (base.strip_suffix('ㄥ')?, 'ㄣ')
+    };
+    (!rest.ends_with(['ㄨ', 'ㄩ'])).then(|| format!("{rest}{swapped}{tone}"))
+}
+
+/// `syllable` 的聲調與捲舌音近音讀音（不含它自己；ㄣ／ㄥ 見 [`swap_nasal`]）：先是同主體的其他聲調，
+/// 再來是捲舌音互換後的各聲調。
 pub fn near_syllables(syllable: &str) -> Vec<String> {
     let (base, tone) = split_tone(syllable);
     let mut out: Vec<String> = TONES
@@ -86,23 +103,27 @@ impl Homophones {
         out
     }
 
-    /// `ch` 的同音字（任一讀音完全相同，最多 [`MAX_SAME_SOUND`] 個）與近音字（最多
-    /// [`MAX_NEAR_SOUND`] 個），各自依分數排序，同音的在前；不含 `ch` 自己，不重複。
+    /// 詞庫中有沒有這個單字的讀音。
+    pub fn contains(&self, ch: &str) -> bool {
+        self.readings.contains_key(ch)
+    }
+
+    /// `ch` 的同音字（任一讀音完全相同，最多 [`MAX_SAME_SOUND`] 個）、近音字（最多
+    /// [`MAX_NEAR_SOUND`] 個）與 ㄣ／ㄥ 不分的近音字（最多 [`MAX_NASAL`] 個），依這個順序、各自依分數
+    /// 排序；不含 `ch` 自己，不重複。
     pub fn alts(&self, ch: &str) -> Vec<Alt> {
         let Some(readings) = self.readings.get(ch) else {
             return Vec::new();
         };
         let same = readings.iter().map(String::as_str);
         let near: Vec<String> = readings.iter().flat_map(|r| near_syllables(r)).collect();
+        let nasal: Vec<String> = readings.iter().filter_map(|r| swap_nasal(r)).collect();
         let mut out: Vec<Alt> = Vec::new();
         self.collect(ch, same, MAX_SAME_SOUND, AltKind::Homophone, &mut out);
-        self.collect(
-            ch,
-            near.iter().map(String::as_str),
-            MAX_NEAR_SOUND,
-            AltKind::NearHomophone,
-            &mut out,
-        );
+        for (near, max) in [(near, MAX_NEAR_SOUND), (nasal, MAX_NASAL)] {
+            let near = near.iter().map(String::as_str);
+            self.collect(ch, near, max, AltKind::NearHomophone, &mut out);
+        }
         out
     }
 
@@ -154,6 +175,38 @@ mod tests {
         assert!(near_syllables("ㄙㄨ").contains(&"ㄕㄨˇ".to_string()));
     }
 
+    #[test]
+    fn swap_nasal_keeps_tone_and_skips_rounded_medials() {
+        assert_eq!(swap_nasal("ㄧㄣ").as_deref(), Some("ㄧㄥ"));
+        assert_eq!(swap_nasal("ㄒㄧㄥˋ").as_deref(), Some("ㄒㄧㄣˋ"));
+        assert_eq!(swap_nasal("ㄕㄣˊ").as_deref(), Some("ㄕㄥˊ"));
+        for s in ["ㄓㄨㄣˇ", "ㄓㄨㄥˇ", "ㄩㄣˋ", "ㄩㄥˋ", "ㄕㄢ", "ㄤˊ", "ㄧ"] {
+            assert_eq!(swap_nasal(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn nasal_alts_come_last_with_their_own_limit() {
+        // ㄧㄣ 的近音（其他聲調）有 10 個字、ㄧㄥ 有 10 個字，兩種各取 8 個，互不影響。
+        let mut near = String::from("ㄧㄣ 因 -3.0\n");
+        for (i, c) in "一二三四五六七八九十".chars().enumerate() {
+            near.push_str(&format!("ㄧㄣˊ {c} -4.{i}\n"));
+        }
+        let mut both = near.clone();
+        for (i, c) in "甲乙丙丁戊己庚辛壬癸".chars().enumerate() {
+            both.push_str(&format!("ㄧㄥ {c} -2.{i}\n"));
+        }
+        // 聲調不同又 ㄣ／ㄥ 不分的不算。
+        both.push_str("ㄧㄥˋ 硬 -1.0\n");
+        let alts = |dict: &str| Homophones::from_dictionary(&Dictionary::parse(dict)).alts("因");
+        let (before, after) = (alts(&near), alts(&both));
+        assert_eq!(before.len(), MAX_NEAR_SOUND);
+        assert_eq!(after[..before.len()], before, "原本的候選與順序不變");
+        let nasal: String = after[before.len()..].iter().map(|a| &*a.text).collect();
+        assert_eq!(nasal, "甲乙丙丁戊己庚辛");
+        assert!(after.iter().all(|a| a.kind == AltKind::NearHomophone));
+    }
+
     const DICT: &str = "\
 ㄒㄧㄤˇ 想 -3.0
 ㄒㄧㄤˇ 享 -3.5
@@ -181,5 +234,7 @@ mod tests {
         let alts: Vec<String> = h.alts("自").into_iter().map(|a| a.text).collect();
         assert_eq!(alts, ["至"], "捲舌音互換");
         assert!(h.alts("不在詞庫").is_empty());
+        assert!(h.contains("想"));
+        assert!(!h.contains("相信") && !h.contains("無"), "只看單字");
     }
 }

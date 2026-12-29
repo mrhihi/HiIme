@@ -3051,6 +3051,90 @@ mod tests {
         assert_eq!(s.context.recent("", Instant::now()), "日火");
     }
 
+    /// ㄣ／ㄥ 不分：字根表與注音都標示「因該→應該」並能套用。
+    #[test]
+    fn nasal_typo_is_marked_in_table_and_bopomofo() {
+        use crate::engine::bopomofo::{BopomofoEngine, Dictionary};
+        let dict =
+            || Dictionary::parse("ㄧㄣ 因 -3.0\nㄧㄥ 應 -3.2\nㄍㄞ 該 -3.0\nㄧㄥ-ㄍㄞ 應該 -3.1\n");
+        let table = "%selkey 123\n%keyname begin\na 甲\nb 乙\nc 丙\n%keyname end\n\
+            %chardef begin\na 因\nbbb 應\nc 該\n%chardef end\n";
+        let cin = CinEngine::new(CinTable::parse(table).unwrap())
+            .buffered(true)
+            .homophones(Some(Arc::new(Homophones::from_dictionary(&dict()))));
+        let engines: [(Box<dyn Engine>, &str, &str); 2] = [
+            (Box::new(cin), "cin", "a c "),
+            (Box::new(BopomofoEngine::new(dict())), "bopomofo", "up e9 "),
+        ];
+        for (engine, ime, keys) in engines {
+            let config = Config::parse("[correction]\nenabled = true\n").unwrap();
+            let mut s = Session::new(engine, ime, config, None);
+            s.set_phrases(Arc::new(PhraseSet::from_dictionary(&dict())));
+            let r = type_keys(&mut s, keys);
+            assert_eq!(r.engine.preedit, "因該", "{ime}");
+            assert_eq!(r.marks, [mark(0, 1, "應")], "{ime}");
+            s.handle_key(Key::Tab, NONE);
+            assert_eq!(s.handle_key(Key::Enter, NONE).engine.preedit, "應該");
+            assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "應該");
+        }
+    }
+
+    /// 漏改送出過的「因該」仍要標；詞語檔收了，或反方向的常修正詞組生效後就不再標。
+    #[test]
+    fn sent_homophone_typo_is_marked_until_the_user_confirms_it() {
+        use crate::engine::bopomofo::{BopomofoEngine, Dictionary, USER_WORD_SCORE};
+        use crate::words::{WordFilter, WordList};
+        let table = "%selkey 123\n%keyname begin\na 甲\nb 乙\nc 丙\n%keyname end\n\
+            %chardef begin\na 因\nbbb 應\nc 該\n%chardef end\n";
+        // （詞語檔，修正 2 次的詞組，標不標）
+        let cases = [
+            ("", None, true),
+            ("因該\n", None, false),
+            ("", Some(("應該", "因該")), false),
+            ("", Some(("應為", "因為")), true), // 同一對字，但詞組不同
+        ];
+        for (user_words, habit, marked) in cases {
+            let dict = || {
+                let mut dict = Dictionary::parse(
+                    "ㄧㄣ 因 -3.0\nㄧㄥ 應 -3.2\nㄍㄞ 該 -3.0\nㄧㄥ-ㄍㄞ 應該 -2.9\n",
+                );
+                let words = WordList::parse(user_words, &WordFilter::default());
+                dict.add_words(&words, USER_WORD_SCORE);
+                dict
+            };
+            let cin = CinEngine::new(CinTable::parse(table).unwrap())
+                .buffered(true)
+                .homophones(Some(Arc::new(Homophones::from_dictionary(&dict()))));
+            let engines: [(Box<dyn Engine>, &str, &str); 2] = [
+                (Box::new(cin), "cin", "a c "),
+                (Box::new(BopomofoEngine::new(dict())), "bopomofo", "up e9 "),
+            ];
+            for (engine, ime, keys) in engines {
+                let case = format!("{ime} {user_words:?} {habit:?}");
+                let config = Config::parse("[correction]\nenabled = true\n").unwrap();
+                let mut s = Session::new(engine, ime, config, None);
+                s.set_phrases(Arc::new(PhraseSet::from_dictionary(&dict())));
+                remember(&s, "今天天氣", "因該", Signal::Typed);
+                if let Some((from, to)) = habit {
+                    for _ in 0..2 {
+                        let mut store = s.learn.lock().unwrap();
+                        store.record_fix(&typo(from, to), true, unix_now());
+                    }
+                }
+                let r = type_keys(&mut s, keys);
+                assert_eq!(r.engine.preedit, "因該", "{case}");
+                if !marked {
+                    assert!(r.marks.is_empty(), "{case}");
+                    continue;
+                }
+                assert_eq!(r.marks, [mark(0, 1, "應")], "{case}");
+                assert!(s.handle_key(Key::Esc, NONE).marks.is_empty(), "{case}");
+                assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "因該");
+                assert_eq!(type_keys(&mut s, keys).marks, [mark(0, 1, "應")], "{case}");
+            }
+        }
+    }
+
     #[test]
     fn enter_without_selection_commits_sentence() {
         let mut s = fixing_session("");
@@ -3447,6 +3531,72 @@ mod tests {
                 .iter()
                 .all(|m| !m.habit && m.to != "菓")
         );
+    }
+
+    /// 「木」和「火」的碼只差一鍵，讀音無關。`words` 是單字以外的詞庫內容。
+    fn near_code_session(words: &str) -> Session {
+        let table = "%selkey 123\n%keyname begin\na 甲\ns 乙\nd 丙\n%keyname end\n\
+            %chardef begin\na 日\nds 木\ndd 火\n%chardef end\n";
+        let dict = crate::engine::bopomofo::Dictionary::parse(&format!(
+            "ㄖˋ 日 -3.0\nㄇㄨˋ 木 -3.0\nㄏㄨㄛˇ 火 -4.0\n{words}"
+        ));
+        let engine = CinEngine::new(CinTable::parse(table).unwrap())
+            .buffered(true)
+            .homophones(Some(Arc::new(Homophones::from_dictionary(&dict))));
+        let config = Config::parse("[correction]\nenabled = true").unwrap();
+        let mut s = Session::new(Box::new(engine), "cin", config, None);
+        s.set_phrases(Arc::new(PhraseSet::from_dictionary(&dict)));
+        s
+    }
+
+    /// 詞庫沒有「日火」，只在學習紀錄裡：刪字重打學會後也要標，就算送出過錯的「日木」。
+    #[test]
+    fn near_code_habit_uses_learned_words() {
+        for typo_sent in [false, true] {
+            let mut s = near_code_session("");
+            remember(&s, "今天天氣", "日火", Signal::Typed);
+            if typo_sent {
+                remember(&s, "今天天氣", "日木", Signal::Typed);
+            }
+            for _ in 0..2 {
+                assert!(type_keys(&mut s, "a ds ").marks.is_empty(), "還沒學會");
+                s.handle_key(Key::Backspace, NONE);
+                type_keys(&mut s, "dd ");
+                assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "日火");
+            }
+            let want = Mark {
+                habit: true,
+                ..mark(1, 1, "火")
+            };
+            let r = type_keys(&mut s, "a ds ");
+            assert_eq!(r.marks, [want], "送出過錯字：{typo_sent}");
+        }
+    }
+
+    /// 學習紀錄裡已有打錯的「日木」。
+    #[test]
+    fn near_code_typo_is_marked_fixed_and_then_corrected_automatically() {
+        let mut s = near_code_session("ㄖˋ-ㄏㄨㄛˇ 日火 -2.5\n");
+        remember(&s, "今天天氣", "日木", Signal::Typed);
+        type_keys(&mut s, "a ds ");
+        let r = s.handle_key(Key::Enter, NONE);
+        assert_eq!(r.engine.commit, "日木", "沒選修正就照常送出");
+        for n in 1..=3 {
+            let r = type_keys(&mut s, "a ds ");
+            let want = Mark {
+                habit: n == 3,
+                ..mark(1, 1, "火")
+            };
+            assert_eq!(r.marks, [want], "第 {n} 次");
+            assert!(r.auto.is_empty());
+            s.handle_key(Key::Tab, NONE);
+            assert_eq!(s.handle_key(Key::Enter, NONE).engine.preedit, "日火");
+            assert_eq!(s.handle_key(Key::Enter, NONE).engine.commit, "日火");
+        }
+        let r = type_keys(&mut s, "a ds ");
+        assert_eq!(r.engine.preedit, "日火", "第 4 次自動改");
+        assert_eq!(r.auto, [auto(1, 1, "木")]);
+        assert_eq!(s.handle_key(Key::Esc, NONE).engine.preedit, "日木");
     }
 
     #[tokio::test(start_paused = true)]

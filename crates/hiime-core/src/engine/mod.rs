@@ -77,10 +77,12 @@ pub struct Alt {
 pub enum AltKind {
     /// 同音字（詞）：讀音完全相同（含聲調）。
     Homophone,
-    /// 近音字（詞）：聲調不同或捲舌音互換（ㄓㄔㄕ↔ㄗㄘㄙ）。
+    /// 近音字（詞）：聲調不同、捲舌音互換（ㄓㄔㄕ↔ㄗㄘㄙ）或 ㄣ／ㄥ 不分。
     NearHomophone,
     /// 同碼字，字根表用。
     SameCode,
+    /// 差一個字根的字：打的碼換一鍵、多一鍵、少一鍵或相鄰兩鍵對調後打出的字，字根表用。
+    NearCode,
     /// 使用者常改成的字（[`crate::correct::FixHabits`]），不在其他候選中時才列；字根表用。
     Learned,
 }

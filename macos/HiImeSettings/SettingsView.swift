@@ -472,7 +472,7 @@ private struct GeneralPage: View {
             } header: {
                 Text("字根表")
             } footer: {
-                Note("依清單順序在輸入法選單列出，字根表模式按 Control+Shift+Space 循環切換。開啟「整段組字」後，選好的字先留在組字區，按 Enter 才送出，也才能找同碼的錯字。")
+                Note("依清單順序在輸入法選單列出，字根表模式按 Control+Shift+Space 循環切換。開啟「整段組字」後，選好的字先留在組字區，按 Enter 才送出，也才能找錯字。")
             }
             Section("設定檔") {
                 LabeledContent("位置") {
@@ -544,7 +544,7 @@ private struct CorrectionPage: View {
             } header: {
                 Text("標示")
             } footer: {
-                Note("找同音字與近音字（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ）；字根表另外找同碼字，需要開啟該表的「整段組字」。Tab 選擇、Enter 套用、Esc 取消。AI 判斷需要輸入法有綁定 AI profile。學習開啟時會記住你常修正的詞，之後句子裡出現時標「常錯」。")
+                Note("找同音字與近音字（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ、ㄣ↔ㄥ）；字根表另外找同碼字與差一個字根的字（打錯、多打、少打一鍵或相鄰兩鍵打反），需要開啟該表的「整段組字」。Tab 選擇、Enter 套用、Esc 取消。AI 判斷需要輸入法有綁定 AI profile。學習開啟時會記住你常修正的詞，之後句子裡出現時標「常錯」。")
             }
             Section {
                 Toggle("學到的常錯字直接改", isOn: c.autoLearned)

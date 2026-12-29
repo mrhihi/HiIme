@@ -18,7 +18,8 @@
 //! 錯字修正：組句結果中每個沒有被固定的詞都是可修正的位置，候選是
 //! - 同音詞：同一段讀音的其他詞，依分數取前 [`MAX_HOMOPHONES`] 個；
 //! - 近音詞：把其中一個音節換成近音（聲調不同、ㄓㄔㄕ↔ㄗㄘㄙ，見 [`fuzzy`]）後查到的詞，
-//!   依分數取前 [`fuzzy::MAX_NEAR_SOUND`] 個。
+//!   依分數取前 [`fuzzy::MAX_NEAR_SOUND`] 個；ㄣ↔ㄥ 互換（聲調相同）查到的也是近音詞，排在後面，
+//!   另外取前 [`fuzzy::MAX_NASAL`] 個。
 //!
 //! 套用修正就是把修正後的詞固定在原位，近音詞連讀音一起換掉；已固定的詞不修正。
 
@@ -171,8 +172,8 @@ impl BopomofoEngine {
         }
     }
 
-    /// 組句結果，以及每個詞在組好句子中的字元位置。
-    /// 詞 `n` 的修正候選與換成它時的讀音：同音詞在前，再來是近音詞（只換一個音節），各自依分數排序。
+    /// 詞 `n` 的修正候選與換成它時的讀音：同音詞在前，再來是近音詞（只換一個音節；
+    /// ㄣ／ㄥ 不分的排在最後），各自依分數排序。
     fn node_alts(&self, n: &Node) -> Vec<(Alt, Vec<String>)> {
         let readings = &self.readings[n.start..n.start + n.len];
         let mut out: Vec<(Alt, Vec<String>)> = Vec::new();
@@ -189,9 +190,25 @@ impl BopomofoEngine {
             };
             out.push((alt, readings.to_vec()));
         }
+        // 近音的兩種變化分開取，各有上限。
+        let nasal = |r: &str| fuzzy::swap_nasal(r).into_iter().collect();
+        self.add_near(n, &fuzzy::near_syllables, fuzzy::MAX_NEAR_SOUND, &mut out);
+        self.add_near(n, &nasal, fuzzy::MAX_NASAL, &mut out);
+        out
+    }
+
+    /// 把詞 `n` 的一個音節換成 `variants` 給的讀音後查到的詞加進 `out`，依分數取前 `max` 個，不重複列。
+    fn add_near(
+        &self,
+        n: &Node,
+        variants: &dyn Fn(&str) -> Vec<String>,
+        max: usize,
+        out: &mut Vec<(Alt, Vec<String>)>,
+    ) {
+        let readings = &self.readings[n.start..n.start + n.len];
         let mut near: Vec<(&String, f64, Vec<String>)> = Vec::new();
         for i in 0..readings.len() {
-            for syllable in fuzzy::near_syllables(&readings[i]) {
+            for syllable in variants(&readings[i]) {
                 let mut changed = readings.to_vec();
                 changed[i] = syllable;
                 for (p, score) in self.dict.phrases(&changed) {
@@ -202,7 +219,7 @@ impl BopomofoEngine {
         near.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut added = 0;
         for (p, _, changed) in near {
-            if added == fuzzy::MAX_NEAR_SOUND {
+            if added == max {
                 break;
             }
             if *p == n.phrase || out.iter().any(|(a, _)| a.text == *p) {
@@ -215,9 +232,9 @@ impl BopomofoEngine {
             out.push((alt, changed));
             added += 1;
         }
-        out
     }
 
+    /// 組句結果，以及每個詞在組好句子中的字元位置。
     fn nodes_with_offsets(&self) -> Vec<(usize, Node)> {
         let mut start = 0;
         self.nodes()
@@ -638,6 +655,35 @@ mod tests {
         assert_eq!(e.readings[0], "ㄒㄧㄤˇ");
         assert!(e.fix_slots().iter().all(|s| s.start != 0));
         assert_eq!(e.revert_fixes(&[back]).preedit, "想信信", "只復原一次");
+    }
+
+    #[test]
+    fn nasal_swaps_come_after_other_near_homophones() {
+        let dict = "\
+ㄧㄣ 因 -3.0
+ㄧㄣˊ 銀 -4.0
+ㄧㄥ 應 -3.2
+ㄍㄞ 該 -3.0
+ㄧㄥ-ㄍㄞ 應該 -3.1
+";
+        let mut e = BopomofoEngine::new(Dictionary::parse(dict));
+        // ㄧㄣ ㄍㄞ：組成「因」「該」兩個詞。
+        type_keys(&mut e, "up e9 ");
+        assert_eq!(e.composed_text(), "因該");
+        let near = |text: &str| Alt {
+            text: text.into(),
+            kind: AltKind::NearHomophone,
+        };
+        let alts = &e.fix_slots()[0].alts;
+        assert_eq!(*alts, [near("銀"), near("應")]);
+        let fix = Fix {
+            start: 0,
+            from: "因".into(),
+            to: "應".into(),
+            source: super::super::FixSource::Local,
+        };
+        assert_eq!(e.apply_fixes(&[fix]).preedit, "應該");
+        assert_eq!(e.readings[0], "ㄧㄥ", "讀音一起換掉");
     }
 
     #[test]
