@@ -26,7 +26,6 @@ HiIme 以 MIT 授權發佈。任何放進 repo 的資料檔（詞庫、字表、
 
 | 來源 | 授權 | 原因 |
 |---|---|---|
-| vChewing（程式與唯音詞庫） | MulanPSL-2.0（舊版 MIT-NTL）；詞頻來自 NAER | 授權不相容，且 NAER 資料限非商業 |
 | libchewing／Rust crate `chewing` | LGPL-2.1（二手資訊，未查原始檔） | 不連結、不複製資料 |
 | Squirrel、Weasel（Rime 前端） | GPL-3.0 | 不閱讀、不參考程式碼，避免衍生爭議 |
 | PIME | LGPL | 只參考公開的 TSF 文件 |

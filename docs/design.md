@@ -26,8 +26,6 @@ HiIme 是 MIT 授權、可在 macOS 和 Windows 上使用的中文輸入法，�
 |---|---|---|
 | McBopomofo（openvanilla） | MIT（LICENSE.txt）。`Source/Data` 沒有另外的授權，也沒寫資料出處 | **可用**：參考引擎設計，詞庫可用但要保留 MIT 聲明。上線前到 wiki 或向作者確認資料來源 |
 | librime | BSD-3-Clause | **可參考或引用**，要在 NOTICE 標示出處。只用引擎概念，不引入它的 schema 資料（各 schema 授權不同） |
-| vChewing | 程式與唯音詞庫是 MulanPSL-2.0（舊版是 MIT-NTL）。詞頻來自 NAER，**限非商業** | **避免**：不複製程式或資料 |
-| vChewing 引擎（LibVanguard，含 Homa、Tekkon） | 現為 LGPL-3.0-or-later | **避免**：不複製程式或規則表。注音糾正的規則依注音拼寫規則與自己的詞庫另寫（見第 5 節） |
 | libchewing／Rust crate `chewing` | LGPL-2.1（二手資訊） | **避免**連結或複製資料 |
 | Squirrel、Weasel（Rime 前端） | GPL-3 | **避免**，連看程式碼都不要（避免衍生爭議） |
 | PIME（Windows） | LGPL | **避免**，只參考公開的 TSF 文件 |
@@ -328,7 +326,7 @@ HiIme 是 MIT 授權、可在 macOS 和 Windows 上使用的中文輸入法，�
 - 下面是設定涵蓋的範圍；目前 macOS 視窗已有字根表、錯字修正、詞語、AI profile 與綁定、隱私、學習、顯示。
 
 - **輸入法**：啟用哪些（注音、匯入的 .cin），各自的鍵盤配置、選字鍵。
-  - 注音完成的音節在詞庫查不到時，依序判斷（規則在 `engine/bopomofo/composer.rs`）：
+  - 注音完成的音節在詞庫查不到時，依序判斷（規則在 `engine/bopomofo/composer.rs`；做法上有參考 vChewing）：
     1. 同一個拼寫有別的聲調：只是聲調不對，不改拼寫，留紅字。
     2. 改一處或兩處後，不分聲調查得到的拼寫只有一種，而且它有這次按的聲調：直接改成它，聲調不變。可以改的是：
        - 有聲母和介音時，換掉或拿掉介音；
