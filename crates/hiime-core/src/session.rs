@@ -135,7 +135,7 @@ pub struct SessionResponse {
     pub fix_selected: Option<usize>,
     /// preedit 中要特別標示的字（字元位置、長度），見 [`Engine::focus`]。
     pub focus: Option<(usize, usize)>,
-    /// 打滿了卻查不到字的字根（字元位置、長度），見 [`Engine::dead_code`]。
+    /// 查不到字的字根（打滿了，或沒打滿就按 Space）或注音音節（字元位置、長度），見 [`Engine::dead_code`]。
     pub dead_code: Option<(usize, usize)>,
     /// 候選窗的選字鍵，見 [`Engine::select_keys`]。
     pub select_keys: String,
@@ -3186,6 +3186,209 @@ mod tests {
         // 有未完成的符號時 Esc 先交給引擎（清掉組字），不只清標示。
         let r = s.handle_key(Key::Esc, NONE);
         assert_eq!(r.engine.preedit, "");
+    }
+
+    /// 注音工作階段，詞庫有「因該／應該」與可以接在後面的詞；`config` 是 `[correction]` 的其他設定。
+    fn rejecting_session(config: &str) -> Session {
+        use crate::engine::bopomofo::{BopomofoEngine, Dictionary};
+        let dict =
+            Dictionary::parse("ㄧㄣ 因 -3.0\nㄧㄥ 應 -3.2\nㄍㄞ 該 -3.0\nㄧㄥ-ㄍㄞ 應該 -3.1\n");
+        let phrases = PhraseSet::from_dictionary(&dict);
+        let config = Config::parse(&format!("[correction]\nenabled = true\n{config}")).unwrap();
+        let engine = Box::new(BopomofoEngine::new(dict));
+        let mut s = Session::new(engine, "bopomofo", config, None);
+        s.set_phrases(Arc::new(phrases));
+        s
+    }
+
+    /// 有錯字標示時打出查不到的音節（ㄌㄜˋ）：標示留著，Tab、Esc 先交給引擎，刪掉它之後才又能選修正。
+    #[test]
+    fn rejected_syllable_keeps_marks_until_removed() {
+        let new = || {
+            let mut s = rejecting_session("");
+            let r = type_keys(&mut s, "up e9 xk4");
+            assert_eq!(r.engine.preedit, "因該ㄌㄜˋ");
+            assert_eq!(r.dead_code, Some((2, 3)));
+            assert_eq!(r.marks, [mark(0, 1, "應")]);
+            s
+        };
+        let mut s = new();
+        let r = s.handle_key(Key::Tab, NONE);
+        assert!(!r.engine.consumed);
+        assert_eq!(r.fix_selected, None);
+        assert_eq!(r.dead_code, Some((2, 3)));
+        // 刪聲調、ㄜ、ㄌ。
+        let r = s.handle_key(Key::Backspace, NONE);
+        assert_eq!((r.engine.preedit.as_str(), r.dead_code), ("因該ㄌㄜ", None));
+        s.handle_key(Key::Backspace, NONE);
+        let r = s.handle_key(Key::Backspace, NONE);
+        assert_eq!(r.engine.preedit, "因該");
+        assert_eq!(r.marks, [mark(0, 1, "應")]);
+        assert_eq!(s.handle_key(Key::Tab, NONE).fix_selected, Some(0));
+
+        // 和打到一半的音節一樣，Esc 一次清掉整句。
+        let r = new().handle_key(Key::Esc, NONE);
+        assert!(r.engine.consumed);
+        assert_eq!((r.engine.preedit.as_str(), r.dead_code), ("", None));
+        assert!(r.marks.is_empty());
+    }
+
+    /// 紅字在標示的字前面時，標示跟著往後移，包含聲調符號。
+    #[test]
+    fn marks_shift_past_rejected_syllable() {
+        let mut s = rejecting_session("");
+        type_keys(&mut s, "up e9 ");
+        s.handle_key(Key::Left, NONE);
+        s.handle_key(Key::Left, NONE);
+        let r = type_keys(&mut s, "xk4");
+        assert_eq!(r.engine.preedit, "ㄌㄜˋ因該");
+        assert_eq!(r.dead_code, Some((0, 3)));
+        assert_eq!(r.marks, [mark(3, 1, "應")]);
+    }
+
+    /// 自動改過字之後打出查不到的音節：改過的標記留著，刪掉紅字後 Esc 仍可改回來。
+    #[test]
+    fn rejected_syllable_keeps_auto_corrections() {
+        let new = || {
+            let mut s = rejecting_session("auto_rules = [\"因該→應該\"]");
+            let r = type_keys(&mut s, "up e9 x ");
+            assert_eq!(r.engine.preedit, "應該ㄌ");
+            assert_eq!(r.dead_code, Some((2, 1)));
+            assert_eq!(r.auto, [auto(0, 1, "因")]);
+            s
+        };
+        let mut s = new();
+        assert!(!s.handle_key(Key::Tab, NONE).engine.consumed);
+        let r = s.handle_key(Key::Backspace, NONE);
+        assert_eq!((r.engine.preedit.as_str(), r.dead_code), ("應該", None));
+        assert_eq!(r.auto, [auto(0, 1, "因")]);
+        assert_eq!(s.handle_key(Key::Esc, NONE).engine.preedit, "因該");
+
+        let r = new().handle_key(Key::Esc, NONE);
+        assert_eq!((r.engine.preedit.as_str(), r.dead_code), ("", None));
+        assert!(r.auto.is_empty());
+    }
+
+    /// 有關聯字詞時打出查不到的音節：句子沒變，清單留著；Option+1 送出句子和選的詞，丟掉紅字。
+    #[test]
+    fn rejected_syllable_keeps_the_list_and_is_dropped_by_option_number() {
+        let new = |config: &str| {
+            let config = Config::parse(config).unwrap();
+            let mut s = Session::new(bopomofo(), "bopomofo", config, None);
+            s.set_assoc(assoc(&[("你好", -4.0), ("你好嗎", -4.5)]));
+            let r = type_keys(&mut s, "su3cl3xk4");
+            assert_eq!(r.engine.preedit, "你好ㄌㄜˋ");
+            assert_eq!(r.dead_code, Some((2, 3)));
+            assert_eq!(r.suggestions, [local_item("你好", "嗎")]);
+            s
+        };
+        let mut s = new("");
+        let r = s.handle_key(Key::Char('1'), OPT);
+        assert!(r.engine.consumed);
+        assert_eq!(r.engine.commit, "你好嗎");
+        assert_eq!((r.engine.preedit.as_str(), r.dead_code), ("", None));
+
+        let r = new("").handle_key(Key::Backspace, NONE);
+        assert_eq!((r.engine.preedit.as_str(), r.dead_code), ("你好ㄌㄜ", None));
+        assert_eq!(r.suggestions, [local_item("你好", "嗎")]);
+        // 設定 Backspace 後不列時照樣收起。
+        let mut s = new("[display]\nsuggest_after_backspace = false\n");
+        assert!(s.handle_key(Key::Backspace, NONE).suggestions.is_empty());
+
+        let r = new("").handle_key(Key::Tab, NONE);
+        assert!(!r.engine.consumed && r.engine.commit.is_empty());
+        let r = new("").handle_key(Key::Esc, NONE);
+        assert_eq!((r.engine.preedit.as_str(), r.dead_code), ("", None));
+        assert!(r.suggestions.is_empty());
+    }
+
+    /// 補救模式：玩具字根表的 ac 查不到字，差一步的有木、日（分數較高）與果、東。
+    const RESCUED: [&str; 4] = ["木", "日", "果", "東"];
+
+    /// 有錯字標示時進補救模式：標示留著，Tab、Esc、Backspace 先交給引擎，碼清掉之後才又能選修正。
+    #[test]
+    fn rescue_keeps_marks_until_code_is_gone() {
+        for key in [Key::Esc, Key::Backspace] {
+            let mut s = fixing_session("");
+            let r = type_keys(&mut s, "a c ac ");
+            assert_eq!(r.engine.candidates, RESCUED);
+            assert_eq!(r.engine.preedit, "日木甲丙");
+            assert_eq!((r.dead_code, r.select_keys.as_str()), (None, "123456789"));
+            assert_eq!(r.marks, [mark(1, 1, "火")]);
+            let r = s.handle_key(Key::Tab, NONE);
+            assert!(!r.engine.consumed);
+            assert_eq!(
+                (r.fix_selected, r.select_keys.as_str()),
+                (None, "123456789")
+            );
+            let r = s.handle_key(key, NONE);
+            assert!(r.engine.consumed && r.engine.candidates.is_empty());
+            assert_eq!(r.engine.preedit, "日木甲丙");
+            assert_eq!((r.dead_code, r.select_keys.as_str()), (Some((2, 2)), "123"));
+            assert_eq!(r.marks, [mark(1, 1, "火")]);
+            // 紅字還在時 Tab 也不選修正。
+            assert!(!s.handle_key(Key::Tab, NONE).engine.consumed);
+            let r = s.handle_key(Key::Esc, NONE);
+            assert_eq!((r.engine.preedit.as_str(), r.dead_code), ("日木", None));
+            assert_eq!(r.marks, [mark(1, 1, "火")]);
+            assert_eq!(s.handle_key(Key::Tab, NONE).fix_selected, Some(0));
+        }
+    }
+
+    /// 自動改過字之後進補救模式：Esc 依序關清單、清碼，第三次才把自動改的字改回來。
+    #[test]
+    fn rescue_keeps_auto_corrections() {
+        let mut s = fixing_session("auto_rules = [\"日木→日火\"]");
+        let r = type_keys(&mut s, "a c ac ");
+        assert_eq!(r.engine.preedit, "日火甲丙");
+        assert_eq!(r.engine.candidates, RESCUED);
+        assert_eq!(r.auto, [auto(1, 1, "木")]);
+        assert!(!s.handle_key(Key::Tab, NONE).engine.consumed);
+        let r = s.handle_key(Key::Esc, NONE);
+        assert_eq!(r.engine.preedit, "日火甲丙");
+        assert_eq!(r.dead_code, Some((2, 2)));
+        assert_eq!(r.auto, [auto(1, 1, "木")]);
+        assert_eq!(s.handle_key(Key::Esc, NONE).engine.preedit, "日火");
+        assert_eq!(s.handle_key(Key::Esc, NONE).engine.preedit, "日木");
+    }
+
+    /// 有關聯字詞時進補救模式：句子沒變，清單留著；Option+1 送出句子和選的詞，丟掉錯碼。
+    #[test]
+    fn rescue_keeps_the_list_and_code_is_dropped_by_option_number() {
+        let new = |config: &str| {
+            let mut s = fixing_session(config);
+            s.set_assoc(toy_assoc());
+            let r = type_keys(&mut s, "a d ac ");
+            assert_eq!(r.engine.preedit, "日火甲丙");
+            assert_eq!(r.engine.candidates, RESCUED);
+            assert_eq!(view(&s), ["木"]);
+            s
+        };
+        let sent = |r: SessionResponse| {
+            assert_eq!(r.engine.commit, "日火木");
+            assert_eq!((r.engine.preedit.as_str(), r.dead_code), ("", None));
+            assert!(r.engine.candidates.is_empty());
+            assert_eq!(r.select_keys, "123");
+        };
+        sent(new("").handle_key(Key::Char('1'), OPT));
+        for key in [Key::Esc, Key::Backspace] {
+            let mut s = new("");
+            let r = s.handle_key(key, NONE);
+            assert_eq!(r.dead_code, Some((2, 2)));
+            assert_eq!(view(&s), ["木"]);
+            sent(s.handle_key(Key::Char('1'), OPT));
+        }
+        // 設定 Backspace 後不列時照樣收起。
+        let mut s = new("[display]\nsuggest_after_backspace = false\n");
+        let r = s.handle_key(Key::Backspace, NONE);
+        assert_eq!(r.dead_code, Some((2, 2)));
+        assert!(r.suggestions.is_empty());
+        // 沒按 Option 的數字選候選字。
+        let r = new("").handle_key(Key::Char('2'), NONE);
+        assert_eq!(
+            (r.engine.preedit.as_str(), r.engine.commit.as_str()),
+            ("日火日", "")
+        );
     }
 
     #[test]

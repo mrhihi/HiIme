@@ -108,7 +108,12 @@ Table mode uses `.cin` tables that you import (none are bundled). You can import
   - in table mode, Control+Shift+Space switches to the next table in list order;
   - when you switch tables or enter table mode, the first character of the table's name briefly appears next to the cursor (the menu bar icon is always "碼", because macOS does not allow changing it at runtime);
   - the last table you chose is used the next time you enter table mode.
-- When the keystrokes reach the table's maximum code length and match nothing, they turn red and the candidate window shows "沒有這個字" (no such character) in red. In apps that ignore input method text colors, such as terminals, look at the candidate window.
+- When the keystrokes match nothing (at the table's maximum code length, or earlier if you press Space; keystrokes containing the wildcard `*` only count at the maximum length), they turn red and the candidate window shows "沒有這個字" (no such character) in red. In apps that ignore input method text colors, such as terminals, look at the candidate window. Keep typing or press Backspace to fix them.
+- Characters one key away: when the keystrokes match nothing, Space lists the characters you would get by changing, adding or removing one key, or swapping two adjacent keys; common ones come first, up to 9.
+  - This needs typo correction turned on in Preferences → 錯字修正 (off by default), because that is when character frequencies are loaded; with it off you only get the red text. Phrase composition is not required.
+  - Press 1–9 to pick (regardless of the table's own selection keys, even if digits are table keys), or Space, which always takes the first one and ignores learned defaults. Esc or Backspace only closes the list and leaves the keystrokes for you to edit. Tab goes to the app as usual and leaves the list open. Any other key closes the list and then works as usual, so you can simply type the missing key.
+  - Nothing is listed if there is no such character or the keystrokes contain the wildcard `*`.
+  - Codes are never corrected automatically, because several characters are often one key away. Characters picked this way do not count toward learned defaults.
 - Phrase composition ("整段組字"): toggled per table in Preferences → 字根表 (off by default). When on, chosen characters stay in the composing area and are sent with Enter, as in Bopomofo:
   - ← → move the cursor and you insert at the cursor; ↓ re-picks the character before the cursor (highlighted while re-picking); Enter or Space picks the first candidate while re-picking;
   - while the composing area has text, characters the table does not have (punctuation, letters, digits) go into it as they are, and so does Space when no keystrokes are pending;
@@ -132,6 +137,20 @@ If there is no table or it fails to load, keys pass through to the app, so typin
 | Esc | In order, one step per press: clear typo marks (auto-corrections are reverted at the same time), close the related-word list, then pass to the input method (Bopomofo clears the composition). With candidates open, close them first; with a syllable or keystrokes half typed, the input method clears those first |
 
 The top line of the input method menu shows the AI status: the active profile and model, the latest result (time taken and number of words added, a timeout or an error), or why AI is not used (for example, no profile is bound to this input method). Below it are "清除上下文快取" (clear context cache), "清除學習紀錄…" (clear learning data), "暫停 AI（本次工作階段）" (pause AI for this session), the table list (checked is current; click to switch), "匯入字根表…" (import table) and "偏好設定…" (Preferences).
+
+#### Mistyped Bopomofo
+
+When you finish a syllable (with a tone key or Space) and the dictionary has no such reading:
+
+- If the spelling is invalid, there is only one reasonable correction (regardless of tone), and the corrected spelling exists in the tone you typed, it is corrected right away and the tone is kept, for example ㄐㄩㄜˊ→ㄐㄩㄝˊ, ㄈㄨㄥ→ㄈㄥ, ㄐㄠˋ→ㄐㄧㄠˋ.
+- If there are several corrections (ㄅㄨㄥ could be ㄅㄥ or ㄅㄧㄥ), none at all, the corrected spelling does not exist in that tone (such as ㄐㄩㄜ˙), or only the tone is wrong (such as ㄅㄧㄥˊ), HiIme does not guess. The syllable stays in place in red and the candidate window shows "ㄅㄨㄥ　沒有這個字" (no such character) in red. In apps that ignore input method text colors, such as terminals, look at the candidate window.
+
+While a syllable is red:
+
+- type the Bopomofo of the next character: the red syllable disappears and does not mix with the new one;
+- press a tone key or Space: try again with that tone;
+- press Backspace: delete the tone first (the first tone has no mark, so the last symbol is deleted), then keep editing;
+- press Enter or switch windows: only the composed sentence is sent and the red syllable is dropped; Esc clears the whole sentence.
 
 #### Related words
 

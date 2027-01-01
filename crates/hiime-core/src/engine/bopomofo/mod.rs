@@ -5,7 +5,14 @@
 //! - 聲調鍵（6 3 4 7）：目前音節有符號時，加上聲調完成音節；沒有符號時忽略。
 //! - Space：目前音節有符號時，以一聲完成音節；音節是空的但已有讀音時，叫出游標處候選。
 //!   ↓ 也可叫出候選。
-//! - 完成的音節若不在詞庫中，整個音節丟棄。新音節插入在游標處。
+//! - 完成的音節插入在游標處。詞庫查不到這個讀音時，依序：
+//!   - 同一個拼寫有別的聲調：只是聲調不對，不改拼寫，退回；
+//!   - 拼寫改一處或兩處（見 `Composer::correct`）後，不分聲調查得到的只有一種，而且它有這次按的聲調：
+//!     改成它，聲調不變；
+//!   - 其他情況退回。
+//! - 退回的音節（含聲調）留在游標處，以 [`Engine::dead_code`] 標示，不算組好的句子：
+//!   注音鍵丟掉它、開始新音節；聲調鍵、Space 換成這個聲調再試一次；Backspace 先刪聲調符號（一聲沒有符號，
+//!   刪最後一個注音符號），之後照一般組字；其他鍵和打到一半的音節相同。
 //! - Enter 送出整句；Backspace 先刪目前音節的最後一個符號，音節空了再刪游標前的讀音；
 //!   Esc 清除全部；← → 在讀音間移動游標。
 //! - 候選模式：數字 1–9 選第幾個候選（`Key::Select` 可選任一個），Enter 選第一個，Esc／Backspace 關閉候選，其他鍵忽略。
@@ -39,9 +46,19 @@ use dict::Node;
 /// 每個可修正位置最多幾個同音候選（限制 AI prompt 的長度）。
 pub const MAX_HOMOPHONES: usize = 8;
 
+/// 目前音節（`composer`）的狀態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyllableState {
+    /// 還在打，或是空的。
+    Composing,
+    /// 已完成但查不到、也沒有唯一改法，留著讓使用者改；`composer` 不是空的。
+    Rejected { tone: Option<char> },
+}
+
 pub struct BopomofoEngine {
     dict: Dictionary,
     composer: Composer,
+    state: SyllableState,
     /// 已完成的音節讀音，例：`ㄋㄧˇ`。
     readings: Vec<String>,
     /// 游標所在的讀音邊界，0..=readings.len()。
@@ -65,6 +82,7 @@ impl BopomofoEngine {
         Self {
             dict,
             composer: Composer::default(),
+            state: SyllableState::Composing,
             readings: Vec::new(),
             cursor: 0,
             pins: Vec::new(),
@@ -91,7 +109,7 @@ impl BopomofoEngine {
 
     /// 清除組字狀態；已送出、還沒取出的 `picks` 保留。
     fn clear(&mut self) {
-        self.composer.clear();
+        self.clear_syllable();
         self.readings.clear();
         self.cursor = 0;
         self.pins.clear();
@@ -100,12 +118,43 @@ impl BopomofoEngine {
         self.fixed.clear();
     }
 
-    fn finish_syllable(&mut self, tone: Option<char>) {
-        let reading = self.composer.reading(tone);
+    /// 清除目前音節。
+    fn clear_syllable(&mut self) {
         self.composer.clear();
-        if !self.dict.has_reading(&reading) {
-            return;
+        self.state = SyllableState::Composing;
+    }
+
+    /// 目前音節顯示的文字；退回的音節包含聲調。
+    fn pending_text(&self) -> String {
+        match self.state {
+            SyllableState::Composing => self.composer.display(),
+            SyllableState::Rejected { tone } => self.composer.reading(tone),
         }
+    }
+
+    /// 目前音節加上聲調後要用的讀音：查得到就照打的，否則是唯一的糾正結果；都沒有時回傳 `None`。
+    fn resolve_reading(&self, tone: Option<char>) -> Option<String> {
+        let typed = self.composer.reading(tone);
+        if self.dict.has_reading(&typed) {
+            return Some(typed);
+        }
+        if self.dict.has_spelling(&self.composer.display()) {
+            return None;
+        }
+        // 合不合法不看聲調，同一個拼寫才不會因為聲調不同而改成不同的拼寫。
+        let fixed = self
+            .composer
+            .correct(|c| self.dict.has_spelling(&c.display()))?;
+        let reading = fixed.reading(tone);
+        self.dict.has_reading(&reading).then_some(reading)
+    }
+
+    fn finish_syllable(&mut self, tone: Option<char>) {
+        let Some(reading) = self.resolve_reading(tone) else {
+            self.state = SyllableState::Rejected { tone };
+            return;
+        };
+        self.clear_syllable();
         let at = self.cursor;
         // 插入點切開的 pin 失效；插入點之後的 pin 往後移一格。
         self.pins
@@ -247,19 +296,25 @@ impl BopomofoEngine {
             .collect()
     }
 
-    fn response(&self, commit: String) -> EngineResponse {
-        let mut preedit = String::new();
+    /// 組句結果是 `nodes` 時，游標（目前音節的插入點）在組好句子中的字元位置。
+    fn caret(&self, nodes: &[Node]) -> usize {
         let mut caret = 0;
-        for node in self.nodes() {
+        for node in nodes {
             let chars = node.phrase.chars().count();
             if node.start + node.len <= self.cursor {
                 caret += chars;
             } else if node.start < self.cursor {
                 caret += (self.cursor - node.start).min(chars);
             }
-            preedit.push_str(&node.phrase);
         }
-        let composing = self.composer.display();
+        caret
+    }
+
+    fn response(&self, commit: String) -> EngineResponse {
+        let nodes = self.nodes();
+        let caret = self.caret(&nodes);
+        let mut preedit: String = nodes.into_iter().map(|n| n.phrase).collect();
+        let composing = self.pending_text();
         let byte_at = preedit
             .char_indices()
             .nth(caret)
@@ -288,7 +343,12 @@ impl Engine for BopomofoEngine {
         let mut commit = String::new();
         match key {
             Key::Char(c) => match daqian(c) {
-                Some(Symbol::Phone(p)) => self.composer.push(p),
+                Some(Symbol::Phone(p)) => {
+                    if self.state != SyllableState::Composing {
+                        self.clear_syllable();
+                    }
+                    self.composer.push(p);
+                }
                 Some(Symbol::Tone(t)) if !self.composer.is_empty() => self.finish_syllable(Some(t)),
                 _ if idle => return EngineResponse::pass(),
                 _ => {}
@@ -305,7 +365,10 @@ impl Engine for BopomofoEngine {
             }
             Key::Backspace => {
                 if !self.composer.is_empty() {
-                    self.composer.pop();
+                    if !matches!(self.state, SyllableState::Rejected { tone: Some(_) }) {
+                        self.composer.pop();
+                    }
+                    self.state = SyllableState::Composing;
                 } else if self.cursor > 0 {
                     self.remove_reading_before_cursor();
                 }
@@ -337,6 +400,15 @@ impl Engine for BopomofoEngine {
 
     fn flush(&mut self) -> String {
         self.finish()
+    }
+
+    /// 退回的音節在 preedit 中的位置。
+    fn dead_code(&self) -> Option<(usize, usize)> {
+        let SyllableState::Rejected { .. } = self.state else {
+            return None;
+        };
+        let len = self.pending_text().chars().count();
+        Some((self.caret(&self.nodes()), len))
     }
 
     fn take_picks(&mut self) -> Vec<Pick> {
@@ -495,10 +567,140 @@ mod tests {
     }
 
     #[test]
-    fn unknown_syllable_is_dropped() {
+    fn unknown_syllable_is_kept_and_marked() {
         let mut e = engine();
         let r = type_keys(&mut e, "su3xk4");
-        assert_eq!(r.preedit, "你");
+        assert_eq!((r.preedit.as_str(), r.cursor), ("你ㄌㄜˋ", 4));
+        assert_eq!(e.dead_code(), Some((1, 3)));
+        assert_eq!(e.composed_text(), "你");
+        // 直接打下一個字：留下的符號不會混進去。
+        let r = type_keys(&mut e, "c");
+        assert_eq!(r.preedit, "你ㄏ");
+        assert_eq!(e.dead_code(), None);
+        assert_eq!(type_keys(&mut e, "l3").preedit, "你好");
+    }
+
+    #[test]
+    fn misspelled_syllable_is_corrected_when_unambiguous() {
+        let dict = "ㄐㄩㄝˊ 決 -3.0\nㄐㄧㄝˊ 結 -3.0\n\
+                    ㄅㄥ 崩 -3.0\nㄅㄥˊ 甭 -3.0\nㄅㄧㄥ 冰 -3.0\n";
+        let mut e = BopomofoEngine::new(Dictionary::parse(dict));
+        let r = type_keys(&mut e, "rmk6"); // ㄐㄩㄜˊ
+        assert_eq!((r.preedit.as_str(), e.dead_code()), ("決", None));
+        assert_eq!(e.readings, ["ㄐㄩㄝˊ"]);
+        let r = type_keys(&mut e, "1j/ "); // ㄅㄨㄥ：ㄅㄥ 或 ㄅㄧㄥ
+        assert_eq!(r.preedit, "決ㄅㄨㄥ");
+        assert_eq!(e.dead_code(), Some((1, 3)));
+        // 二聲只有 ㄅㄥˊ，但拼寫仍有兩種。
+        assert_eq!(type_keys(&mut e, "6").preedit, "決ㄅㄨㄥˊ");
+        assert_eq!(e.dead_code(), Some((1, 4)));
+    }
+
+    #[test]
+    fn wrong_tone_keeps_spelling_and_can_be_retyped() {
+        // ㄇㄧㄚ 可以糾正成 ㄇㄚ，但 ㄇㄧㄚˇ 查得到，所以只當成聲調打錯。
+        let mut e = BopomofoEngine::new(Dictionary::parse("ㄇㄚ 媽 -3.0\nㄇㄧㄚˇ 乜 -3.0\n"));
+        assert_eq!(type_keys(&mut e, "au8 ").preedit, "ㄇㄧㄚ");
+        assert_eq!(e.dead_code(), Some((0, 3)));
+        // 換聲調再試：仍不對就換成新的聲調，對了就完成。
+        assert_eq!(type_keys(&mut e, "4").preedit, "ㄇㄧㄚˋ");
+        assert_eq!(e.dead_code(), Some((0, 4)));
+        assert_eq!(type_keys(&mut e, "3").preedit, "乜");
+        assert_eq!(e.dead_code(), None);
+    }
+
+    /// 換聲調時也會糾正：唯一的拼寫 ㄇㄚ 沒有二聲，ㄇㄧㄚˊ 留紅字；換成一聲後改成 ㄇㄚ。
+    #[test]
+    fn retyped_tone_can_be_corrected() {
+        let mut e = engine();
+        assert_eq!(type_keys(&mut e, "au86").preedit, "ㄇㄧㄚˊ");
+        let r = e.handle_key(Key::Space);
+        assert_eq!((r.preedit.as_str(), e.dead_code()), ("媽", None));
+    }
+
+    #[test]
+    fn backspace_edits_rejected_syllable() {
+        let mut e = engine();
+        type_keys(&mut e, "su3xk4");
+        assert_eq!(e.handle_key(Key::Backspace).preedit, "你ㄌㄜ");
+        assert_eq!(e.dead_code(), None, "恢復一般組字");
+        // 一聲沒有符號，刪最後一個注音符號；接著打的接在後面。
+        assert_eq!(e.handle_key(Key::Space).preedit, "你ㄌㄜ");
+        assert_eq!(e.dead_code(), Some((1, 2)));
+        assert_eq!(e.handle_key(Key::Backspace).preedit, "你ㄌ");
+        assert_eq!(e.dead_code(), None);
+        assert_eq!(type_keys(&mut e, "l").preedit, "你ㄌㄠ");
+        // 只有一個符號時刪完就沒有了。
+        e.handle_key(Key::Esc);
+        type_keys(&mut e, "x ");
+        assert_eq!(e.dead_code(), Some((0, 1)));
+        assert_eq!(e.handle_key(Key::Backspace).preedit, "");
+        assert!(!e.handle_key(Key::Backspace).consumed);
+    }
+
+    #[test]
+    fn rejected_syllable_is_never_sent() {
+        let rejected = || {
+            let mut e = engine();
+            type_keys(&mut e, "su3xk4");
+            e
+        };
+        let mut e = rejected();
+        let r = e.handle_key(Key::Enter);
+        assert_eq!((r.commit.as_str(), r.preedit.as_str()), ("你", ""));
+        assert_eq!(e.dead_code(), None);
+
+        let mut e = rejected();
+        assert_eq!(e.flush(), "你");
+        assert_eq!(e.dead_code(), None);
+
+        let mut e = rejected();
+        let r = e.handle_key(Key::Esc);
+        assert_eq!((r.commit.as_str(), r.preedit.as_str()), ("", ""));
+        assert_eq!(e.dead_code(), None);
+
+        let mut e = rejected();
+        e.reset();
+        assert_eq!(e.dead_code(), None);
+        assert_eq!(type_keys(&mut e, "su3").preedit, "你");
+    }
+
+    /// 紅字在句中時標示插入點，其他鍵和打到一半的音節一樣不動它。
+    #[test]
+    fn rejected_syllable_in_the_middle_is_marked_at_cursor() {
+        // 詞的字數和音節數不同時，以畫面上的字元位置為準。
+        let dict = "ㄋㄧˇ 你 -3.0\nㄏㄠˇ 好 -3.0\nㄇㄚ 媽媽媽 -3.0\n";
+        let mut e = BopomofoEngine::new(Dictionary::parse(dict));
+        type_keys(&mut e, "a8 su3cl3");
+        e.handle_key(Key::Left);
+        let r = type_keys(&mut e, "xk4");
+        assert_eq!((r.preedit.as_str(), r.cursor), ("媽媽媽你ㄌㄜˋ好", 7));
+        assert_eq!(e.dead_code(), Some((4, 3)));
+        for key in [Key::Left, Key::Right, Key::Down, Key::Up, Key::Char('A')] {
+            let same = e.handle_key(key);
+            assert_eq!(same, r, "{key:?}");
+            assert_eq!(e.dead_code(), Some((4, 3)), "{key:?}");
+        }
+        assert!(!e.handle_key(Key::Tab).consumed);
+        assert_eq!(e.dead_code(), Some((4, 3)));
+        assert_eq!(type_keys(&mut e, "su3").preedit, "媽媽媽你你好");
+    }
+
+    /// 套用與復原錯字修正時紅字留在原處。
+    #[test]
+    fn fixes_keep_rejected_syllable() {
+        let fix = |from: &str, to: &str| Fix {
+            start: 0,
+            from: from.into(),
+            to: to.into(),
+            source: super::super::FixSource::Local,
+        };
+        let mut e = engine();
+        type_keys(&mut e, "su3cl3xk4");
+        assert_eq!(e.apply_fixes(&[fix("你好", "妳好")]).preedit, "妳好ㄌㄜˋ");
+        assert_eq!(e.dead_code(), Some((2, 3)));
+        assert_eq!(e.revert_fixes(&[fix("妳好", "你好")]).preedit, "你好ㄌㄜˋ");
+        assert_eq!(e.dead_code(), Some((2, 3)));
     }
 
     #[test]

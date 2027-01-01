@@ -10,9 +10,17 @@
 //!   避免列出整張表）；表中若把 `*` 定義成字根鍵，就當一般字根。
 //! - 候選顯示中按 `%selkey` 的鍵：選第幾個候選並送出；`Key::Select` 可選任一個。
 //!   字根鍵優先：選字鍵若同時是字根鍵，按下時一律加碼，這類表改用 Space 或 `Key::Select` 選字。
-//! - Space：送出預設候選（第一個，或常選而取代它的字，見下方「自動選字」）；沒有候選時忽略。
+//! - Space：送出預設候選（第一個，或常選而取代它的字，見下方「自動選字」）；沒有候選時見下方「查不到字」。
 //! - Enter：把已打的鍵原樣送出（例如要打英文）。Backspace 刪最後一鍵，Esc 清除。
 //! - Tab 一律不吃。
+//!
+//! 查不到字：碼打滿最長碼長，或沒打滿就按 Space 時標紅字（[`Engine::dead_code`]）；補打或刪掉一鍵後重新判斷。
+//! 含萬用字元的碼只有打滿才標，按 Space 沒有反應。
+//! 按 Space 時另外列出差一個字根的字（補救模式）：單字分數（[`Homophones::score`]）高的在前，最多
+//! [`MAX_RESCUE`] 個。要先以 [`CinEngine::homophones`] 給索引；沒有索引、沒有這種字或碼中有萬用字元時不列。
+//! - `1`–`9`（不看 `%selkey`，是字根鍵也一樣）／`Key::Select`：選字，超出清單的忽略。Space 固定選第一個，不套用常選字。
+//! - Esc／Backspace：只關掉清單，碼留著並標紅字。
+//! - Tab：照樣不吃，清單留著。其他鍵：先關掉清單，再照一般按鍵處理。
 //!
 //! 整段組字（[`CinEngine::buffered`]，每張表各自設定）：選到的字先插入組字區的游標處，不送出；
 //! 組字區有字時，沒在組字的按鍵也由引擎處理：
@@ -30,17 +38,17 @@
 //!
 //! 自動選字：常選的字（[`Engine::set_preferred`]）取代第一個候選當預設，候選順序與選字鍵不變
 //! （[`Engine::default_candidate`]）；已不在該碼的候選中時忽略。含萬用字元的碼與改選模式維持第一個。
-//! 送出時以 [`Engine::take_picks`] 回報選了哪些字；萬用字元查到的、錯字修正換過的、原樣字元不回報。
+//! 送出時以 [`Engine::take_picks`] 回報選了哪些字；萬用字元查到的、錯字修正換過的、補救模式選的、原樣字元不回報。
 //!
 //! 錯字修正（只在整段組字時提供）：組字區中選了預設候選的字（用 Space 或選字鍵，`Auto`）是可修正的位置，
 //! 候選是同碼字（最多 [`MAX_SAME_CODE`] 個），注音詞庫查到的同音字、近音字（聲調不同、
 //! ㄓㄔㄕ↔ㄗㄘㄙ、ㄣ↔ㄥ，見 [`Homophones`]；要先以 [`CinEngine::homophones`] 給索引，表中查不到碼的字略過），
 //! 以及差一個字根的字（[`AltKind::NearCode`]：打的碼換一鍵、多一鍵、少一鍵或相鄰兩鍵對調後打出的字，
 //! 只收注音詞庫中有讀音的單字，濾掉罕用字；沒有索引時不列）。
-//! 用萬用字元、預設以外的候選選到的字、改選過或修正過的字、原樣插入的字元都不列入。
+//! 用萬用字元、補救模式、預設以外的候選選到的字、改選過或修正過的字、原樣插入的字元都不列入。
 //! 套用時連同碼一起換掉：同音、近音字用該字最短的碼，差一個字根的字用查到它的那個碼。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::{fs, io};
@@ -52,6 +60,10 @@ use super::{Alt, AltKind, Engine, EngineResponse, Fix, FixSlot, Key, Pick, Prefe
 const WILDCARD: char = '*';
 /// 每個可修正位置最多幾個同碼候選。
 pub const MAX_SAME_CODE: usize = 8;
+/// 補救模式最多列幾個字：選字鍵 1–9，剛好一頁。
+pub const MAX_RESCUE: usize = 9;
+/// 補救模式的選字鍵。
+const RESCUE_KEYS: &str = "123456789";
 
 #[derive(Debug, Default)]
 pub struct CinTable {
@@ -200,7 +212,7 @@ fn glob(pattern: &[char], text: &[char]) -> bool {
 enum How {
     /// 選了預設候選（用 Space 或選字鍵）：可修正。
     Auto,
-    /// 選了預設以外的候選、用萬用字元、改選過或修正過。
+    /// 選了預設以外的候選、用萬用字元、在補救模式選的、改選過或修正過。
     Chosen,
     /// 原樣插入的字元。
     Literal,
@@ -216,7 +228,7 @@ struct Slot {
     alts: Vec<(Alt, String)>,
     /// 用 [`Engine::apply_fixes`] 修正過的字：修正前的字與碼（[`Engine::revert_fixes`] 用）。
     before_fix: Option<(String, String)>,
-    /// 送出時怎麼計次（[`Pick::explicit`]）；`None` 不計（原樣字元、錯字修正換過的字）。
+    /// 送出時怎麼計次（[`Pick::explicit`]）；`None` 不計（原樣字元、錯字修正換過的字、補救模式選的字）。
     explicit: Option<bool>,
 }
 
@@ -224,6 +236,10 @@ pub struct CinEngine {
     table: CinTable,
     code: String,
     candidates: Vec<String>,
+    /// 補救模式中（見模組說明）`candidates` 各個字實際的碼；空的表示不在補救模式。
+    rescue: Vec<String>,
+    /// 目前的碼按 Space 查不到字：沒打滿也標紅字。
+    missed: bool,
     /// 整段組字：選到的字先留在組字區，Enter 才送出。
     buffered: bool,
     buffer: Vec<Slot>,
@@ -247,6 +263,8 @@ impl CinEngine {
             table,
             code: String::new(),
             candidates: Vec::new(),
+            rescue: Vec::new(),
+            missed: false,
             buffered: false,
             buffer: Vec::new(),
             cursor: 0,
@@ -277,6 +295,71 @@ impl CinEngine {
             self.table.lookup(&code)
         };
         self.code = code;
+        self.rescue.clear();
+        self.missed = false;
+    }
+
+    /// 有碼、沒有候選時按 Space：標紅字，有差一個字根的字就進入補救模式。
+    fn start_rescue(&mut self) {
+        if self.table.uses_wildcard(&self.code) {
+            return;
+        }
+        self.missed = true;
+        let Some(homophones) = &self.homophones else {
+            return;
+        };
+        let near_codes = self.table.near_codes(&self.code);
+        // （字, 碼, 分數）；同一個字只留先查到的碼。
+        let mut found: Vec<(&String, &String, f64)> = Vec::new();
+        let mut seen = HashSet::new();
+        for near in &near_codes {
+            for text in self.table.by_code.get(near).into_iter().flatten() {
+                if seen.insert(text)
+                    && let Some(score) = homophones.score(text)
+                {
+                    found.push((text, near, score));
+                }
+            }
+        }
+        // 穩定排序：同分的照查到的順序。
+        found.sort_by(|a, b| b.2.total_cmp(&a.2));
+        (self.candidates, self.rescue) = found
+            .into_iter()
+            .take(MAX_RESCUE)
+            .map(|(text, code, _)| (text.clone(), code.clone()))
+            .unzip();
+    }
+
+    /// 補救模式的按鍵（Tab 除外）。回傳 `None` 表示已離開補救模式，這個鍵要照一般按鍵處理。
+    fn handle_rescue_key(&mut self, key: Key) -> Option<EngineResponse> {
+        let pick = match key {
+            Key::Select(i) => Some(i),
+            Key::Space => Some(0),
+            Key::Char(c) => RESCUE_KEYS.chars().position(|k| k == c),
+            _ => None,
+        };
+        let Some(i) = pick else {
+            self.candidates.clear();
+            self.rescue.clear();
+            return matches!(key, Key::Esc | Key::Backspace)
+                .then(|| self.buffered_response(String::new()));
+        };
+        if let Some(code) = self.rescue.get(i).cloned() {
+            let text = self.candidates[i].clone();
+            if !self.buffered {
+                return Some(self.commit(text));
+            }
+            self.set_code(String::new());
+            self.insert(Slot {
+                text,
+                code,
+                how: How::Chosen,
+                alts: Vec::new(),
+                before_fix: None,
+                explicit: None,
+            });
+        }
+        Some(self.buffered_response(String::new()))
     }
 
     /// 記下送出的一個字；萬用字元查到的不記。
@@ -367,6 +450,7 @@ impl CinEngine {
         slots.iter().map(|s| s.text.as_str()).collect()
     }
 
+    /// 沒開整段組字時組字區是空的，結果和 [`Self::response`] 相同。
     fn buffered_response(&self, commit: String) -> EngineResponse {
         let before = Self::text(&self.buffer[..self.cursor]);
         let keys = self.code_display();
@@ -500,6 +584,7 @@ impl CinEngine {
             // 字根表用空白上字，沒有字根時空白就是空白，不當改選鍵。
             Key::Space if self.code.is_empty() => self.insert_literal(' '),
             Key::Down if self.code.is_empty() => self.start_reselect(),
+            Key::Space if self.candidates.is_empty() => self.start_rescue(),
             Key::Space => self.choose(self.default_candidate(), false),
             Key::Enter => {
                 let raw = std::mem::take(&mut self.code);
@@ -574,6 +659,12 @@ impl CinEngine {
 
 impl Engine for CinEngine {
     fn handle_key(&mut self, key: Key) -> EngineResponse {
+        if !self.rescue.is_empty()
+            && key != Key::Tab
+            && let Some(r) = self.handle_rescue_key(key)
+        {
+            return r;
+        }
         if self.buffered {
             return self.handle_buffered(key);
         }
@@ -608,6 +699,7 @@ impl Engine for CinEngine {
                 if let Some(r) = self.commit_candidate(self.default_candidate(), false) {
                     return r;
                 }
+                self.start_rescue();
             }
             Key::Enter => {
                 let raw = self.code.clone();
@@ -646,9 +738,9 @@ impl Engine for CinEngine {
         self.preferred = preferred;
     }
 
-    /// 常選字在候選中的位置；改選模式與萬用字元維持第一個。
+    /// 常選字在候選中的位置；改選模式、補救模式與萬用字元維持第一個。
     fn default_candidate(&self) -> usize {
-        if self.reselect || self.table.uses_wildcard(&self.code) {
+        if self.reselect || !self.rescue.is_empty() || self.table.uses_wildcard(&self.code) {
             return 0;
         }
         self.preferred
@@ -657,9 +749,11 @@ impl Engine for CinEngine {
             .unwrap_or(0)
     }
 
-    /// 表的 `%selkey`；沒有寫時用 1–9。
+    /// 表的 `%selkey`；沒有寫時與補救模式用 1–9。
     fn select_keys(&self) -> String {
-        if self.table.selkey.is_empty() {
+        if !self.rescue.is_empty() {
+            RESCUE_KEYS.to_string()
+        } else if self.table.selkey.is_empty() {
             "123456789".to_string()
         } else {
             self.table.selkey.iter().collect()
@@ -676,11 +770,11 @@ impl Engine for CinEngine {
         Some((start, self.buffer[target].text.chars().count()))
     }
 
-    /// 還沒打滿時查不到字不算，可能只是還沒打完。
+    /// 還沒打滿時查不到字不算，可能只是還沒打完；按了 Space 才算。補救模式列出候選時不標。
     fn dead_code(&self) -> Option<(usize, usize)> {
         if self.code.is_empty()
             || !self.candidates.is_empty()
-            || self.code.chars().count() < self.table.max_code_len
+            || (!self.missed && self.code.chars().count() < self.table.max_code_len)
         {
             return None;
         }
@@ -1348,6 +1442,282 @@ mod tests {
         // 碼也換成「在」最短的碼 ad：改選時列出 ad 的候選。
         e.handle_key(Key::Left);
         assert_eq!(e.handle_key(Key::Down).candidates, ["在"]);
+    }
+
+    // ---- 補救模式 ----
+
+    /// 打的碼是 as（表中沒有）：fs、ad 換一鍵，asf 多一鍵，s 少一鍵，sa 對調；df 差兩步。
+    /// 「地」最短的碼是 f，差一步的是 fs 與 asf。「罕」「堆」沒有讀音，「天地」不是單字。
+    const RESCUE: &str = "%selkey 1xy\n%keyname begin\na 甲\ns 乙\nd 丙\nf 丁\n%keyname end\n\
+        %chardef begin\nf 地\nfs 地\nfs 堆\nasf 地\ns 人\nsa 山\nad 天\naa 罕\naf 天地\ndf 水\n%chardef end\n";
+    /// 「天」最高分的讀音排第一；「人」「山」同分。
+    const RESCUE_DICT: &str = "\
+ㄊㄧㄢˊ 天 -6.0
+ㄊㄧㄢ 天 -2.0
+ㄉㄧˋ 地 -3.0
+ㄖㄣˊ 人 -4.0
+ㄕㄢ 山 -4.0
+ㄕㄨㄟˇ 水 -1.0
+ㄊㄧㄢ-ㄉㄧˋ 天地 -1.0
+";
+
+    fn rescue_engine_of(table: &str, dict: &str, buffered: bool) -> CinEngine {
+        let dict = super::super::bopomofo::Dictionary::parse(dict);
+        CinEngine::new(CinTable::parse(table).unwrap())
+            .buffered(buffered)
+            .homophones(Some(Arc::new(Homophones::from_dictionary(&dict))))
+    }
+
+    fn rescue_engine(buffered: bool) -> CinEngine {
+        rescue_engine_of(RESCUE, RESCUE_DICT, buffered)
+    }
+
+    #[test]
+    fn space_on_missing_code_lists_near_chars_by_score() {
+        for on in [false, true] {
+            let mut e = rescue_engine(on);
+            prefer(&mut e, "as", "人");
+            assert_eq!(e.handle_key(Key::Char('a')).preedit, "甲");
+            assert!(type_keys(&mut e, "s").candidates.is_empty());
+            assert_eq!(e.dead_code(), None, "還沒打滿，也還沒按 Space");
+            let r = e.handle_key(Key::Space);
+            assert!(r.consumed && r.commit.is_empty());
+            assert_eq!((r.preedit.as_str(), r.cursor), ("甲乙", 2));
+            assert_eq!(r.candidates, ["天", "地", "人", "山"]);
+            assert_eq!(e.default_candidate(), 0, "不看常選字");
+            assert_eq!(e.select_keys(), "123456789");
+            assert_eq!(e.dead_code(), None, "列出候選時不標紅字");
+            assert_eq!(e.focus(), None);
+            let r = e.handle_key(Key::Space);
+            assert_eq!(r.commit + &r.preedit, "天", "Space 選第一個");
+            assert!(r.candidates.is_empty());
+            assert_eq!(e.select_keys(), "1xy");
+        }
+    }
+
+    #[test]
+    fn rescue_lists_at_most_nine() {
+        let (mut table, mut dict) = (String::new(), String::new());
+        for (i, c) in "一二三四五六七八九十甲乙".chars().enumerate() {
+            table.push_str(&format!("ab {c}\n"));
+            dict.push_str(&format!("ㄅ {c} -{}.0\n", 20 - i));
+        }
+        let table = format!(
+            "%keyname begin\na 甲\nb 乙\n%keyname end\n%chardef begin\n{table}%chardef end\n"
+        );
+        let mut e = rescue_engine_of(&table, &dict, false);
+        let r = type_keys(&mut e, "aa ");
+        assert_eq!(r.candidates.concat(), "乙甲十九八七六五四");
+        assert_eq!(type_keys(&mut e, "9").commit, "四");
+    }
+
+    #[test]
+    fn rescue_digits_select_even_when_they_are_roots() {
+        // 沒有 %selkey，數字是字根鍵。打的 12 差一步的有 11、2。
+        let table = "%keyname begin\n1 甲\n2 乙\n3 丙\n%keyname end\n\
+            %chardef begin\n11 天\n2 地\n333 水\n%chardef end\n";
+        for on in [false, true] {
+            let mut e = rescue_engine_of(table, RESCUE_DICT, on);
+            let list = type_keys(&mut e, "12 ");
+            assert_eq!(list.candidates, ["天", "地"]);
+            assert_eq!(type_keys(&mut e, "39"), list, "超出清單的數字忽略");
+            assert_eq!(e.handle_key(Key::Select(2)), list);
+            let r = type_keys(&mut e, "2");
+            assert_eq!(r.commit + &r.preedit, "地");
+            type_keys(&mut e, "12 ");
+            let r = e.handle_key(Key::Select(0));
+            assert!((r.commit + &r.preedit).ends_with("天"));
+        }
+    }
+
+    /// `%selkey` 的其他字元在補救模式不選字，當一般按鍵：先關清單，有碼時忽略。
+    #[test]
+    fn rescue_ignores_table_selkeys() {
+        for on in [false, true] {
+            let mut e = rescue_engine(on);
+            type_keys(&mut e, "as ");
+            let r = type_keys(&mut e, "x");
+            assert!(r.consumed && r.commit.is_empty() && r.candidates.is_empty());
+            assert_eq!(r.preedit, "甲乙");
+            assert_eq!(e.dead_code(), Some((0, 2)));
+        }
+    }
+
+    #[test]
+    fn rescue_esc_and_backspace_only_close_the_list() {
+        for (on, key) in [
+            (false, Key::Esc),
+            (false, Key::Backspace),
+            (true, Key::Esc),
+            (true, Key::Backspace),
+        ] {
+            let mut e = rescue_engine(on);
+            type_keys(&mut e, "as ");
+            let r = e.handle_key(key);
+            assert!(r.consumed && r.commit.is_empty() && r.candidates.is_empty());
+            assert_eq!(r.preedit, "甲乙");
+            assert_eq!(e.dead_code(), Some((0, 2)));
+            assert_eq!(e.select_keys(), "1xy");
+            // 再按一次 Space 又列出來；關掉後 Backspace 照常刪一鍵，紅字消失。
+            assert_eq!(e.handle_key(Key::Space).candidates.len(), 4);
+            e.handle_key(key);
+            assert_eq!(e.handle_key(Key::Backspace).preedit, "甲");
+            assert_eq!(e.dead_code(), None);
+        }
+    }
+
+    #[test]
+    fn rescue_tab_passes_without_changing_state() {
+        for on in [false, true] {
+            let mut e = rescue_engine(on);
+            type_keys(&mut e, "as ");
+            assert_eq!(e.handle_key(Key::Tab), EngineResponse::pass());
+            assert_eq!(e.select_keys(), "123456789");
+            let r = type_keys(&mut e, "2");
+            assert_eq!(r.commit + &r.preedit, "地", "清單還在");
+        }
+    }
+
+    #[test]
+    fn typing_on_after_missed_code_is_normal_input() {
+        for on in [false, true] {
+            // 清單開著時補打：先離開補救模式。
+            let mut e = rescue_engine(on);
+            type_keys(&mut e, "as ");
+            let r = type_keys(&mut e, "f");
+            assert_eq!(r.preedit, "甲乙丁");
+            assert_eq!(r.candidates, ["地"]);
+            assert_eq!((e.dead_code(), e.select_keys()), (None, "1xy".into()));
+            let r = e.handle_key(Key::Space);
+            assert_eq!(r.commit + &r.preedit, "地");
+            assert_eq!(e.flush(), if on { "地" } else { "" });
+            assert_eq!(e.take_picks(), [pick("asf", "地", "地", false)]);
+            // 沒有索引：只有紅字，補打後消失。
+            let mut e = CinEngine::new(CinTable::parse(RESCUE).unwrap()).buffered(on);
+            let r = type_keys(&mut e, "as ");
+            assert!(r.consumed && r.candidates.is_empty());
+            assert_eq!(e.dead_code(), Some((0, 2)));
+            assert_eq!(type_keys(&mut e, "f").candidates, ["地"]);
+            assert_eq!(e.dead_code(), None);
+        }
+    }
+
+    #[test]
+    fn rescue_without_results_only_turns_red() {
+        // dd 差一步的有 ad、df，這份詞庫都沒收錄。
+        let mut e = rescue_engine_of(RESCUE, "ㄖㄣˊ 人 -4.0\n", false);
+        assert!(type_keys(&mut e, "dd ").candidates.is_empty());
+        assert_eq!(e.dead_code(), Some((0, 2)));
+        assert_eq!(e.select_keys(), "1xy");
+        assert_eq!(e.handle_key(Key::Esc).preedit, "", "沒有清單，Esc 清掉碼");
+        assert_eq!(e.dead_code(), None);
+    }
+
+    /// 打滿的碼本來就有紅字；列清單時不標，離開後又標。
+    #[test]
+    fn rescue_on_full_length_code() {
+        let mut e = rescue_engine(false);
+        type_keys(&mut e, "asd");
+        assert_eq!(e.dead_code(), Some((0, 3)));
+        // 換一鍵 asf（地）、少一鍵 ad（天）。
+        assert_eq!(e.handle_key(Key::Space).candidates, ["天", "地"]);
+        assert_eq!(e.dead_code(), None);
+        let r = type_keys(&mut e, "a");
+        assert_eq!(r.preedit, "甲乙丙", "多打的鍵照舊忽略");
+        assert!(r.candidates.is_empty());
+        assert_eq!(e.dead_code(), Some((0, 3)));
+    }
+
+    /// 含萬用字元、查不到字的碼按 Space 維持原本的樣子：忽略，不列字也不標紅字。`*` 是字根時照常補救。
+    #[test]
+    fn wildcard_code_is_not_rescued_unless_it_is_a_root() {
+        // 最長碼長改成 4，下面的 d*s 就還沒打滿。
+        let table = RESCUE.replace("df 水", "dfff 水");
+        for on in [false, true] {
+            let mut e = rescue_engine_of(&table, RESCUE_DICT, on);
+            let r = type_keys(&mut e, "d*s ");
+            assert!(r.consumed && r.candidates.is_empty());
+            assert_eq!(r.preedit, "丙*乙");
+            assert_eq!((e.dead_code(), e.select_keys()), (None, "1xy".into()));
+
+            let table = "%keyname begin\na 甲\n* 星\n%keyname end\n\
+                %chardef begin\naa 天\n%chardef end\n";
+            let mut e = rescue_engine_of(table, RESCUE_DICT, on);
+            assert_eq!(type_keys(&mut e, "a* ").candidates, ["天"]);
+        }
+    }
+
+    #[test]
+    fn rescued_chars_are_not_picks_until_reselected() {
+        // 沒開整段組字：直接送出，不計次。
+        let mut e = rescue_engine(false);
+        assert_eq!(type_keys(&mut e, "as 2").commit, "地");
+        assert!(e.take_picks().is_empty());
+
+        // 整段組字：Enter、失焦送出都不計，也不列入錯字修正。
+        let mut e = rescue_engine(true);
+        assert_eq!(type_keys(&mut e, "as 2s ").preedit, "地人");
+        assert!(e.fix_slots().iter().all(|s| s.start != 0));
+        assert_eq!(e.handle_key(Key::Enter).commit, "地人");
+        let other = [pick("s", "人", "人", false)];
+        assert_eq!(e.take_picks(), other);
+        type_keys(&mut e, "as 2s ");
+        assert_eq!(e.flush(), "地人");
+        assert_eq!(e.take_picks(), other);
+
+        // 改選列出實際命中的碼 fs 的候選（不是最短的 f），之後恢復計次。
+        type_keys(&mut e, "as 2");
+        assert_eq!(e.handle_key(Key::Down).candidates, ["地", "堆"]);
+        assert_eq!(e.select_keys(), "1xy", "改選用表的選字鍵");
+        assert_eq!(e.focus(), Some((0, 1)));
+        assert_eq!(type_keys(&mut e, "x").preedit, "堆");
+        // 改選過後再進補救模式，兩者互不影響。
+        assert_eq!(type_keys(&mut e, "as ").candidates.len(), 4);
+        assert_eq!(e.focus(), None);
+        assert_eq!(e.handle_key(Key::Esc).preedit, "堆甲乙");
+        assert_eq!(e.dead_code(), Some((1, 2)));
+        e.handle_key(Key::Esc);
+        e.handle_key(Key::Enter);
+        assert_eq!(e.take_picks(), [pick("fs", "堆", "地", true)]);
+    }
+
+    #[test]
+    fn rescue_enter_sends_raw_code_and_leaving_clears_it() {
+        for on in [false, true] {
+            let mut e = rescue_engine(on);
+            type_keys(&mut e, "as ");
+            assert_eq!(e.handle_key(Key::Enter).commit, "as", "和其他鍵一樣照舊");
+            assert!(e.take_picks().is_empty());
+            let clear: [fn(&mut CinEngine); 2] = [|e| assert_eq!(e.flush(), ""), |e| e.reset()];
+            for clear in clear {
+                // 清單開著、只有紅字，兩種狀態都要清掉。
+                for keys in [&[Key::Space][..], &[Key::Space, Key::Esc]] {
+                    type_keys(&mut e, "as");
+                    for &k in keys {
+                        e.handle_key(k);
+                    }
+                    clear(&mut e);
+                    assert_eq!((e.dead_code(), e.select_keys()), (None, "1xy".into()));
+                    let r = type_keys(&mut e, "a");
+                    assert_eq!(r.preedit, "甲");
+                    assert!(r.candidates.is_empty());
+                    assert_eq!(e.dead_code(), None);
+                    e.reset();
+                }
+            }
+        }
+    }
+
+    /// 游標在句中：選的字插在游標處。
+    #[test]
+    fn rescued_char_goes_to_the_cursor() {
+        let mut e = rescue_engine(true);
+        type_keys(&mut e, "s f ");
+        e.handle_key(Key::Left);
+        let r = type_keys(&mut e, "as ");
+        assert_eq!((r.preedit.as_str(), r.cursor), ("人甲乙地", 3));
+        let r = type_keys(&mut e, "4");
+        assert_eq!((r.preedit.as_str(), r.cursor), ("人山地", 2));
     }
 
     // ---- 自動選字 ----

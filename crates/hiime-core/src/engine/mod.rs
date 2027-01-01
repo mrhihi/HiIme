@@ -183,7 +183,8 @@ pub trait Engine: Send {
         None
     }
 
-    /// preedit 中已達最長碼長卻查不到字的字根（字元位置與長度）；外殼用紅色提示打錯了。
+    /// preedit 中查不到字的部分（字元位置與長度）：已達最長碼長、或沒打滿就按 Space 的字根；注音則是已完成、
+    /// 沒有唯一糾正結果的音節（含聲調符號）。外殼用紅色提示打錯了。
     fn dead_code(&self) -> Option<(usize, usize)> {
         None
     }

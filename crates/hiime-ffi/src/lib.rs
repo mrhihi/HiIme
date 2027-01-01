@@ -103,10 +103,11 @@ pub struct ImeResponse {
     /// preedit 中要特別標示的字（UTF-16 範圍，長度 0 表示沒有）：正在改選的字。
     pub focus_start_utf16: u32,
     pub focus_len_utf16: u32,
-    /// preedit 中打滿了卻查不到字的字根（UTF-16 範圍，長度 0 表示沒有）；外殼用紅色提示。
+    /// preedit 中查不到字的字根（打滿了，或沒打滿就按 Space）或注音音節，含聲調符號
+    /// （UTF-16 範圍，長度 0 表示沒有）；外殼用紅色提示。
     pub dead_start_utf16: u32,
     pub dead_len_utf16: u32,
-    /// 候選窗的選字鍵，依序對應候選清單開頭（字根表是 `%selkey`，注音是 1–9）。
+    /// 候選窗的選字鍵，依序對應候選清單開頭（字根表是 `%selkey`，列出差一個字根的字時與注音是 1–9）。
     pub select_keys: String,
     /// 目前的 App 在 `[display] inline_apps` 中：游標不在最後時，在組字文字的游標處放「|」。
     pub inline: bool,
@@ -2155,6 +2156,60 @@ mod tests {
             ImeResponse::from(SessionResponse::default()).focus_len_utf16,
             0
         );
+    }
+
+    /// 注音的紅字前面有非 BMP 字元（「𢻷」佔 2 個 UTF-16 單位）時，範圍與游標照樣對得上。
+    #[test]
+    fn rejected_syllable_after_non_bmp_char_is_in_utf16() {
+        let s = bopomofo();
+        type_keys(&s, "18");
+        s.handle_key(ImeKey::Space, false, false);
+        let list = s.handle_key(ImeKey::Down, false, false).candidates;
+        let index = list.iter().position(|c| c == "𢻷").unwrap() as u32;
+        let r = s.handle_key(ImeKey::Select { index }, false, false);
+        assert_eq!((r.preedit.as_str(), r.dead_len_utf16), ("𢻷", 0));
+        // ㄅㄧㄥˊ：只有聲調不對。
+        let r = type_keys(&s, "1u/6");
+        assert_eq!(r.preedit, "𢻷ㄅㄧㄥˊ");
+        assert_eq!((r.dead_start_utf16, r.dead_len_utf16), (2, 4));
+        assert_eq!(r.cursor_utf16, 6);
+        assert_eq!(s.flush_composition(), "𢻷");
+    }
+
+    /// 字根表：短碼按 Space 後的紅字與補救清單，前面有非 BMP 字元時範圍照樣對得上。
+    #[test]
+    fn missed_code_after_non_bmp_char_is_in_utf16() {
+        let (dir, config, dict) = words_fixture("cin-rescue", None);
+        let table = "%selkey abc\n%keyname begin\nx 😀\ny 乙\nz 丙\n%keyname end\n\
+            %chardef begin\nx 𢻷\nzyx 台\n%chardef end\n";
+        std::fs::create_dir(dir.join("tables")).unwrap();
+        std::fs::write(dir.join("tables/t.cin"), table).unwrap();
+        // 錯字修正關閉時沒有單字分數，只有紅字；開啟時另外列出差一個字根的「台」。
+        for (enabled, want) in [(false, vec![]), (true, vec!["台".to_string()])] {
+            let text = format!(
+                "[correction]\nenabled = {enabled}\n\
+                 [[cin_tables]]\nid = \"t\"\nname = \"t\"\nfile = \"t.cin\"\nbuffered = true\n"
+            );
+            std::fs::write(&config, text).unwrap();
+            let listener = Arc::new(NoopListener);
+            let s = ImeSession::new_cin(config.clone(), dict.clone(), None, listener).unwrap();
+            type_keys(&s, "x");
+            s.handle_key(ImeKey::Space, false, false);
+            assert_eq!(type_keys(&s, "yx").dead_len_utf16, 0, "還沒打滿");
+            let mut r = s.handle_key(ImeKey::Space, false, false);
+            assert_eq!(r.candidates, want);
+            if enabled {
+                assert_eq!((r.select_keys.as_str(), r.dead_len_utf16), ("123456789", 0));
+                r = s.handle_key(ImeKey::Esc, false, false);
+                assert!(r.candidates.is_empty());
+            }
+            assert_eq!(r.select_keys, "abc");
+            assert_eq!(r.preedit, "𢻷乙😀");
+            assert_eq!((r.dead_start_utf16, r.dead_len_utf16), (2, 3));
+            assert_eq!(r.cursor_utf16, 5);
+            assert_eq!(s.flush_composition(), "𢻷");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! - 內建詞以 [`Dictionary::add_candidate_words`] 加進來，只當候選：不參與組句（常選而成為預設的除外，
 //!   見 [`Dictionary::walk`]），也不當錯字修正的同音、近音候選；錯字修正經 `extra_scores`（[`Dictionary::scored_words`]）仍認得它們。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::{fs, io};
 
@@ -51,6 +51,8 @@ impl Node {
 pub struct Dictionary {
     /// 讀音（`-` 連接）→ 詞與分數，依分數由高到低排序。
     entries: HashMap<String, Vec<(String, f64)>>,
+    /// `entries` 中單一音節的拼寫（讀音去掉聲調），見 [`Self::has_spelling`]。
+    spellings: HashSet<String>,
     /// 詞庫中最長詞的音節數，限制 lattice 的邊長。
     max_len: usize,
     /// 只當候選的詞（內建詞語）：讀音 → 詞。組句（[`Self::walk`]）與錯字修正的同音、近音候選都不用，
@@ -83,6 +85,7 @@ impl Dictionary {
                 continue;
             };
             dict.max_len = dict.max_len.max(reading.split('-').count());
+            dict.add_spelling(reading);
             dict.entries
                 .entry(reading.to_string())
                 .or_default()
@@ -135,6 +138,7 @@ impl Dictionary {
                 self.max_len = self.max_len.max(reading.split('-').count());
                 match score {
                     Some(score) => {
+                        self.add_spelling(&reading);
                         let list = self.entries.entry(reading).or_default();
                         let at = list.partition_point(|(_, s)| *s >= score);
                         list.insert(at, (word.text.clone(), score));
@@ -170,9 +174,22 @@ impl Dictionary {
             .collect()
     }
 
-    /// 這個單一音節讀音是否在詞庫中。
+    /// 這個單一音節讀音是否在詞庫中。只當候選的詞不算：它的讀音沒有一般詞可以組句。
     pub fn has_reading(&self, reading: &str) -> bool {
         self.entries.contains_key(reading)
+    }
+
+    /// 這個單一音節拼寫（不含聲調）是否有任一聲調在詞庫中；範圍同 [`Self::has_reading`]。
+    pub(super) fn has_spelling(&self, spelling: &str) -> bool {
+        self.spellings.contains(spelling)
+    }
+
+    /// 記下單一音節讀音的拼寫；多音節的略過。
+    fn add_spelling(&mut self, reading: &str) {
+        if !reading.contains('-') {
+            let spelling = reading.trim_end_matches(['ˊ', 'ˇ', 'ˋ', '˙']);
+            self.spellings.insert(spelling.to_string());
+        }
     }
 
     /// 所有詞與分數（不含讀音），同一個詞可能因多種讀音出現多次；也包含只當候選與推導不出讀音的詞語檔詞。
@@ -406,6 +423,23 @@ _punctuation_list ， 0.0
         assert!(!d.has_reading("_punctuation_list"));
         assert_eq!(d.phrases(&readings("ㄐㄧㄣ")).len(), 1);
         assert_eq!(d.max_len, 2);
+    }
+
+    /// 不分聲調的拼寫和 `has_reading` 範圍相同：使用者詞算，只當候選的與多音節的不算。
+    #[test]
+    fn spellings_ignore_tones_and_follow_has_reading() {
+        let mut d = Dictionary::parse("ㄋㄧˇ 你 -3.0\nㄐㄧㄣ 今 -4.0\nㄏㄠˇ-ㄉㄜ˙ 好的 -4.0\n");
+        for spelling in ["ㄋㄧ", "ㄐㄧㄣ"] {
+            assert!(d.has_spelling(spelling), "{spelling}");
+        }
+        for spelling in ["ㄋㄧˇ", "ㄏㄠ", "ㄉㄜ", "ㄏㄠˇ-ㄉㄜ"] {
+            assert!(!d.has_spelling(spelling), "{spelling}");
+        }
+        d.add_words(&words("誒 ㄟˋ\n"), USER_WORD_SCORE);
+        assert!(d.has_reading("ㄟˋ") && d.has_spelling("ㄟ"));
+        d.add_candidate_words(&words("喔 ㄛˊ\n"));
+        assert!(d.candidate_only.contains_key("ㄛˊ"));
+        assert!(!d.has_reading("ㄛˊ") && !d.has_spelling("ㄛ"));
     }
 
     #[test]

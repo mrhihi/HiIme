@@ -108,6 +108,17 @@ impl Homophones {
         self.readings.contains_key(ch)
     }
 
+    /// 單字的分數；破音字取所有讀音中最高的。詞庫沒有時回傳 `None`。
+    pub fn score(&self, ch: &str) -> Option<f64> {
+        self.readings
+            .get(ch)?
+            .iter()
+            .flat_map(|r| &self.chars[r])
+            .filter(|(text, _)| text == ch)
+            .map(|(_, score)| *score)
+            .max_by(f64::total_cmp)
+    }
+
     /// `ch` 的同音字（任一讀音完全相同，最多 [`MAX_SAME_SOUND`] 個）、近音字（最多
     /// [`MAX_NEAR_SOUND`] 個）與 ㄣ／ㄥ 不分的近音字（最多 [`MAX_NASAL`] 個），依這個順序、各自依分數
     /// 排序；不含 `ch` 自己，不重複。
@@ -236,5 +247,16 @@ mod tests {
         assert!(h.alts("不在詞庫").is_empty());
         assert!(h.contains("想"));
         assert!(!h.contains("相信") && !h.contains("無"), "只看單字");
+    }
+
+    #[test]
+    fn score_takes_the_best_reading() {
+        // 「相」最高分的讀音在後，「行」在前。
+        let dict = format!("{DICT}ㄒㄧㄥˊ 行 -3.0\nㄏㄤˊ 行 -3.6\n");
+        let h = Homophones::from_dictionary(&Dictionary::parse(&dict));
+        assert_eq!(h.score("相"), Some(-3.1));
+        assert_eq!(h.score("行"), Some(-3.0));
+        assert_eq!(h.score("向"), Some(-3.3), "不是同音的「相」的分數");
+        assert_eq!(h.score("相信"), None, "只看單字");
     }
 }

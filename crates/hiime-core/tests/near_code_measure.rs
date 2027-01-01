@@ -10,6 +10,8 @@
 //!
 //! 送出過的文字會進學習紀錄；另外量學習紀錄裡已有這些片段（或打錯的句子）時還會標多少。
 //!
+//! 補救模式（查不到字時按 Space 列出差一個字根的字）另外取樣：打錯一鍵後查不到字的碼，量正確字的排名。
+//!
 //! 差一個字根的測試先拿掉 ㄣ／ㄥ 不分的候選，數字不受它影響；ㄣ／ㄥ 不分的測試比較拿掉它前後。
 
 use std::collections::{HashMap, HashSet};
@@ -307,6 +309,30 @@ fn random_source() -> impl FnMut(usize) -> usize {
     }
 }
 
+const KINDS: [&str; 4] = ["換一鍵", "多一鍵", "少一鍵", "相鄰對調"];
+
+/// 隨機打錯一鍵，回傳打錯方式（[`KINDS`] 的索引）與打出的碼；抽到第一鍵和前一鍵對調時回傳 `None`。
+fn mistype(
+    code: &str,
+    keys: &[char],
+    random: &mut impl FnMut(usize) -> usize,
+) -> Option<(usize, String)> {
+    let mut code: Vec<char> = code.chars().collect();
+    let i = random(code.len());
+    let key = keys[random(keys.len())];
+    let kind = random(KINDS.len());
+    match kind {
+        0 => code[i] = key,
+        1 => code.insert(random(code.len() + 1), key),
+        2 => {
+            code.remove(i);
+        }
+        _ if i > 0 => code.swap(i - 1, i),
+        _ => return None,
+    }
+    Some((kind, code.into_iter().collect()))
+}
+
 /// 拿掉差一個字根的候選：加入這種候選之前的樣子。
 fn without_near_code(slots: &[FixSlot]) -> Vec<FixSlot> {
     let mut slots = slots.to_vec();
@@ -370,7 +396,6 @@ fn false_marks_on_correct_text() {
 #[ignore = "需要真實字根表（HIIME_CIN_TABLE）"]
 fn catch_rate_of_one_key_typos() {
     const SAMPLES: usize = 6000;
-    const KINDS: [&str; 4] = ["換一鍵", "多一鍵", "少一鍵", "相鄰對調"];
     let mut s = setup();
     let mut random = random_source();
     let (mut caught, mut before, mut main) = (0, 0, 0);
@@ -383,20 +408,9 @@ fn catch_rate_of_one_key_typos() {
         let at = random(input.len());
         let right = input[at].1.clone();
         // 隨機打錯一鍵；打出來沒有字、還是同一個字或不是漢字就重抽。少一鍵幾乎都打得出字，所以佔比較高。
-        let mut code: Vec<char> = input[at].0.chars().collect();
-        let i = random(code.len());
-        let key = s.keys[random(s.keys.len())];
-        let kind = random(KINDS.len());
-        match kind {
-            0 => code[i] = key,
-            1 => code.insert(random(code.len() + 1), key),
-            2 => {
-                code.remove(i);
-            }
-            _ if i > 0 => code.swap(i - 1, i),
-            _ => continue,
-        }
-        let code: String = code.into_iter().collect();
+        let Some((kind, code)) = mistype(&input[at].0, &s.keys, &mut random) else {
+            continue;
+        };
         let Some(wrong) = s.first.get(&code) else {
             continue;
         };
@@ -431,6 +445,67 @@ fn catch_rate_of_one_key_typos() {
             "{name}：{found}/{n}（{:.1}%）",
             100.0 * found as f64 / n as f64
         );
+    }
+}
+
+/// 補救模式：語料中的字隨機打錯一鍵，只取查不到字、沒超過最長碼長（超過的鍵打不進去）的碼，按 Space 後
+/// 看正確的字排第幾。碼很短又幾乎排滿的表很難抽到這種碼，所以限制嘗試次數，取不滿就照實印出取得的次數。
+#[test]
+#[ignore = "需要真實字根表（HIIME_CIN_TABLE）"]
+fn rescue_rank_of_one_key_typos() {
+    const SAMPLES: usize = 6000;
+    const MAX_ATTEMPTS: usize = 100 * SAMPLES;
+    let mut s = setup();
+    let mut random = random_source();
+    let text: Vec<char> = s.corpus.concat().chars().collect();
+    let max_len = s.first.keys().map(|c| c.chars().count()).max().unwrap();
+    // 每種打錯方式的（次數, 排第 1, 列出的前 9 個中有）；`empty` 是一個字都沒列出來的次數。
+    let mut by_kind = [(0, 0, 0); KINDS.len()];
+    let mut empty = 0;
+    let (mut done, mut attempts) = (0, 0);
+    while done < SAMPLES && attempts < MAX_ATTEMPTS {
+        attempts += 1;
+        let right = text[random(text.len())];
+        let Some((kind, code)) = mistype(&s.codes[&right], &s.keys, &mut random) else {
+            continue;
+        };
+        if code.is_empty() || code.chars().count() > max_len || s.first.contains_key(&code) {
+            continue;
+        }
+        s.engine.reset();
+        for key in code.chars() {
+            s.engine.handle_key(Key::Char(key));
+        }
+        let listed = s.engine.handle_key(Key::Space).candidates;
+        assert!(listed.len() <= 9);
+        empty += usize::from(listed.is_empty());
+        let rank = listed.iter().position(|c| c.chars().eq([right]));
+        let (n, first, found) = &mut by_kind[kind];
+        *n += 1;
+        *first += usize::from(rank == Some(0));
+        *found += usize::from(rank.is_some());
+        done += 1;
+    }
+    println!("嘗試 {attempts} 次，取得 {done} 個樣本（目標 {SAMPLES}）");
+    let report = |name: &str, (n, first, found): (usize, usize, usize)| {
+        if n == 0 {
+            println!("{name}：無有效樣本");
+            return;
+        }
+        let rate = |x: usize| 100.0 * x as f64 / n as f64;
+        println!(
+            "{name} {n} 次：正確的字排第 1 有 {first}（{:.1}%），前 9 有 {found}（{:.1}%）",
+            rate(first),
+            rate(found)
+        );
+    };
+    let all = by_kind
+        .iter()
+        .fold((0, 0, 0), |a, k| (a.0 + k.0, a.1 + k.1, a.2 + k.2));
+    report("打錯一鍵後查不到字", all);
+    println!("其中沒列出任何字的 {empty}");
+    for (name, counts) in KINDS.iter().zip(by_kind) {
+        report(name, counts);
     }
 }
 

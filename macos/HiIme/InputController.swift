@@ -176,7 +176,7 @@ final class InputController: IMKInputController {
     private var autoMarks: [ImeAutoMark] = []
     /// preedit 中要特別標示的字（正在改選的字），長度 0 表示沒有。
     private var focus = NSRange(location: 0, length: 0)
-    /// preedit 中打滿了卻查不到字的字根，長度 0 表示沒有。
+    /// preedit 中查不到字的字根（打滿了，或沒打滿就按 Space）或注音音節，長度 0 表示沒有。
     private var deadCode = NSRange(location: 0, length: 0)
     /// preedit 中的游標（UTF-16）。
     private var cursor = 0
@@ -428,7 +428,7 @@ final class InputController: IMKInputController {
 
     /// 組字一律用細底線：用粗底線（`.thick`）時，Chrome 等 App 會把那段文字當成選取，整段變成藍底，
     /// 即使 `selectionRange` 的長度是 0。正在改選的字（`focus`）加上選取色背景，底線用強調色；錯字修正標示的範圍底線用紅色；
-    /// 打滿了卻查不到字的字根用紅字（App 不一定採用字色，候選窗另有一行提示）。
+    /// 查不到字的字根（打滿了，或沒打滿就按 Space）或注音音節用紅字（App 不一定採用字色，候選窗另有一行提示）。
     private func setMarkedText(_ text: String, cursor: Int, marks: [ImeMark] = [], client: IMKTextInput) {
         let marked = NSMutableAttributedString(string: text, attributes: [
             .underlineStyle: NSUnderlineStyle.single.rawValue,
@@ -535,7 +535,7 @@ final class InputController: IMKInputController {
         return out
     }
 
-    /// 打滿了卻查不到字的字根：「ＩＸＪＪ　沒有這個字」。
+    /// 查不到字的字根（打滿了，或沒打滿就按 Space）或注音音節：「ＩＸＪＪ　沒有這個字」「ㄅㄨㄥ　沒有這個字」。
     private func deadCodeLine() -> NSAttributedString {
         let text = preedit as NSString
         let keys = deadCode.location + deadCode.length <= text.length ? text.substring(with: deadCode) : ""
