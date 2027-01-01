@@ -8,7 +8,7 @@
 //! - 字根鍵：加入編碼，超過表中最長碼長的按鍵忽略。候選隨打隨查，非空即顯示（全部給外殼，翻頁由外殼負責）。
 //! - 萬用字元 `*`：比對任意長度（含零個）的字根，只在已有編碼時才算輸入（沒在組字時交給 App，
 //!   避免列出整張表）；表中若把 `*` 定義成字根鍵，就當一般字根。
-//! - 候選顯示中按 `%selkey` 的鍵：選第幾個候選並送出；`Key::Select` 可選任一個。
+//! - 候選顯示中按 `%selkey` 的鍵（沒寫時是 1–9）：選第幾個候選並送出；`Key::Select` 可選任一個。
 //!   字根鍵優先：選字鍵若同時是字根鍵，按下時一律加碼，這類表改用 Space 或 `Key::Select` 選字。
 //! - Space：送出預設候選（第一個，或常選而取代它的字，見下方「自動選字」）；沒有候選時見下方「查不到字」。
 //! - Enter：把已打的鍵原樣送出（例如要打英文）。Backspace 刪最後一鍵，Esc 清除。
@@ -62,13 +62,14 @@ const WILDCARD: char = '*';
 pub const MAX_SAME_CODE: usize = 8;
 /// 補救模式最多列幾個字：選字鍵 1–9，剛好一頁。
 pub const MAX_RESCUE: usize = 9;
-/// 補救模式的選字鍵。
-const RESCUE_KEYS: &str = "123456789";
+/// 表沒寫 `%selkey` 時與補救模式的選字鍵。
+const DEFAULT_SELKEY: &str = "123456789";
 
 #[derive(Debug, Default)]
 pub struct CinTable {
     pub ename: String,
     pub cname: String,
+    /// 選字鍵；沒寫 `%selkey` 時是 1–9。
     pub selkey: Vec<char>,
     /// 字根鍵 → 顯示名稱。
     keynames: HashMap<char, String>,
@@ -141,6 +142,9 @@ impl CinTable {
         }
         if table.keynames.is_empty() || table.chardef.is_empty() {
             return Err("缺少 %keyname 或 %chardef 區段".into());
+        }
+        if table.selkey.is_empty() {
+            table.selkey = DEFAULT_SELKEY.chars().collect();
         }
         Ok(table)
     }
@@ -335,7 +339,7 @@ impl CinEngine {
         let pick = match key {
             Key::Select(i) => Some(i),
             Key::Space => Some(0),
-            Key::Char(c) => RESCUE_KEYS.chars().position(|k| k == c),
+            Key::Char(c) => DEFAULT_SELKEY.chars().position(|k| k == c),
             _ => None,
         };
         let Some(i) = pick else {
@@ -749,12 +753,10 @@ impl Engine for CinEngine {
             .unwrap_or(0)
     }
 
-    /// 表的 `%selkey`；沒有寫時與補救模式用 1–9。
+    /// 表的選字鍵；補救模式用 1–9。
     fn select_keys(&self) -> String {
         if !self.rescue.is_empty() {
-            RESCUE_KEYS.to_string()
-        } else if self.table.selkey.is_empty() {
-            "123456789".to_string()
+            DEFAULT_SELKEY.to_string()
         } else {
             self.table.selkey.iter().collect()
         }
@@ -943,6 +945,25 @@ mod tests {
         type_keys(&mut e, "a*");
         let r = e.handle_key(Key::Select(3));
         assert_eq!(r.commit, "東");
+    }
+
+    /// 沒寫 `%selkey`（或寫了沒有值）時用 1–9 選字；是字根鍵的數字仍當字根。
+    #[test]
+    fn digits_select_without_selkey() {
+        let body = "%keyname begin\na 甲\n2 乙\n%keyname end\n\
+                    %chardef begin\na 日\na 曰\na 月\na2 明\n%chardef end\n";
+        for header in ["", "%selkey\n"] {
+            let engine = || CinEngine::new(CinTable::parse(&format!("{header}{body}")).unwrap());
+            let mut e = engine();
+            assert_eq!(e.select_keys(), "123456789");
+            assert_eq!(type_keys(&mut e, "a3").commit, "月");
+            assert_eq!(type_keys(&mut e, "a2").candidates, ["明"], "2 是字根鍵");
+
+            let mut e = engine().buffered(true);
+            assert_eq!(type_keys(&mut e, "a3").preedit, "月");
+            e.handle_key(Key::Down);
+            assert_eq!(type_keys(&mut e, "1").preedit, "日", "改選");
+        }
     }
 
     #[test]
@@ -1163,9 +1184,6 @@ mod tests {
     #[test]
     fn select_keys_follow_selkey() {
         assert_eq!(buffered().select_keys(), "123");
-        let mut table = toy();
-        table.selkey.clear();
-        assert_eq!(CinEngine::new(table).select_keys(), "123456789");
     }
 
     #[test]
